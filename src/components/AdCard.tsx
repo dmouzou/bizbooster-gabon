@@ -21,6 +21,7 @@ import {
   formatEventDate,
   isJobAd,
 } from '../utils/formatters';
+import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { ResponsiveImage } from './ui/ResponsiveImage';
@@ -35,8 +36,6 @@ export interface AdCardProps {
   isFavorite?: boolean;
   onToggleFavorite?: (adId: string) => void;
 }
-
-const FALLBACK_SVG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 250' width='400' height='250'%3E%3Crect width='100%25' height='100%25' fill='%23DCE3EA'/%3E%3Cpath d='M180 110l20 25 15-18 25 33h-80z' fill='%2394A3B8'/%3E%3Ccircle cx='185' cy='95' r='8' fill='%2394A3B8'/%3E%3C/svg%3E";
 
 const AdCardComponent: React.FC<AdCardProps> = ({
   ad,
@@ -53,8 +52,8 @@ const AdCardComponent: React.FC<AdCardProps> = ({
   const isAvisRecherche = ad.mainCategory === 'AVIS_DE_RECHERCHE';
   const isEvenement = ad.mainCategory === 'EVENEMENTS' && !!ad.eventData;
 
-  const images = ad.images && ad.images.length > 0 ? ad.images : [FALLBACK_SVG];
-  const photoCount = images.length;
+  const hasPhotos = Boolean(ad.images?.length);
+  const photoCount = ad.images?.length || 0;
 
   const handleCardClick = () => {
     recordAdInteraction(ad);
@@ -137,10 +136,10 @@ const AdCardComponent: React.FC<AdCardProps> = ({
       {/* 1. Photo container: 16:10 aspect ratio */}
       <div className="relative aspect-16/10 bg-slate-100 overflow-hidden">
         <ResponsiveImage
-          thumbUrl={ad.thumbUrl}
-          mediumUrl={ad.mediumUrl}
-          src={images[0]}
-          dominantColor={ad.dominantColor || '#DCE3EA'}
+          thumbUrl={hasPhotos ? ad.thumbUrl : undefined}
+          mediumUrl={hasPhotos ? ad.mediumUrl : undefined}
+          src={getAdCoverImage(ad)}
+          dominantColor={hasPhotos ? ad.dominantColor || '#DCE3EA' : getAdIllustrationBackground(ad)}
           alt={ad.title || 'Annonce'}
           aspectRatio="16/10"
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"

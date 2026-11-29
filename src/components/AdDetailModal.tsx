@@ -4,13 +4,12 @@ import { Ad, UserProfile } from '../types';
 import { formatFCFA, formatRemainingTime, getWhatsAppUrl, isAdOwner, formatPriceDisplay, formatAdPrice, formatEventDate, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, getAdTransactionBadge } from '../utils/formatters';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { isValidStorageUrl, isTrustedMediaUrl } from '../utils/ads';
+import { getAdIllustration, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { ReportAdModal } from './ReportAdModal';
 import { ShareAdModal } from './ShareAdModal';
 import { VerifiedAdvertiserModal } from './VerifiedAdvertiserModal';
 import { trackDownloadRequest } from '../services/platformMetrics';
 import { showToast } from './ui/Toast';
-
-export const FALLBACK_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 250' width='400' height='250'%3E%3Crect width='100%25' height='100%25' fill='%23DCE3EA'/%3E%3Cpath d='M180 110l20 25 15-18 25 33h-80z' fill='%2394A3B8'/%3E%3Ccircle cx='185' cy='95' r='8' fill='%2394A3B8'/%3E%3C/svg%3E";
 
 export { isTrustedMediaUrl };
 
@@ -45,11 +44,11 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
   // S-14 : Validation d'origine et nettoyage de la liste des images
   const images = useMemo(() => {
     if (!ad?.images || !Array.isArray(ad.images) || ad.images.length === 0) {
-      return [FALLBACK_IMAGE];
+      return [getAdIllustration(ad)];
     }
     const valid = ad.images.filter((img) => isTrustedMediaUrl(img));
-    return valid.length > 0 ? valid : [FALLBACK_IMAGE];
-  }, [ad?.images]);
+    return valid.length > 0 ? valid : [getAdIllustration(ad)];
+  }, [ad]);
 
   const currentImage = images[activeImageIndex] || images[0];
   const hasMultipleImages = images.length > 1;
@@ -253,7 +252,7 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
           <div className="space-y-2.5">
             <div
               className="relative aspect-16/10 sm:aspect-16/9 rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center select-none group/gallery cursor-pointer"
-              style={{ backgroundColor: ad.dominantColor || undefined }}
+              style={{ backgroundColor: ad.images?.length ? ad.dominantColor || undefined : getAdIllustrationBackground(ad) }}
               onTouchStart={handleTouchStart}
               onTouchMove={handleTouchMove}
               onTouchEnd={handleTouchEnd}
@@ -262,12 +261,12 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
             >
               {/* Photo intégrale non rognée (object-contain) */}
               <img
-                src={activeImageIndex === 0 && ad.mediumUrl ? ad.mediumUrl : currentImage}
+                src={activeImageIndex === 0 && ad.images?.length && ad.mediumUrl ? ad.mediumUrl : currentImage}
                 alt={`${ad.title || 'Annonce'} - Photo ${activeImageIndex + 1}`}
                 className="relative z-10 w-full h-full object-contain drop-shadow-md select-none transition-transform duration-300 group-hover/gallery:scale-[1.01]"
                 referrerPolicy="no-referrer"
                 loading="lazy"
-                onError={(e) => { (e.currentTarget as HTMLImageElement).src = FALLBACK_IMAGE; }}
+                onError={(e) => { (e.currentTarget as HTMLImageElement).src = getAdIllustration(ad); }}
               />
 
               {/* Badge compteur de photos */}
@@ -337,7 +336,7 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
                       className="w-full h-full object-cover"
                       referrerPolicy="no-referrer"
                       loading="lazy"
-                      onError={(e) => { (e.currentTarget as HTMLImageElement).src = FALLBACK_IMAGE; }}
+                      onError={(e) => { (e.currentTarget as HTMLImageElement).src = getAdIllustration(ad); }}
                     />
                     {activeImageIndex === idx && (
                       <div className="absolute inset-0 bg-emerald-500/10 pointer-events-none" />
@@ -840,7 +839,7 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
               alt={`${ad.title || 'Annonce'} - Photo ${activeImageIndex + 1}`}
               className="max-w-full max-h-[80vh] object-contain rounded-xl drop-shadow-2xl select-none"
               referrerPolicy="no-referrer"
-              onError={(e) => { (e.currentTarget as HTMLImageElement).src = FALLBACK_IMAGE; }}
+              onError={(e) => { (e.currentTarget as HTMLImageElement).src = getAdIllustration(ad); }}
             />
 
             {/* Flèches de navigation en plein écran */}

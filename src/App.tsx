@@ -17,7 +17,6 @@ import {
   Clock,
   Grid,
   PlusCircle,
-  Crown,
   ArrowUpDown,
   ArrowUp,
   AlertCircle,
@@ -49,6 +48,7 @@ import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastContainer } from './components/ui/Toast';
 import { BizboosterLogo } from './components/BizboosterLogo';
+import { CatalogVipSwitch } from './components/CatalogVipSwitch';
 
 // Lazy-loaded heavy modal components for bundle optimization (F3)
 const AdDetailModal = React.lazy(() => import('./components/AdDetailModal').then((m) => ({ default: m.AdDetailModal })));
@@ -60,6 +60,7 @@ const UserDashboard = React.lazy(() => import('./components/UserDashboard').then
 const PhoneAuthModal = React.lazy(() => import('./components/PhoneAuthModal').then((m) => ({ default: m.PhoneAuthModal })));
 const UiKitchenSink = React.lazy(() => import('./components/ui/UiKitchenSink').then((m) => ({ default: m.UiKitchenSink })));
 import { isAdOwner } from './utils/formatters';
+import { normalizeJobSeekerSalary } from './utils/formatters';
 import { sortAdsPersonalized, sortAdsRecent, sortAdsByPriceAsc, recordCategoryInterest } from './utils/personalization';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from './utils/vipCorner';
 import { AVIS_RECHERCHE_CATEGORIES, AUTRES_EMPLOIS_SUBCATEGORIES, EVENT_TYPES } from './data/categoriesData';
@@ -83,7 +84,7 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { collection, query, where, onSnapshot, doc, getDoc, setDoc, updateDoc, deleteDoc, increment, writeBatch, deleteField, arrayUnion, arrayRemove } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
-import { isTestAd, isPublicCatalogAd, isEventPast, sanitizeAdForCreation, validateEventSchedule } from './utils/ads';
+import { isTestAd, isPublicCatalogAd, isEventPast, sanitizeAdForCreation, validateEventSchedule, getVisibleFavoriteIds } from './utils/ads';
 import { resolveAdViewsCount } from './utils/viewCounters';
 import { markNotificationAsSeenLocally, rejectionNotifId } from './services/notificationService';
 // S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
@@ -504,7 +505,8 @@ function PublicApp({
       currentUser?.exemptFromPaymentAndKyc;
 
     return Array.from(map.values()).map((a) => {
-      let currentAd = a;
+      // Demandeurs d'emploi : l'ancien salaire maximum est repris comme minimum souhaité
+      let currentAd = normalizeJobSeekerSalary(a);
       // Point 2: Verified badge must also appear on VIP partners ads
       if (currentAd.isOwnerVip) {
         currentAd = { ...currentAd, isOwnerVerified: true };
@@ -752,6 +754,12 @@ function PublicApp({
     }
     return guestFavoriteIds;
   }, [currentUser, guestFavoriteIds]);
+
+  // Compteur et liste des favoris : uniquement les annonces encore consultables
+  const visibleFavoriteIds = useMemo(
+    () => getVisibleFavoriteIds(ads, activeFavoriteIds, showTestAds),
+    [ads, activeFavoriteIds, showTestAds, personalizationTick]
+  );
 
   const userAds = useMemo(() => {
     if (!currentUser) return [];
@@ -1470,6 +1478,14 @@ function PublicApp({
     setEventFilterType('ALL');
   };
 
+  // Coin VIP : une catégorie hors Immobilier / Matériel Roulant donnerait toujours une liste vide
+  const handleSetVipCorner = (active: boolean) => {
+    if (active && !['ALL', 'IMMOBILIER', 'MATERIEL_ROULANT'].includes(activeCategory)) {
+      handleSelectCategory('ALL');
+    }
+    setIsVipCornerActive(active);
+  };
+
   const currentBottomTab: BottomNavTab = useMemo(() => {
     if (frontendTab === 'user-dashboard') return 'account';
     if (isFavoritesOnly) return 'favorites';
@@ -2106,6 +2122,15 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         )}
         {/* TAB 1: PUBLIC CATALOGUE (100% LIBRE, GRATUIT, VÉRIFIÉ) */}
         <div className={`space-y-5 sm:space-y-6 ${frontendTab === 'catalog' ? 'block animate-in fade-in duration-150' : 'hidden'}`}>
+          {/* Sélecteur Coin VIP : visible dès l'accueil, juste sous la barre de recherche */}
+          {!isFavoritesOnly && (
+            <CatalogVipSwitch
+              isVipActive={isVipCornerActive}
+              vipCount={vipAdsCount}
+              onChange={handleSetVipCorner}
+            />
+          )}
+
           {/* Hero Banner for Public Visitors (Optimized for mobile & desktop) */}
             <div className="relative rounded-3xl overflow-hidden bg-gradient-to-r from-emerald-900 via-teal-950 to-slate-900 text-white p-5 sm:p-8 lg:p-10 shadow-xl border border-emerald-700/30">
               <div className="relative z-10 max-w-2xl space-y-2 sm:space-y-3">
@@ -2200,43 +2225,6 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     À Employer
                   </button>
                 </div>
-              </div>
-
-              {/* Coin VIP Dedicated Bar & Toggle */}
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-gradient-to-r from-amber-500/10 via-yellow-400/15 to-amber-600/10 border border-amber-300/80 rounded-2xl px-4 py-2.5 shadow-2xs">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-amber-500 to-yellow-600 text-slate-950 flex items-center justify-center font-black text-sm shrink-0 shadow-2xs">
-                    👑
-                  </div>
-                  <div className="min-w-0">
-                    <span className="text-xs font-black text-amber-950 flex items-center gap-1.5">
-                      <span>Coin VIP Gabon</span>
-                      <span className="text-[10px] bg-amber-500 text-slate-950 px-1.5 py-0.2 rounded font-extrabold uppercase">
-                        Haut Standing
-                      </span>
-                    </span>
-                    <p className="text-[11px] text-amber-900/80 truncate">
-                      Villas, maisons, appartements, terrains & voitures et motos de prestige
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsVipCornerActive(!isVipCornerActive)}
-                  className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer shrink-0 shadow-xs ${
-                    isVipCornerActive
-                      ? 'bg-gradient-to-r from-amber-500 to-yellow-500 text-slate-950 ring-2 ring-amber-400 scale-102'
-                      : 'bg-white hover:bg-amber-100/80 text-amber-950 border border-amber-300'
-                  }`}
-                >
-                  <Crown className="w-3.5 h-3.5 text-amber-700" />
-                  <span>{isVipCornerActive ? '✓ Mode VIP Actif' : 'Entrer dans le Coin VIP'}</span>
-                  <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                    isVipCornerActive ? 'bg-slate-950 text-amber-400' : 'bg-amber-100 text-amber-900'
-                  }`}>
-                    {vipAdsCount}
-                  </span>
-                </button>
               </div>
 
               {/* Main Categories Bar (Desktop) */}
@@ -2640,6 +2628,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                       setActiveCategory('ALL');
                       setGlobalTransaction('ALL');
                       setIsFavoritesOnly(false);
+                      setIsVipCornerActive(false);
                     }}
                     className="text-xs text-emerald-700 hover:text-emerald-800 font-bold underline cursor-pointer px-2 py-1"
                   >
@@ -2702,6 +2691,25 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   })}
                 </div>
               )
+            ) : isFavoritesOnly && visibleFavoriteIds.length === 0 ? (
+              <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
+                <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
+                  <Heart className="w-6 h-6" />
+                </div>
+                <div>
+                  <h4 className="font-extrabold text-base text-slate-900">Aucun favori pour le moment</h4>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Touchez le cœur d'une annonce pour la retrouver ici.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsFavoritesOnly(false)}
+                  className="bg-emerald-600 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs hover:bg-emerald-700 transition-colors cursor-pointer"
+                >
+                  Voir tout le catalogue
+                </button>
+              </div>
             ) : (
               <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
                 <div className="w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
@@ -2722,6 +2730,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     setSearchQuery('');
                     setActiveCategory('ALL');
                     setGlobalTransaction('ALL');
+                    setIsVipCornerActive(false);
                   }}
                   className="bg-emerald-600 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs hover:bg-emerald-700 transition-colors"
                 >
@@ -3045,6 +3054,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               topSearchInputRef.current?.focus();
             }, 60);
           } else if (tab === 'favorites') {
+            // La liste des favoris s'ouvre sans filtre, pour correspondre au compteur
+            handleSelectCategory('ALL');
+            handleResetAllCategoryFilters();
             setIsFavoritesOnly(true);
             setFrontendTab('catalog');
             scrollToTopInstant();
@@ -3064,7 +3076,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
           }
         }}
         onPublishClick={handleTriggerPublish}
-        favoritesCount={activeFavoriteIds.length}
+        favoritesCount={visibleFavoriteIds.length}
         isLoggedIn={Boolean(currentUser)}
       />
     </div>

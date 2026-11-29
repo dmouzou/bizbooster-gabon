@@ -49,7 +49,8 @@ import { doc, setDoc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import { Ad, AdReport, MainCategory, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
-import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
 import { getFirebaseQuotaComparison, DEFAULT_QUOTA_COMPARISON, getTodayString, trackSmsSent, trackDownloadRequest, resetSmsCounters, resetDownloadCounters } from '../services/platformMetrics';
 import { RealTimeAnalytics } from './RealTimeAnalytics';
@@ -1648,7 +1649,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="flex flex-col sm:flex-row items-start gap-4 flex-1">
                       <div className="w-full sm:w-36 h-28 rounded-xl overflow-hidden bg-slate-100 shrink-0 relative">
                         <img
-                          src={ad.images?.[0] || 'https://images.unsplash.com/photo-1560518883-ce09059eeffa?auto=format&fit=crop&w=500&q=80'}
+                          src={getAdCoverImage(ad)}
                           alt={ad.title || 'Annonce'}
                           loading="lazy"
                           className="w-full h-full object-cover"
@@ -1731,7 +1732,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </h3>
 
                         <div className="text-emerald-700 font-black text-sm">
-                          {formatFCFA(ad.price)}
+                          {formatAdPrice(ad)}
                           {ad.priceUnit && ad.priceUnit !== 'total' && (
                             <span className="text-xs text-slate-500 font-medium">/{ad.priceUnit}</span>
                           )}

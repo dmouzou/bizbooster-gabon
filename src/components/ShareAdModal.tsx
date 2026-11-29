@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { X, Copy, Check, Share2, Smartphone } from 'lucide-react';
 import { Ad } from '../types';
-import { formatFCFA } from '../utils/formatters';
-import { BizboosterLogo } from './BizboosterLogo';
+import { formatAdPrice } from '../utils/formatters';
+import { getAdCoverImage } from '../utils/adIllustrations';
 
 interface ShareAdModalProps {
   isOpen: boolean;
@@ -21,8 +21,8 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/?ad=${ad.id}` : '';
-  const shareTitle = `${ad.title} • ${formatFCFA(ad.price)}`;
-  const shareText = `Découvrez cette annonce sur BIZBOOSTER GABON : "${ad.title}" (${formatFCFA(ad.price)})${ad.location?.city ? ' à ' + ad.location.city : ''}.`;
+  const shareTitle = `${ad.title} • ${formatAdPrice(ad)}`;
+  const shareText = `Découvrez cette annonce sur BIZBOOSTER GABON : "${ad.title}" (${formatAdPrice(ad)})${ad.location?.city ? ' à ' + ad.location.city : ''}.`;
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -137,23 +137,17 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
         <div className="p-5 space-y-5">
           {/* Ad Summary Preview */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 flex items-center gap-3">
-            {ad.images?.[0] ? (
-              <img
-                src={ad.images[0]}
-                alt={ad.title}
-                className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-              />
-            ) : (
-              <div className="w-16 h-16 rounded-xl bg-slate-100 flex items-center justify-center shrink-0 border border-slate-200">
-                <BizboosterLogo variant="mark" iconSize={28} />
-              </div>
-            )}
+            <img
+              src={getAdCoverImage(ad)}
+              alt={ad.title}
+              className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
+            />
             <div className="overflow-hidden flex-1 min-w-0">
               <span className="text-[10px] font-black uppercase text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
                 {ad.mainCategory}
               </span>
               <h4 className="font-extrabold text-xs text-slate-900 truncate mt-1">{ad.title}</h4>
-              <p className="text-sm font-black text-slate-900">{formatFCFA(ad.price)}</p>
+              <p className="text-sm font-black text-slate-900">{formatAdPrice(ad)}</p>
             </div>
           </div>
 

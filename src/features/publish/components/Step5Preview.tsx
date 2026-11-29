@@ -29,6 +29,9 @@ interface Step5PreviewProps {
   durationDays: number;
   isBoostFeatured: boolean;
   isVipEligible: boolean;
+  isJobSeeker?: boolean;
+  /** Illustration affichée si l'annonce n'a pas de photo. */
+  illustrationUrl: string;
   onOpenCgu: () => void;
 }
 
@@ -48,6 +51,8 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
   durationDays,
   isBoostFeatured,
   isVipEligible,
+  isJobSeeker = false,
+  illustrationUrl,
   onOpenCgu,
 }) => {
   const displayPrice = Number(price) || 0;
@@ -76,17 +81,11 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
       <div className="bg-white border-2 border-slate-300 rounded-3xl overflow-hidden shadow-md max-w-sm mx-auto">
         {/* Photo Container */}
         <div className="relative aspect-16/10 bg-slate-100 overflow-hidden">
-          {photos.length > 0 ? (
-            <img
-              src={photos[0].url}
-              alt="Photo preview"
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs font-bold">
-              Aucune photo ajoutée
-            </div>
-          )}
+          <img
+            src={photos[0]?.url || illustrationUrl}
+            alt="Aperçu de l'annonce"
+            className="w-full h-full object-cover"
+          />
 
           {/* Badges sur la photo */}
           <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 flex-wrap">
@@ -119,7 +118,7 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
           {/* Price */}
           <div className="flex items-baseline gap-1">
             <span className="text-xl font-extrabold text-emerald-700">
-              {isFreeCategory ? 'Gratuit / Entrée libre' : formatFCFA(displayPrice)}
+              {isFreeCategory ? 'Gratuit / Entrée libre' : `${isJobSeeker ? 'Min. ' : ''}${formatFCFA(displayPrice)}`}
             </span>
             {!isFreeCategory && priceUnit !== 'total' && (
               <span className="text-xs text-slate-500 font-semibold">

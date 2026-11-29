@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { normalizeJobSeekerSalary } from './utils/formatters';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import {
   collection,
@@ -138,7 +139,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
 
     const unsubAds = onSnapshot(
       collection(db, 'ads'),
-      (snap) => setAds(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Ad)),
+      (snap) => setAds(snap.docs.map((d) => normalizeJobSeekerSalary({ ...d.data(), id: d.id } as Ad))),
       (err) => console.error('Admin ads listener error:', err)
     );
 

@@ -2,6 +2,7 @@ import React from 'react';
 import { RefreshCw, Clock, Eye, AlertCircle, PlusCircle, Calendar, ShieldCheck, Edit3 } from 'lucide-react';
 import { Ad } from '../types';
 import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { getAdCoverImage } from '../utils/adIllustrations';
 import { showToast } from './ui/Toast';
 
 interface MyAdsManagerProps {
@@ -95,7 +96,7 @@ export const MyAdsManager: React.FC<MyAdsManagerProps> = ({
 
                 <div className="flex gap-3">
                   <img
-                    src={ad.images?.[0] || 'https://images.unsplash.com/photo-1560518883-ce09059eeffa?auto=format&fit=crop&w=500&q=80'}
+                    src={getAdCoverImage(ad)}
                     alt=""
                     className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
                     referrerPolicy="no-referrer"

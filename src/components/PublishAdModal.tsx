@@ -33,6 +33,7 @@ import { GABON_PROVINCES } from '../data/gabonLocations';
 import { compressImageForUpload } from '../utils/imageCompressor';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { validateEventSchedule } from '../utils/eventValidation';
+import { getAdIllustration } from '../utils/adIllustrations';
 import { CguModal } from './CguModal';
 import { PublishHeader } from '../features/publish/components/PublishHeader';
 import { PublishFooter } from '../features/publish/components/PublishFooter';
@@ -527,6 +528,10 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const quoteReady = isExempt || (serverQuote !== null && !quoteLoading && !quoteError);
   const totalBillCalculated = isExempt ? 0 : (serverQuote?.amount ?? 0);
 
+  const isJobSeeker =
+    (mainCategory === 'EMPLOI' && jobKind === 'DEMANDE_EMPLOI') ||
+    (mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory === "Demandeur d'emploi");
+
   const isVipEligible = useMemo(() => {
     return isAdVipCornerEligible({
       mainCategory,
@@ -762,12 +767,6 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         return;
       }
 
-      const hasAttachedJobDoc = mainCategory === 'AUTRES_EMPLOIS' && (cvFile || cvDataUrl);
-      if (!isDemandeurEmploi && !hasAttachedJobDoc && photos.length === 0) {
-        setMediaError('Veuillez ajouter au moins une photo pour votre annonce (ou joindre la fiche de poste).');
-        return;
-      }
-
       const maxPhotos = getMaxPhotosAllowed(currentUser?.subscriptionTier);
       if (photos.length > maxPhotos) {
         setMediaError(`Votre forfait autorise au maximum ${maxPhotos} photos.`);
@@ -790,7 +789,9 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         if (price === '' || price === null || price === undefined || String(price).trim() === '') {
           setMediaError(
             mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS'
-              ? 'Veuillez renseigner le salaire désiré ou proposé.'
+              ? isJobSeeker
+                ? 'Veuillez renseigner votre salaire minimum souhaité.'
+                : 'Veuillez renseigner le salaire proposé.'
               : 'Le prix de votre annonce est obligatoire en FCFA.'
           );
           return;
@@ -807,6 +808,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         }
 
         if (
+          !isJobSeeker &&
           (mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') &&
           priceMax !== '' &&
           (isNaN(Number(priceMax)) || Number(priceMax) <= 0)
@@ -1208,6 +1210,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               vehicleCategory={vehicleCategory}
               price={price}
               onPriceChange={setPrice}
+              isJobSeeker={isJobSeeker}
               priceMax={priceMax}
               onPriceMaxChange={setPriceMax}
               priceUnit={priceUnit}
@@ -1246,6 +1249,19 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               durationDays={durationDays}
               isBoostFeatured={isBoostFeatured}
               isVipEligible={isVipEligible}
+              isJobSeeker={isJobSeeker}
+              illustrationUrl={getAdIllustration({
+                mainCategory,
+                propertyType,
+                vehicleData: { category: vehicleCategory },
+                bricCategory,
+                domesticJobType,
+                tutoringData: { kind: tutoringKind, subject: tutoringSubject, level: tutoringLevel },
+                necrologieData: { ministry: necroMinistry },
+                avisRechercheData: { category: avisCategory },
+                autresEmploisData: { subCategory: autresEmploisSubCategory },
+                eventData: { eventType, eventDate },
+              })}
               onOpenCgu={() => setShowCguModal(true)}
             />
           )}

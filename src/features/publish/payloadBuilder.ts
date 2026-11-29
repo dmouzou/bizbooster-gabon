@@ -101,7 +101,11 @@ export function buildAdPayload(params: BuildAdPayloadParams): Ad {
       : 'VENTE';
 
   const numPrice = Number(params.price) || 0;
+  // Un demandeur d'emploi ne fixe qu'un salaire minimum : jamais de maximum
+  const isJobSeeker = finalTransactionType === 'CHERCHE_EMPLOI';
+
   const numPriceMax =
+    !isJobSeeker &&
     (params.mainCategory === 'EMPLOI' || params.mainCategory === 'AUTRES_EMPLOIS') &&
     params.priceMax !== '' &&
     params.priceMax !== undefined &&

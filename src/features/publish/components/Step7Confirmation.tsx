@@ -1,7 +1,8 @@
 import React from 'react';
 import { Clock, CheckCircle2, ArrowRight } from 'lucide-react';
 import { Ad } from '../../../types';
-import { formatFCFA, getAdTransactionBadge } from '../../../utils/formatters';
+import { formatAdPrice, getAdTransactionBadge } from '../../../utils/formatters';
+import { getAdCoverImage } from '../../../utils/adIllustrations';
 
 interface Step7ConfirmationProps {
   createdAd: Ad;
@@ -37,18 +38,12 @@ export const Step7Confirmation: React.FC<Step7ConfirmationProps> = ({
       {/* Verification Preview Card */}
       <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 max-w-md mx-auto text-left shadow-xs">
         <div className="flex items-center gap-3">
-          {createdAd.images && createdAd.images[0] ? (
-            <img
-              src={createdAd.images[0]}
-              alt=""
-              className="w-20 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
-              referrerPolicy="no-referrer"
-            />
-          ) : (
-            <div className="w-20 h-20 rounded-xl bg-slate-200 flex items-center justify-center text-[10px] text-slate-400 font-bold shrink-0">
-              Sans photo
-            </div>
-          )}
+          <img
+            src={getAdCoverImage(createdAd)}
+            alt=""
+            className="w-20 h-20 rounded-xl object-cover border border-slate-200 shrink-0"
+            referrerPolicy="no-referrer"
+          />
           <div className="overflow-hidden min-w-0">
             <div className="flex items-center gap-2 mb-1 flex-wrap">
               <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-sm ${badge.badgeClass}`}>
@@ -60,7 +55,7 @@ export const Step7Confirmation: React.FC<Step7ConfirmationProps> = ({
             </div>
             <h4 className="font-bold text-xs text-slate-900 truncate">{createdAd.title}</h4>
             <p className="text-sm font-black text-emerald-700 mt-1">
-              {formatFCFA(createdAd.price)}
+              {formatAdPrice(createdAd)}
             </p>
             <p className="text-[11px] text-slate-500">
               Durée de publication : {createdAd.durationDays} jours

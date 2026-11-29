@@ -16,6 +16,7 @@
     "lint": "tsc --noEmit",
     "test": "vitest run",
     "check:budget": "node scripts/check-budget.mjs",
+    "illustrations": "tsx scripts/generate-illustrations.ts",
     "test:rules": "firebase emulators:exec --only firestore \"vitest run --config vitest.rules.config.ts firestore.rules.test.ts\""
   },
   "dependencies": {

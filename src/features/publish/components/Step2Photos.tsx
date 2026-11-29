@@ -136,10 +136,10 @@ export const Step2Photos: React.FC<Step2PhotosProps> = ({
       <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-3">
         <div>
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-            Galerie Photos de l'annonce
+            Galerie Photos de l'annonce (facultatif)
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            Format WebP optimisé automatiquement (max 1280px).
+            Format WebP optimisé automatiquement (max 1280px). Sans photo, une illustration adaptée à votre annonce est affichée.
           </p>
         </div>
         <div className="text-right shrink-0">

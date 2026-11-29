@@ -191,7 +191,9 @@ describe('Phase 6: Publish Stepper & Per-Category Schemas', () => {
       const payload = buildAdPayload(params);
       expect(payload.transactionType).toBe('CHERCHE_EMPLOI');
       expect(payload.jobKind).toBe('DEMANDE_EMPLOI');
-      expect(payload.priceMax).toBe(200000);
+      // Demandeur d'emploi : salaire minimum uniquement
+      expect(payload.price).toBe(150000);
+      expect(payload.priceMax).toBeUndefined();
       expect(payload.contactPhone).toBe('+24174556677');
     });
 

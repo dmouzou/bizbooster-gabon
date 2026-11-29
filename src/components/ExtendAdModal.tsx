@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { X, RefreshCw, Clock, ShieldCheck, CheckCircle2, Crown, AlertTriangle } from 'lucide-react';
 import { Ad, PaymentOperator, UserProfile } from '../types';
 import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { getAdCoverImage } from '../utils/adIllustrations';
 import { MobilePaymentSimulator } from './MobilePaymentSimulator';
 import { previewQuote, PreviewQuoteResult } from '../services/singpay';
 
@@ -178,7 +179,7 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
             {/* Ad summary */}
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex items-center gap-3">
               <img
-                src={ad.images?.[0] || 'https://images.unsplash.com/photo-1560518883-ce09059eeffa?auto=format&fit=crop&w=500&q=80'}
+                src={getAdCoverImage(ad)}
                 alt=""
                 className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
                 referrerPolicy="no-referrer"

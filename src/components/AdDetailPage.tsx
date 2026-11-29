@@ -33,6 +33,7 @@ import {
 } from '../utils/formatters';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { isValidStorageUrl, isTrustedMediaUrl } from '../utils/ads';
+import { getAdIllustration, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { Pill } from './ui/Pill';
 import { IconButton } from './ui/IconButton';
 import { Button } from './ui/Button';
@@ -50,9 +51,6 @@ export interface AdDetailPageProps {
   isFavorite?: boolean;
   onToggleFavorite?: (adId: string) => void;
 }
-
-const FALLBACK_SVG =
-  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 250' width='400' height='250'%3E%3Crect width='100%25' height='100%25' fill='%23DCE3EA'/%3E%3Cpath d='M180 110l20 25 15-18 25 33h-80z' fill='%2394A3B8'/%3E%3Ccircle cx='185' cy='95' r='8' fill='%2394A3B8'/%3E%3C/svg%3E";
 
 export const AdDetailPage: React.FC<AdDetailPageProps> = ({
   ad,
@@ -73,11 +71,11 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
 
   const images = useMemo(() => {
     if (!ad?.images || !Array.isArray(ad.images) || ad.images.length === 0) {
-      return [FALLBACK_SVG];
+      return [getAdIllustration(ad)];
     }
     const valid = ad.images.filter((img) => isTrustedMediaUrl(img));
-    return valid.length > 0 ? valid : [FALLBACK_SVG];
-  }, [ad?.images]);
+    return valid.length > 0 ? valid : [getAdIllustration(ad)];
+  }, [ad]);
 
   const { isExpired, label: remainingTimeLabel } = formatRemainingTime(ad.expiresAt);
   const isOwner = isAdOwner(ad, currentUser);
@@ -171,7 +169,10 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
       </header>
 
       {/* 2. Gallery: Native CSS scroll-snap (no JS touch listeners) */}
-      <div className="relative w-full aspect-16/10 bg-slate-950 overflow-hidden">
+      <div
+        className="relative w-full aspect-16/10 bg-slate-950 overflow-hidden"
+        style={{ backgroundColor: ad.images?.length ? undefined : getAdIllustrationBackground(ad) }}
+      >
         <div
           ref={galleryRef}
           onScroll={handleGalleryScroll}
@@ -188,7 +189,8 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
               onClick={() => setIsLightboxOpen(true)}
             >
               <img
-                src={idx === 0 && ad.mediumUrl && isTrustedMediaUrl(ad.mediumUrl) ? ad.mediumUrl : img}
+                src={idx === 0 && ad.images?.length && ad.mediumUrl && isTrustedMediaUrl(ad.mediumUrl) ? ad.mediumUrl : img}
+                onError={(e) => { (e.currentTarget as HTMLImageElement).src = getAdIllustration(ad); }}
                 alt={`${ad.title || 'Annonce'} - Photo ${idx + 1}`}
                 className="w-full h-full object-contain"
                 loading={idx === 0 ? 'eager' : 'lazy'}

@@ -33,6 +33,23 @@ export function isPublicCatalogAd(ad: Ad, showTestAds: boolean, now: number = Da
 }
 
 /**
+ * getVisibleFavoriteIds : favoris réellement consultables au catalogue.
+ * Les favoris d'annonces expirées (ou suspendues, supprimées...) restent enregistrés mais masqués :
+ * ils réapparaissent si l'annonce est renouvelée.
+ */
+export function getVisibleFavoriteIds(
+  ads: Ad[],
+  favoriteIds: string[],
+  showTestAds: boolean,
+  now: number = Date.now()
+): string[] {
+  const favorites = new Set(favoriteIds);
+  return ads
+    .filter((ad) => favorites.has(ad.id) && isPublicCatalogAd(ad, showTestAds, now))
+    .map((ad) => ad.id);
+}
+
+/**
  * isEventPast : une annonce Événements dont la date est passée (fin de journée locale) n'est plus affichée au catalogue public.
  */
 export function isEventPast(ad: Pick<Ad, 'mainCategory' | 'eventData'>, now: number = Date.now()): boolean {
@@ -74,6 +91,7 @@ export const MODERATION_PRESET_REASONS = [
   'Non-respect de la catégorie ou description trompeuse / incohérente (CGU Art. 2).',
   'Contenu prohibé ou illicite : bien ou service interdit par la loi gabonaise (armes, stupéfiants, contrefaçons, faune protégée - CGU Art. 2.3).',
   'Propos injurieux, diffamatoires, indécents ou portant atteinte aux bonnes mœurs et à la dignité (CGU Art. 2.2 & 2.6).',
+  'Montant irréaliste : le salaire ou le prix indiqué ne correspond pas à la réalité du marché. Veuillez le corriger.',
   'Annonce en double ou publication répétée (spam) d’un même bien ou service.',
   'Coordonnées de contact, liens externes ou publicités incrustés directement dans le titre ou les visuels.',
   'Avis d’obsèques ou Avis de recherche : signalement frauduleux, informations invérifiables ou atteinte à la dignité (CGU Art. 2.6).',

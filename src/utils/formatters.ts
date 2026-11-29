@@ -206,6 +206,18 @@ export function isJobSeekerAd(ad: {
   return false;
 }
 
+/**
+ * Demandeur d'emploi : seul un salaire minimum souhaité existe.
+ * Les anciennes annonces qui avaient saisi un « maximum » le voient repris comme minimum.
+ */
+export function normalizeJobSeekerSalary<
+  T extends Parameters<typeof isJobSeekerAd>[0] & { mainCategory: string; price: number; priceMax?: number }
+>(ad: T): T {
+  if (ad.priceMax === undefined || !isJobAd(ad) || !isJobSeekerAd(ad)) return ad;
+  const { priceMax, ...rest } = ad;
+  return { ...rest, price: Number(priceMax) > 0 ? Number(priceMax) : ad.price } as T;
+}
+
 export function formatPriceDisplay(price: number, priceMax?: number): string {
   if (priceMax && priceMax > price) {
     return `${new Intl.NumberFormat('fr-FR').format(price)} - ${new Intl.NumberFormat('fr-FR').format(priceMax)} FCFA`;
@@ -220,15 +232,18 @@ export function getPriceOrSalaryLabel(ad: {
   autresEmploisData?: { subCategory?: string };
 }): string {
   if (isJobAd(ad)) {
-    return isJobSeekerAd(ad) ? 'Salaire désiré' : 'Salaire proposé';
+    return isJobSeekerAd(ad) ? 'Salaire minimum souhaité' : 'Salaire proposé';
   }
   if (ad.mainCategory === 'EVENEMENTS') return "Tarif d'entrée";
   return 'Prix demandé';
 }
 
 /** Prix affiché d'une annonce : un événement à 0 FCFA est une « Entrée libre ». */
-export function formatAdPrice(ad: { mainCategory: string; price: number; priceMax?: number }): string {
+export function formatAdPrice(
+  ad: Parameters<typeof isJobSeekerAd>[0] & { mainCategory: string; price: number; priceMax?: number }
+): string {
   if (ad.mainCategory === 'EVENEMENTS' && !(ad.price > 0)) return 'Entrée libre';
+  if (isJobAd(ad) && isJobSeekerAd(ad)) return `Min. ${formatFCFA(normalizeJobSeekerSalary(ad).price)}`;
   return formatPriceDisplay(ad.price, ad.priceMax);
 }
 

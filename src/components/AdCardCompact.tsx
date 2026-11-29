@@ -8,6 +8,7 @@ import {
   isAdOwner,
   isJobAd,
 } from '../utils/formatters';
+import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
 import { ResponsiveImage } from './ui/ResponsiveImage';
 import { Pill } from './ui/Pill';
@@ -73,10 +74,10 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
       {/* 104x104 px square thumbnail */}
       <div className="w-[104px] h-[104px] shrink-0 rounded-xl overflow-hidden relative bg-slate-100">
         <ResponsiveImage
-          thumbUrl={ad.thumbUrl}
-          mediumUrl={ad.mediumUrl}
-          src={ad.images?.[0]}
-          dominantColor={ad.dominantColor || '#E2E8F0'}
+          thumbUrl={ad.images?.length ? ad.thumbUrl : undefined}
+          mediumUrl={ad.images?.length ? ad.mediumUrl : undefined}
+          src={getAdCoverImage(ad)}
+          dominantColor={ad.images?.length ? ad.dominantColor || '#E2E8F0' : getAdIllustrationBackground(ad)}
           alt={ad.title || 'Annonce'}
           aspectRatio="1/1"
           className="w-full h-full object-cover"

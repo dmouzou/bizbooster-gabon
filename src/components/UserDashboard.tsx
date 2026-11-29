@@ -59,6 +59,8 @@ import { MobilePaymentSimulator } from './MobilePaymentSimulator';
 import { ReactivateAdModal } from './ReactivateAdModal';
 import { SubscriptionUpgradeModal } from './SubscriptionUpgradeModal';
 import { AdCard } from './AdCard';
+import { getVisibleFavoriteIds } from '../utils/ads';
+import { getAdCoverImage } from '../utils/adIllustrations';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { normalizeGabonPhone, toSyntheticEmail, getAuthErrorMessage } from '../utils/phone';
 import { pollSingPayStatus } from '../services/singpay';
@@ -284,7 +286,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   // User favorite ads list
   const favoriteAds = useMemo(() => {
     const favIds = currentUser.favoriteAdIds || [];
-    return ads.filter((ad) => favIds.includes(ad.id));
+    const visibleIds = new Set(getVisibleFavoriteIds(ads, favIds, true));
+    return ads.filter((ad) => visibleIds.has(ad.id));
   }, [ads, currentUser.favoriteAdIds]);
 
   const activeCount = myAds.filter((a) => a.status === 'ACTIVE').length;
@@ -1227,18 +1230,12 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
                       {/* Header row with thumbnail & details */}
                       <div className="flex gap-3 mb-3">
-                        {ad.images?.[0] ? (
-                          <img
-                            src={ad.images[0]}
-                            alt=""
-                            className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-[10px] text-slate-400 font-bold shrink-0">
-                            Sans photo
-                          </div>
-                        )}
+                        <img
+                          src={getAdCoverImage(ad)}
+                          alt=""
+                          className="w-20 h-20 sm:w-24 sm:h-24 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
+                          referrerPolicy="no-referrer"
+                        />
 
                         <div className="flex-1 min-w-0">
                           {/* Header badges */}

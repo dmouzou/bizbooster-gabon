@@ -384,6 +384,9 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     }
     const isDemandeurEmploi = mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory === "Demandeur d'emploi";
     let numPrice = Number(price);
+    // Demandeur d'emploi : seul un salaire minimum souhaité est enregistré
+    const isSalarySeeker =
+      isDemandeurEmploi || (mainCategory === 'EMPLOI' && jobKind === 'DEMANDE_EMPLOI');
 
     if (mainCategory === 'NECROLOGIE' || mainCategory === 'AVIS_DE_RECHERCHE') {
       numPrice = 0;
@@ -407,7 +410,9 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       if (price === '' || String(price).trim() === '') {
         setErrorMsg(
           mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS'
-            ? 'Le montant du salaire désiré ou proposé est obligatoire.'
+            ? isSalarySeeker
+              ? 'Le salaire minimum souhaité est obligatoire.'
+              : 'Le montant du salaire proposé est obligatoire.'
             : 'Le prix de votre annonce est obligatoire.'
         );
         return;
@@ -415,12 +420,12 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       if (isNaN(numPrice) || numPrice <= 0) {
         setErrorMsg(
           mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS'
-            ? 'Le salaire désiré ou proposé ne peut pas être égal à 0 ou négatif. Veuillez renseigner un montant strictement supérieur à 0 FCFA.'
+            ? 'Le salaire ne peut pas être égal à 0 ou négatif. Veuillez renseigner un montant strictement supérieur à 0 FCFA.'
             : 'Le prix en FCFA ne peut pas être égal à 0 ou négatif. Veuillez renseigner un montant supérieur à 0.'
         );
         return;
       }
-      if (priceMax && (isNaN(Number(priceMax)) || Number(priceMax) <= 0)) {
+      if (!isSalarySeeker && priceMax && (isNaN(Number(priceMax)) || Number(priceMax) <= 0)) {
         setErrorMsg('La borne maximale de salaire ou prix ne peut pas être égale à 0 ou négative.');
         return;
       }
@@ -429,11 +434,6 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     if (isDemandeurEmploi) {
       if (!cvUrl && !cvFileName) {
         setErrorMsg("Le dépôt de votre CV (.pdf, .docx ou .md) est obligatoire pour la sous-catégorie Demandeur d'emploi.");
-        return;
-      }
-    } else {
-      if (images.length === 0) {
-        setErrorMsg('Au moins une photo est requise pour illustrer votre annonce.');
         return;
       }
     }
@@ -447,7 +447,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       title: title.trim(),
       description: description.trim(),
       price: numPrice,
-      priceMax: (mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && priceMax && Number(priceMax) > numPrice ? Number(priceMax) : undefined,
+      priceMax: !isSalarySeeker && (mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && priceMax && Number(priceMax) > numPrice ? Number(priceMax) : undefined,
       priceUnit,
       mainCategory,
       transactionType:
@@ -551,7 +551,9 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
     const deletedKeys: string[] = [];
     if (ad.videoUrl && !videoUrl.trim()) deletedKeys.push('videoUrl');
-    if (ad.priceMax && !priceMax) deletedKeys.push('priceMax');
+    // Effacer tout ancien maximum resté en base (demandeur, ou demande transformée en offre)
+    const isJobCategory = mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS';
+    if ((isJobCategory || ad.priceMax) && !updatedData.priceMax) deletedKeys.push('priceMax');
     if (ad.cvUrl && !cvUrl) deletedKeys.push('cvUrl', 'cvFileName', 'cvFileType', 'cvFileSize');
     if (ad.jobDocUrl && !cvUrl) deletedKeys.push('jobDocUrl', 'jobDocFileName', 'jobDocFileType', 'jobDocFileSize');
 
@@ -1540,7 +1542,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
               <div className="space-y-2">
                 {(() => {
                   const isJob = mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS';
-                  const isSeeker = (mainCategory === 'EMPLOI' && (jobKind === 'DEMANDE_EMPLOI' || transactionType === 'CHERCHE_EMPLOI')) ||
+                  const isSeeker = (mainCategory === 'EMPLOI' && jobKind === 'DEMANDE_EMPLOI') ||
                     (mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory === "Demandeur d'emploi");
                   const isEmployerOffer = isJob && !isSeeker;
 
@@ -1550,7 +1552,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                         <div>
                           <label className="block text-xs font-bold text-slate-700 mb-1">
                             {isSeeker
-                              ? 'Salaire désiré en Francs CFA (XAF) :'
+                              ? 'Salaire minimum souhaité en Francs CFA (XAF) :'
                               : isEmployerOffer
                               ? 'Salaire proposé en Francs CFA (XAF) :'
                               : mainCategory === 'EVENEMENTS'
@@ -1678,7 +1680,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
           {/* Section 4: Media Photos & Video */}
           <div className="space-y-4 pt-3 border-t border-slate-100">
             <h4 className="font-extrabold text-xs text-slate-400 uppercase tracking-wider">
-              4. Photos & Vidéo de l'annonce
+              4. Photos (facultatif) & Vidéo de l'annonce
             </h4>
 
             {/* Photo list */}

@@ -11,6 +11,7 @@ import {
 import { MainCategory, PriceUnit, TransactionType, UserProfile } from '../../../types';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from '../../../utils/vipCorner';
 import { formatFCFA } from '../../../utils/formatters';
+import { PRICING_CONFIG } from '../../../data/categoriesData';
 import { PreviewQuoteResult } from '../../../services/singpay';
 
 interface Step4PricingProps {
@@ -18,6 +19,7 @@ interface Step4PricingProps {
   transactionType: TransactionType;
   propertyType?: string;
   vehicleCategory?: string;
+  isJobSeeker?: boolean;
   price: number | '';
   onPriceChange: (val: number | '') => void;
   priceMax: number | '';
@@ -44,6 +46,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
   transactionType,
   propertyType,
   vehicleCategory,
+  isJobSeeker = false,
   price,
   onPriceChange,
   priceMax,
@@ -95,7 +98,9 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           <DollarSign className="w-5 h-5 text-emerald-600 shrink-0" />
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
             {isEmploiCategory
-              ? 'Rémunération / Salaire proposé ou désiré (en FCFA)'
+              ? isJobSeeker
+                ? 'Salaire minimum souhaité (en FCFA)'
+                : 'Rémunération / Salaire proposé (en FCFA)'
               : isFreeCategory
               ? "Tarification de l'annonce"
               : 'Prix du bien ou de la prestation (en FCFA)'}
@@ -115,7 +120,11 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-bold text-slate-600 mb-1">
-                {isEmploiCategory ? 'Montant minimum ou salaire *' : 'Prix en FCFA *'}
+                {isJobSeeker
+                  ? 'Salaire minimum souhaité *'
+                  : isEmploiCategory
+                  ? 'Montant minimum ou salaire *'
+                  : 'Prix en FCFA *'}
               </label>
               <input
                 type="number"
@@ -147,7 +156,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           </div>
         )}
 
-        {isEmploiCategory && (
+        {isEmploiCategory && !isJobSeeker && (
           <div>
             <label className="block text-xs font-bold text-slate-600 mb-1">
               Fourchette haute / Salaire max (facultatif)
@@ -202,32 +211,25 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           </h3>
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <button
-            type="button"
-            onClick={() => onDurationDaysChange(15)}
-            className={`p-3 rounded-xl border-2 text-center transition-all cursor-pointer min-h-[56px] ${
-              durationDays === 15
-                ? 'bg-emerald-50 border-emerald-600 ring-2 ring-emerald-400 text-emerald-950 font-black'
-                : 'bg-white border-slate-200 text-slate-700 font-bold hover:bg-slate-100'
-            }`}
-          >
-            <span className="text-sm block">15 Jours</span>
-            <span className="text-[10px] text-slate-500 font-normal">Diffusion courte</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onDurationDaysChange(30)}
-            className={`p-3 rounded-xl border-2 text-center transition-all cursor-pointer min-h-[56px] ${
-              durationDays === 30
-                ? 'bg-emerald-50 border-emerald-600 ring-2 ring-emerald-400 text-emerald-950 font-black'
-                : 'bg-white border-slate-200 text-slate-700 font-bold hover:bg-slate-100'
-            }`}
-          >
-            <span className="text-sm block">30 Jours (Recommandé)</span>
-            <span className="text-[10px] text-slate-500 font-normal">Diffusion maximale</span>
-          </button>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+          {PRICING_CONFIG.durations.map((d) => (
+            <button
+              key={d.days}
+              type="button"
+              aria-pressed={durationDays === d.days}
+              onClick={() => onDurationDaysChange(d.days)}
+              className={`p-3 rounded-xl border-2 text-center transition-all cursor-pointer min-h-[56px] ${
+                durationDays === d.days
+                  ? 'bg-emerald-50 border-emerald-600 ring-2 ring-emerald-400 text-emerald-950'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span className="text-xs font-extrabold block">{d.label}</span>
+              <span className="text-sm font-black text-emerald-700 block mt-1">
+                {isExempt ? '0 FCFA (VIP)' : formatFCFA(d.price)}
+              </span>
+            </button>
+          ))}
         </div>
       </div>
 
