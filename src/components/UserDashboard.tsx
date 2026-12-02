@@ -1294,8 +1294,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
                           <div className="text-emerald-700 font-black text-sm">
                             {formatAdPrice(ad)}
-                            {ad.priceUnit && (
-                              <span className="text-xs text-slate-500 font-medium">/{formatPriceUnit(ad.priceUnit, isJobAd(ad))}</span>
+                            {formatPriceUnit(ad.priceUnit, isJobAd(ad)) && (
+                              <span className="text-xs text-slate-500 font-medium"> {formatPriceUnit(ad.priceUnit, isJobAd(ad))}</span>
                             )}
                           </div>
                         </div>

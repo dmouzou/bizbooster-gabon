@@ -43,7 +43,7 @@ export const BizboosterLogo: React.FC<BizboosterLogoProps> = ({
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx="150" cy="94" r="6" fill="#4664B2" />
+      <circle cx="150" cy="94" r="9" fill="#4664B2" />
     </svg>
   );
 

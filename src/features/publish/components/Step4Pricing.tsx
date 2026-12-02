@@ -234,7 +234,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
       </div>
 
       {/* 4. Option Boost "En tête de liste" */}
-      <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-300 rounded-2xl p-4 space-y-2">
+      <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-amber-400 rounded-2xl p-4 space-y-2 shadow-2xs">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Sparkles className="w-5 h-5 text-emerald-600 shrink-0" />

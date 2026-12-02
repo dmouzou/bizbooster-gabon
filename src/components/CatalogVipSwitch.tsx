@@ -12,7 +12,7 @@ export const CatalogVipSwitch: React.FC<CatalogVipSwitchProps> = ({ isVipActive,
   <div
     role="group"
     aria-label="Choisir les annonces affichées"
-    className="grid grid-cols-2 gap-1 bg-white p-1 rounded-2xl border-2 border-amber-300 shadow-sm w-full max-w-md mx-auto"
+    className="grid grid-cols-2 gap-1 bg-white p-1 rounded-2xl border border-slate-200 shadow-sm w-full max-w-md mx-auto"
     id="catalog-vip-switch"
   >
     <button

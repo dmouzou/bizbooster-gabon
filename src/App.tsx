@@ -2789,35 +2789,131 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       </main>
 
       {/* Frontend Footer - Extra bottom padding on mobile/tablet so floating bottom nav doesn't overlap footer */}
-      <footer className="bg-white border-t border-slate-200 mt-12 py-8 pb-36 lg:pb-8 text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col md:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <BizboosterLogo variant="mark" iconSize={36} className="shrink-0" />
-            <div>
-              <p className="font-extrabold text-slate-900 text-sm">
-                BIZBOOSTER GABON • Solution anti-perte de temps
+      <footer className="bg-emerald-950 text-emerald-100 border-t border-emerald-900 mt-14 pt-10 pb-28 lg:pb-10 text-xs">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-8 pb-8 border-b border-emerald-900/80">
+            {/* Brand Column */}
+            <div className="space-y-3">
+              <BizboosterLogo variant="horizontal" theme="dark" iconSize={38} />
+              <p className="text-emerald-200/80 text-xs leading-relaxed">
+                Portail gabonais de petites annonces entre particuliers et professionnels dans les 9 provinces du Gabon.
               </p>
-              <p className="text-[11px] text-slate-400">
-                Immobilier (9 provinces) • Matériel Roulant • Bric-à-Brac • Emploi • Cours à Domicile • Nécrologie
+              <div className="inline-flex items-center gap-1.5 bg-emerald-900/70 border border-emerald-800 px-2.5 py-1 rounded-full text-[11px] font-semibold text-emerald-200">
+                <span className="w-2 h-2 rounded-full bg-amber-400" />
+                <span>Libreville • Port-Gentil • Franceville • Oyem</span>
+              </div>
+            </div>
+
+            {/* Categories Column */}
+            <div className="space-y-3">
+              <h3 className="text-[11px] font-black uppercase tracking-wider text-amber-400">
+                Catégories (9 rubriques)
+              </h3>
+              <ul className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs text-emerald-200/90">
+                {(
+                  [
+                    ['IMMOBILIER', 'Immobilier'],
+                    ['MATERIEL_ROULANT', 'Matériel roulant'],
+                    ['EMPLOI', 'Emploi & Bâtiment'],
+                    ['BRIC_A_BRAC', 'Bric-à-Brac'],
+                    ['EVENEMENTS', 'Événements'],
+                    ['COURS_A_DOMICILE', 'Cours à domicile'],
+                    ['AUTRES_EMPLOIS', 'Autres emplois'],
+                    ['ALL', 'Tout voir'],
+                  ] as const
+                ).map(([cat, label]) => (
+                  <li key={cat}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFrontendTab('catalog');
+                        setActiveCategory(cat);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="hover:text-amber-300 transition-colors cursor-pointer text-left"
+                    >
+                      {label}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {/* Navigation & Legal Column */}
+            <div className="space-y-3">
+              <h3 className="text-[11px] font-black uppercase tracking-wider text-amber-400">
+                Plateforme & Informations
+              </h3>
+              <ul className="space-y-2 text-xs text-emerald-200/90">
+                <li>
+                  <button
+                    type="button"
+                    onClick={handleTriggerPublish}
+                    className="hover:text-amber-300 transition-colors cursor-pointer font-semibold"
+                  >
+                    + Déposer une annonce
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (currentUser) {
+                        setFrontendTab('user-dashboard');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      } else {
+                        if (!authReady) {
+                          showToast("Initialisation de votre session en cours, veuillez patienter...");
+                          return;
+                        }
+                        setPostLoginIntent('DASHBOARD');
+                        setAuthTriggerPurpose('DASHBOARD');
+                        setIsPhoneAuthOpen(true);
+                      }
+                    }}
+                    className="hover:text-amber-300 transition-colors cursor-pointer"
+                  >
+                    {currentUser ? 'Mon Espace Annonceur' : 'Connexion Annonceur'}
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => setIsCguModalOpen(true)}
+                    className="hover:text-amber-300 underline underline-offset-2 transition-colors cursor-pointer text-left"
+                  >
+                    Conditions Générales (CGU) & Non-responsabilité
+                  </button>
+                </li>
+              </ul>
+            </div>
+
+            {/* Trust & Mobile Money Column */}
+            <div className="space-y-3">
+              <h3 className="text-[11px] font-black uppercase tracking-wider text-amber-400">
+                Paiements & Sécurité
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                <span className="inline-flex items-center gap-1.5 bg-red-500/15 border border-red-400/30 text-red-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
+                  ✓ Airtel Money
+                </span>
+                <span className="inline-flex items-center gap-1.5 bg-sky-500/15 border border-sky-400/30 text-sky-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
+                  ✓ Moov Money
+                </span>
+              </div>
+              <p className="text-[11px] text-emerald-200/80 leading-relaxed">
+                Consultation 100% gratuite • Vente & Location • Modération active des publications.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => setIsCguModalOpen(true)}
-              className="text-slate-600 hover:text-emerald-700 underline cursor-pointer transition-colors"
-            >
-              Conditions Générales (CGU) & Clause de Non-responsabilité
-            </button>
-            <span className="text-emerald-700">✓ Vente & Location</span>
-            <span className="text-red-600">✓ Airtel Money Gabon</span>
-            <span className="text-blue-600">✓ Moov Money Gabon</span>
+          <div className="pt-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-emerald-300/75">
+            <span>© {new Date().getFullYear()} BIZBOOSTER Gabon — Solution anti-perte de temps</span>
+            <span>Paiements mobiles sécurisés • Gabon</span>
           </div>
         </div>
         {/* Spacer guarantee: BottomTabBar on mobile/tablet will never cover footer content */}
-        <div className="h-16 lg:hidden" aria-hidden="true" />
+        <div className="h-12 lg:hidden" aria-hidden="true" />
       </footer>
 
       {/* MODALS */}

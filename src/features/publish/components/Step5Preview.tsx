@@ -120,9 +120,9 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
             <span className="text-xl font-extrabold text-emerald-700">
               {isFreeCategory ? 'Gratuit / Entrée libre' : `${isJobSeeker ? 'Min. ' : ''}${formatFCFA(displayPrice)}`}
             </span>
-            {!isFreeCategory && priceUnit !== 'total' && (
+            {!isFreeCategory && formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && (
               <span className="text-xs text-slate-500 font-semibold">
-                /{formatPriceUnit(priceUnit)}
+                {formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS')}
               </span>
             )}
           </div>
