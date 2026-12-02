@@ -623,19 +623,20 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       fallbackTitle="Anomalie d'affichage dans le Cockpit Administrateur"
       onReset={handleSwitchToFrontend}
     >
-      {adminListenerError && (
-        <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex items-center justify-between gap-3">
-          <span>{adminListenerError}</span>
-          <button
-            type="button"
-            onClick={() => setAdminListenerError(null)}
-            className="underline shrink-0 cursor-pointer"
-          >
-            Masquer
-          </button>
-        </div>
-      )}
-      <AdminPanel
+      <div className="min-h-screen bg-slate-100">
+        {adminListenerError && (
+          <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex items-center justify-between gap-3">
+            <span>{adminListenerError}</span>
+            <button
+              type="button"
+              onClick={() => setAdminListenerError(null)}
+              className="underline shrink-0 cursor-pointer"
+            >
+              Masquer
+            </button>
+          </div>
+        )}
+        <AdminPanel
         currentUser={currentAdmin}
         ads={allAds}
         users={users}
@@ -679,10 +680,11 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
           cancelText="Annuler"
         />
       )}
-      <AppAlertModal
-        config={alertModalConfig}
-        onClose={() => setAlertModalConfig(null)}
-      />
+        <AppAlertModal
+          config={alertModalConfig}
+          onClose={() => setAlertModalConfig(null)}
+        />
+      </div>
     </ErrorBoundary>
   );
 }
