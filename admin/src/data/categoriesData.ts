@@ -31,7 +31,7 @@ export const BRIC_A_BRAC_CATEGORIES: BricABracCategory[] = [
   'Autres objets'
 ];
 
-export const DOMESTIC_JOB_TYPES: DomesticJobType[] = [
+export const HOME_JOB_TYPES: DomesticJobType[] = [
   'Nounous (garde-bébé)',
   'Cuisiniers',
   'Gardiens de nuit / de jour',
@@ -40,6 +40,22 @@ export const DOMESTIC_JOB_TYPES: DomesticJobType[] = [
   'Femmes de ménage / Repassage',
   'Chauffeurs particuliers'
 ];
+
+export const BUILDING_JOB_TYPES: DomesticJobType[] = [
+  'Maçons',
+  'Plombiers',
+  'Carreleurs',
+  'Peintres',
+  'Électriciens',
+  'Menuisiers',
+  'Plâtriers / Plafonniers',
+  'Soudeurs / Ferrailleurs',
+  'Charpentiers / Couvreurs',
+  'Manœuvres de chantier',
+  'Autres métiers du bâtiment'
+];
+
+export const DOMESTIC_JOB_TYPES: DomesticJobType[] = [...HOME_JOB_TYPES, ...BUILDING_JOB_TYPES];
 
 export const NECROLOGIE_MINISTRIES: NecrologieMinistry[] = [
   'Éducation nationale',

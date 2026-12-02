@@ -1,7 +1,7 @@
 import React from 'react';
 import { Briefcase, UserCheck, Users, MapPin, RotateCcw } from 'lucide-react';
 import { JobAdKind, DomesticJobType } from '../types';
-import { DOMESTIC_JOB_TYPES } from '../data/categoriesData';
+import { JobTypeOptions } from './JobTypeOptions';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 
 interface EmploiFilterBarProps {
@@ -55,7 +55,7 @@ export const EmploiFilterBar: React.FC<EmploiFilterBarProps> = ({
           </div>
           <div>
             <h4 className="font-black text-sm text-white flex items-center gap-2">
-              <span>Rubrique Emploi & Personnel Domestique</span>
+              <span>Rubrique Emploi Maison & Bâtiment</span>
               <span className="text-[10px] font-bold uppercase tracking-wider bg-purple-900/80 text-purple-200 px-2 py-0.5 rounded-sm">
                 Gabon
               </span>
@@ -129,7 +129,7 @@ export const EmploiFilterBar: React.FC<EmploiFilterBarProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 border-t border-purple-900/50">
         <div>
           <label className="block text-[10px] font-bold uppercase tracking-wider text-purple-300 mb-1">
-            Métier Domestique
+            Métier
           </label>
           <select
             value={selectedJobType}
@@ -137,11 +137,7 @@ export const EmploiFilterBar: React.FC<EmploiFilterBarProps> = ({
             className="w-full bg-purple-950/70 border border-purple-700/60 rounded-xl px-3 py-2 text-xs text-white focus:outline-hidden focus:border-purple-400"
           >
             <option value="ALL">Tous les métiers</option>
-            {DOMESTIC_JOB_TYPES.map((jt) => (
-              <option key={jt} value={jt}>
-                {jt}
-              </option>
-            ))}
+            <JobTypeOptions />
           </select>
         </div>
 

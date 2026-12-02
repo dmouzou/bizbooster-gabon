@@ -11,7 +11,7 @@ export interface EmploiFormValues {
 
 export const emploiSchema: CategorySchema<EmploiFormValues> = {
   category: 'EMPLOI',
-  label: 'Emploi Domestique',
+  label: 'Emploi Maison & Bâtiment',
   fields: [
     {
       name: 'jobKind',

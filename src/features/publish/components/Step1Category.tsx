@@ -163,7 +163,7 @@ export const Step1Category: React.FC<Step1CategoryProps> = ({
             }`}
           >
             <Briefcase className="w-5 h-5 mx-auto mb-1 text-purple-600" />
-            <span className="text-xs block">EMPLOI MAISONS</span>
+            <span className="text-xs block">EMPLOI MAISON & BÂTIMENT</span>
           </button>
 
           <button

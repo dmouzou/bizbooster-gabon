@@ -167,8 +167,8 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
     },
     {
       id: 'EMPLOI',
-      label: '4. EMPLOI & MAISONS',
-      subtitle: 'Nounous, Cuisiniers, Gardiens',
+      label: '4. EMPLOI MAISON & BÂTIMENT',
+      subtitle: 'Nounous, Maçons, Plombiers, Peintres',
       icon: <Briefcase className="w-5 h-5" />,
     },
     {

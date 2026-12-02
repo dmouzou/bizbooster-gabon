@@ -1,3 +1,4 @@
+import { JobTypeOptions } from '../../../components/JobTypeOptions';
 import React from 'react';
 import {
   Building2,
@@ -35,7 +36,6 @@ import {
 import {
   PROPERTY_TYPES,
   BRIC_A_BRAC_CATEGORIES,
-  DOMESTIC_JOB_TYPES,
   NECROLOGIE_MINISTRIES,
   AVIS_RECHERCHE_CATEGORIES,
   EVENT_TYPES,
@@ -358,7 +358,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
           <div className="flex items-center gap-2">
             <Briefcase className="w-4 h-4 text-purple-600" />
             <span className="font-black text-xs text-slate-800 uppercase tracking-wide">
-              Métiers & Emplois de Maisons
+              Métiers de la Maison & du Bâtiment
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -377,18 +377,14 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
             </div>
             <div>
               <label className="block text-xs font-bold text-slate-600 mb-1">
-                Métier domestique *
+                Métier *
               </label>
               <select
                 value={domesticJobType}
                 onChange={(e) => onDomesticJobTypeChange(e.target.value as DomesticJobType)}
                 className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-purple-500 min-h-[44px]"
               >
-                {DOMESTIC_JOB_TYPES.map((j) => (
-                  <option key={j} value={j}>
-                    {j}
-                  </option>
-                ))}
+                <JobTypeOptions />
               </select>
             </div>
           </div>

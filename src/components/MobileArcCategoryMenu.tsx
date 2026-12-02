@@ -42,8 +42,8 @@ const CATEGORIES: CategoryItem[] = [
   },
   {
     id: 'EMPLOI',
-    label: '4. EMPLOI & MAISONS',
-    subtitle: 'Nounous, Cuisiniers, Gardiens',
+    label: '4. EMPLOI MAISON & BÂTIMENT',
+    subtitle: 'Nounous, Maçons, Plombiers, Peintres',
     icon: <Briefcase className="w-4 h-4" />,
     color: 'purple',
   },

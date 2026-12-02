@@ -1,3 +1,4 @@
+import { JobTypeOptions } from './JobTypeOptions';
 import React, { useState, useEffect } from 'react';
 import {
   X,
@@ -698,7 +699,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                 { key: 'IMMOBILIER', label: 'Immobilier', icon: Building2 },
                 { key: 'MATERIEL_ROULANT', label: 'Véhicules', icon: Car },
                 { key: 'BRIC_A_BRAC', label: 'Bric-à-Brac', icon: ShoppingBag },
-                { key: 'EMPLOI', label: 'Emploi Domestique', icon: Briefcase },
+                { key: 'EMPLOI', label: 'Emploi Maison & Bâtiment', icon: Briefcase },
                 { key: 'COURS_A_DOMICILE', label: 'Cours à Domicile', icon: GraduationCap },
                 { key: 'NECROLOGIE', label: 'Nécrologie', icon: Heart },
                 { key: 'AVIS_DE_RECHERCHE', label: 'Avis de Recherche', icon: Search },
@@ -782,24 +783,14 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 mb-1">
-                      Métier Domestique :
+                      Métier :
                     </label>
                     <select
                       value={domesticJobType}
                       onChange={(e) => setDomesticJobType(e.target.value as DomesticJobType)}
                       className="w-full text-xs font-bold bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-slate-800 focus:outline-emerald-500"
                     >
-                      {[
-                        'Nounous (garde-bébé)',
-                        'Cuisiniers',
-                        'Gardiens de nuit / de jour',
-                        'Jardiniers',
-                        'Assistants aux personnes âgées',
-                        'Femmes de ménage / Repassage',
-                        'Chauffeurs particuliers',
-                      ].map((jt) => (
-                        <option key={jt} value={jt}>{jt}</option>
-                      ))}
+                      <JobTypeOptions />
                     </select>
                   </div>
                 </div>

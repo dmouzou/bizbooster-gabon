@@ -1,3 +1,4 @@
+import { JobTypeOptions } from './JobTypeOptions';
 import React, { useState, useMemo } from 'react';
 import { ChevronDown, ChevronUp, RotateCcw, Check, Sparkles } from 'lucide-react';
 import { Sheet } from './ui/Sheet';
@@ -16,7 +17,6 @@ import {
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import {
   PROPERTY_TYPES,
-  DOMESTIC_JOB_TYPES,
   NECROLOGIE_MINISTRIES,
   TUTORING_SUBJECTS,
   TUTORING_LEVELS,
@@ -523,12 +523,8 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
                 onChange={(e) => onChangeEmploiJobType(e.target.value)}
                 className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
               >
-                <option value="ALL">Tous les métiers domestiques</option>
-                {DOMESTIC_JOB_TYPES.map((job) => (
-                  <option key={job} value={job}>
-                    {job}
-                  </option>
-                ))}
+                <option value="ALL">Tous les métiers</option>
+                <JobTypeOptions />
               </select>
             </div>
           </FilterSection>

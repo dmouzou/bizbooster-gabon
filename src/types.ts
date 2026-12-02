@@ -52,7 +52,18 @@ export type DomesticJobType =
   | 'Jardiniers'
   | 'Assistants aux personnes âgées'
   | 'Femmes de ménage / Repassage'
-  | 'Chauffeurs particuliers';
+  | 'Chauffeurs particuliers'
+  | 'Maçons'
+  | 'Plombiers'
+  | 'Carreleurs'
+  | 'Peintres'
+  | 'Électriciens'
+  | 'Menuisiers'
+  | 'Plâtriers / Plafonniers'
+  | 'Soudeurs / Ferrailleurs'
+  | 'Charpentiers / Couvreurs'
+  | 'Manœuvres de chantier'
+  | 'Autres métiers du bâtiment';
 
 export type NecrologieMinistry = 
   | 'Éducation nationale'

@@ -43,7 +43,7 @@ export const OFFICIAL_CATEGORIES: { key: MainCategory; label: string; color: str
   { key: 'IMMOBILIER', label: 'Immobilier', color: '#059669' },
   { key: 'MATERIEL_ROULANT', label: 'Matériel Roulant', color: '#0284c7' },
   { key: 'BRIC_A_BRAC', label: 'Bric-à-Brac', color: '#f59e0b' },
-  { key: 'EMPLOI', label: 'Emploi Domestique', color: '#9333ea' },
+  { key: 'EMPLOI', label: 'Emploi Maison & Bâtiment', color: '#9333ea' },
   { key: 'COURS_A_DOMICILE', label: 'Cours à Domicile', color: '#10b981' },
   { key: 'NECROLOGIE', label: 'Nécrologie', color: '#64748b' },
   { key: 'AVIS_DE_RECHERCHE', label: 'Avis de Recherche', color: '#dc2626' },

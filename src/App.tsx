@@ -101,7 +101,7 @@ const CATEGORY_NAMES_MAP: Record<string, string> = {
   IMMOBILIER: 'immobilier logement habitat villa maison appartement studio terrain parcelle bureau entrepot vente location',
   MATERIEL_ROULANT: 'materiel roulant vehicule voiture moto camion engin btp bateau pirogue automobile vente location',
   BRIC_A_BRAC: 'bric a brac equipement occasion electronique smartphone electromenager informatique meubles decoration mode vetement bricolage',
-  EMPLOI: 'emploi emplois domestiques metiers de maison nounou garde bebe cuisinier gardien jardinier femme de menage repassage chauffeur particulier travail',
+  EMPLOI: 'emploi emplois domestiques metiers de maison batiment macon plombier carreleur peintre electricien menuisier soudeur charpentier couvreur platrier chantier nounou garde bebe cuisinier gardien jardinier femme de menage repassage chauffeur particulier travail',
   COURS_A_DOMICILE: 'cours a domicile soutien scolaire repetiteur tuteur enseignant mathematiques physique chimie francais anglais philosophie informatique',
   NECROLOGIE: 'necrologie avis d obseques deces hommage disparition veillee mortuaire enterrement inhumation funerailles eglise cimetiere',
   AVIS_DE_RECHERCHE: 'avis de recherche alerte disparition personne disparue objet egare animal perdu document officiel titre foncier temoin recherche recompense signalement urgence',

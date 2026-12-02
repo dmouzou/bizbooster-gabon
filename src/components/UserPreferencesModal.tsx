@@ -18,7 +18,7 @@ interface UserPreferencesModalProps {
 const CATEGORY_CHOICES: { id: MainCategory; label: string; icon: React.ReactNode }[] = [
   { id: 'IMMOBILIER', label: 'Immobilier (Vente & Location)', icon: <Building2 className="w-4 h-4" /> },
   { id: 'MATERIEL_ROULANT', label: 'Véhicules & Matériel Roulant', icon: <Car className="w-4 h-4" /> },
-  { id: 'EMPLOI', label: 'Emploi & Métiers de maison', icon: <Briefcase className="w-4 h-4" /> },
+  { id: 'EMPLOI', label: 'Emploi Maison & Bâtiment', icon: <Briefcase className="w-4 h-4" /> },
   { id: 'AUTRES_EMPLOIS', label: 'Autres Emplois (Offres & CV)', icon: <UserCheck className="w-4 h-4" /> },
   { id: 'BRIC_A_BRAC', label: 'Bric-à-Brac & Équipements', icon: <Package className="w-4 h-4" /> },
   { id: 'COURS_A_DOMICILE', label: 'Cours à Domicile', icon: <GraduationCap className="w-4 h-4" /> },

@@ -145,7 +145,7 @@ describe('Phase 5 : FilterSheet & ActiveFilterChips', () => {
       expect(html).toContain('Offre / Demande &amp; Métier');
       expect(html).toContain('Offres d&#x27;emploi');
       expect(html).toContain('Demandeurs');
-      expect(html).toContain('Tous les métiers domestiques');
+      expect(html).toContain('Tous les métiers');
     });
 
     it('affiche les options spécifiques de la catégorie Nécrologie', () => {
