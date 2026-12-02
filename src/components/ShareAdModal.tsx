@@ -3,6 +3,7 @@ import { X, Copy, Check, Share2, Smartphone } from 'lucide-react';
 import { Ad } from '../types';
 import { formatAdPrice } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
+import { getCategoryLabel } from '../data/categoriesData';
 
 interface ShareAdModalProps {
   isOpen: boolean;
@@ -144,7 +145,7 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
             />
             <div className="overflow-hidden flex-1 min-w-0">
               <span className="text-[10px] font-black uppercase text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
-                {ad.mainCategory}
+                {getCategoryLabel(ad.mainCategory)}
               </span>
               <h4 className="font-extrabold text-xs text-slate-900 truncate mt-1">{ad.title}</h4>
               <p className="text-sm font-black text-slate-900">{formatAdPrice(ad)}</p>

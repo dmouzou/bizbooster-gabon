@@ -26,8 +26,13 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [startX, setStartX] = useState(0);
   const [scrollLeftState, setScrollLeftState] = useState(0);
+  const didDragRef = useRef(false);
 
   const handleSelect = (category: MainCategory | 'ALL') => {
+    if (didDragRef.current) {
+      didDragRef.current = false;
+      return;
+    }
     if (onSelectCategory) onSelectCategory(category);
     if (setActiveCategory) setActiveCategory(category);
   };
@@ -69,13 +74,12 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
     }
   };
 
-  // Convert vertical mouse wheel to horizontal scrolling (no Shift key required)
+  // Only handle horizontal mouse wheel so vertical page scroll is never hijacked (U11)
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (scrollContainerRef.current && e.deltaY !== 0) {
+    if (scrollContainerRef.current && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const el = scrollContainerRef.current;
-      const maxScroll = el.scrollWidth - el.clientWidth;
-      if (maxScroll > 0) {
-        el.scrollLeft += e.deltaY;
+      if (el.scrollWidth > el.clientWidth) {
+        el.scrollLeft += e.deltaX;
         updateScrollState();
       }
     }
@@ -84,6 +88,7 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
   // Drag-to-scroll support for mouse on categories
   const handleMouseDown = (e: React.MouseEvent) => {
     if (!scrollContainerRef.current) return;
+    didDragRef.current = false;
     setIsDragging(true);
     setStartX(e.pageX - scrollContainerRef.current.offsetLeft);
     setScrollLeftState(scrollContainerRef.current.scrollLeft);
@@ -91,8 +96,11 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
 
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!isDragging || !scrollContainerRef.current) return;
-    e.preventDefault();
     const x = e.pageX - scrollContainerRef.current.offsetLeft;
+    if (Math.abs(x - startX) > 6) {
+      didDragRef.current = true;
+    }
+    e.preventDefault();
     const walk = (x - startX) * 1.5;
     scrollContainerRef.current.scrollLeft = scrollLeftState - walk;
     updateScrollState();
@@ -100,6 +108,9 @@ export const CategoryBar: React.FC<CategoryBarProps> = ({
 
   const handleMouseUpOrLeave = () => {
     setIsDragging(false);
+    setTimeout(() => {
+      didDragRef.current = false;
+    }, 50);
   };
 
   // Interactive slider track click

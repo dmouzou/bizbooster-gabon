@@ -1,20 +1,27 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# BIZBOOSTER Gabon
 
-# Run and deploy your AI Studio app
+Plateforme web d'annonces classées au Gabon (Immobilier, Matériel Roulant, Bric-à-Brac, Emploi Maison & Bâtiment, Cours à Domicile, Nécrologie, Avis de Recherche, Autres Emplois et Événements) avec paiement Mobile Money (SingPay : Airtel Money & Moov Money) et cockpit d'administration séparé.
 
-This contains everything you need to run your app locally.
+## Prérequis
 
-View your app in AI Studio: https://ai.studio/apps/40e1005a-4f35-4aef-84a6-5ba4c3f168d4
+- Node.js 24 (`functions/package.json` cible Node 24)
+- Firebase CLI (`firebase-tools`) pour le déploiement et les émulateurs
 
-## Run Locally
+## Installation locale
 
-**Prerequisites:**  Node.js
+```bash
+npm ci
+npm --prefix admin ci
+npm --prefix functions ci
+```
 
+Configurer les variables Firebase Web (`VITE_FIREBASE_*`) dans `.env.local` à la racine du projet.
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## Commandes principales
+
+- `npm run dev` : lance le frontend (`:3000`) et le panneau admin (`:3001`)
+- `npm run lint` : vérification TypeScript (`tsc --noEmit`)
+- `npm run build` : compilation production de `dist-frontend/` et `dist-admin/`
+- `npm run check:budget` : vérifie la taille gzip du bundle principal (`<= 150 KB`)
+- `npm test` : suite de tests Vitest frontend/contrat
+- `npm --prefix functions run lint && npm --prefix functions run build` : lint et compilation des Cloud Functions v2

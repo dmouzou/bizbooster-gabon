@@ -89,3 +89,18 @@ export async function pollSingPayStatus(params: {
   const response = await callable(params);
   return response.data;
 }
+
+/**
+ * Rattache un paiement AD_PUBLISH validé à une annonce en attente de paiement (P3 / P10).
+ */
+export async function attachAdPayment(params: {
+  adId: string;
+  paymentReference: string;
+}): Promise<{ success: boolean; adId: string; status: string }> {
+  const callable = httpsCallable<
+    { adId: string; paymentReference: string },
+    { success: boolean; adId: string; status: string }
+  >(functions, 'attachAdPayment');
+  const response = await callable(params);
+  return response.data;
+}

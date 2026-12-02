@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "bizbooster-gabon",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev.mjs",
@@ -30,7 +30,6 @@
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "recharts": "^3.10.1",
-    "vite": "^6.2.3",
     "web-vitals": "^6.2.3"
   },
   "devDependencies": {

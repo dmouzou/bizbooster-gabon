@@ -1,8 +1,6 @@
 {
   "projects": {
-    "default": "bizbooster-gabon",
-    "global-af-dev": "global-af-dev",
-    "global-af-live": "global-af-live"
+    "default": "bizbooster-gabon"
   },
   "targets": {
     "bizbooster-gabon": {

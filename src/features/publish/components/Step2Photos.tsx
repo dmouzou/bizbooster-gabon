@@ -316,7 +316,8 @@ export const Step2Photos: React.FC<Step2PhotosProps> = ({
             </div>
           </div>
           <p className="text-[11px] text-teal-800 leading-relaxed">
-            Pour garantir le sérieux des candidatures présentées aux employeurs gabonais, l'attachement d'un CV au format .pdf, .docx ou .md (max 15 Mo) est obligatoire.
+            Pour garantir le sérieux des candidatures présentées aux employeurs gabonais, l'attachement d'un CV au format .pdf, .docx ou .md (max 15 Mo) est obligatoire.{' '}
+            <strong>Avis de confidentialité :</strong> les visiteurs et recruteurs connectés consultant votre annonce pourront télécharger ce document ; évitez d'y inclure des données bancaires ou d'identité sensibles (CNI, passeport).
           </p>
 
           {cvFile ? (

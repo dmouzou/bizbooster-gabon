@@ -25,8 +25,7 @@ export async function assertSuperAdmin(request: {
   const tokenRole = request.auth.token.role;
   const isTokenSuperAdmin =
     tokenRole === "SUPER_ADMIN" ||
-    tokenRole === "SUPER ADMIN" ||
-    request.auth.token.isSuperAdmin === true;
+    tokenRole === "SUPER ADMIN";
 
   if (isTokenSuperAdmin) {
     return request.auth.uid;
@@ -39,8 +38,7 @@ export async function assertSuperAdmin(request: {
     const dbRole = userData.role;
     if (
       dbRole === "SUPER_ADMIN" ||
-      dbRole === "SUPER ADMIN" ||
-      userData.isSuperAdmin === true
+      dbRole === "SUPER ADMIN"
     ) {
       return request.auth.uid;
     }

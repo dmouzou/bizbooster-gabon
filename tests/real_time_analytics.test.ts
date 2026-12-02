@@ -106,8 +106,8 @@ describe('Étape 6.2 : RealTimeAnalytics (I-01 - Données réelles, 8 catégorie
       })
     );
 
-    expect(html).toContain('Répartition par Catégorie (8 Catégories Officielles)');
-    expect(html).toMatch(/Distribution de l.*offre entre les 8 pôles thématiques de BIZBOOSTER/);
+    expect(html).toContain('Répartition par Catégorie (9 Catégories Officielles)');
+    expect(html).toMatch(/Distribution de l.*offre entre les 9 pôles thématiques de BIZBOOSTER/);
   });
 
   it('ne replie pas de force les annonces sans province sur Estuaire', () => {

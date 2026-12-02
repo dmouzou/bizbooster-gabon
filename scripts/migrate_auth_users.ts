@@ -25,7 +25,13 @@ if (getApps().length === 0) {
 const db = getFirestore();
 const auth = getAuth();
 
-const isDryRun = !process.argv.includes('--execute') && !process.argv.includes('--cleanup-passwords');
+const hasExecuteFlag = process.argv.includes('--execute') || process.argv.includes('--cleanup-passwords');
+const hasConfirmProd = process.argv.includes('--confirm-prod');
+if (hasExecuteFlag && !hasConfirmProd) {
+  console.error('Refus de sécurité : ajoutez --confirm-prod en plus de --execute ou --cleanup-passwords pour exécuter en base.');
+  process.exit(1);
+}
+const isDryRun = !hasExecuteFlag || !hasConfirmProd;
 const isCleanupPasswords = process.argv.includes('--cleanup-passwords');
 
 function normalizePhone(input: string): { e164: string; digits: string } {

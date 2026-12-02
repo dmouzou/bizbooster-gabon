@@ -355,10 +355,10 @@ describe('Firestore Security Rules (Phase 1)', () => {
       })
     );
 
-    // 2. Rapport authentifié avec bon ID adId_uid et status PENDING -> réussi
+    // 2. Rapport authentifié avec bon ID adId_uid -> désormais refusé côté client (création uniquement via reportAd)
     const reporterDb = testEnv.authenticatedContext('reporter_123').firestore();
     const validReportRef = doc(reporterDb, 'reports', 'ad_1_reporter_123');
-    await assertSucceeds(
+    await assertFails(
       setDoc(validReportRef, {
         adId: 'ad_1',
         reason: 'Arnaque financière',

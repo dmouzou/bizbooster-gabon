@@ -11,16 +11,31 @@ export async function compressImageForUpload(
   maxDimension: number = 1280,
   quality: number = 0.82
 ): Promise<{ blob: Blob; mimeType: string }> {
-  // Si ce n'est pas une image traitable (ex. svg ou pdf), on retourne tel quel
-  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-    return { blob: file, mimeType: file.type || 'application/octet-stream' };
+  // S19 : Bloquer le SVG côté client (risque XSS / non autorisé en Storage)
+  if (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
+    throw new Error('Les fichiers SVG ne sont pas autorisés. Utilisez JPEG, PNG ou WebP.');
   }
 
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
+  // Si ce n'est pas une image (ex. PDF pour KYC), on retourne tel quel
+  if (file.type === 'application/pdf') {
+    return { blob: file, mimeType: 'application/pdf' };
+  }
+
+  const isHeic =
+    file.type === 'image/heic' ||
+    file.type === 'image/heif' ||
+    /\.(heic|heif)$/i.test(file.name);
+
+  if (!file.type.startsWith('image/') && !isHeic) {
+    throw new Error('Format de fichier non pris en charge. Utilisez JPEG, PNG ou WebP.');
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = () => {
+      try {
         let { width, height } = img;
 
         // Redimensionnement proportionnel si supérieur au plafond
@@ -40,23 +55,24 @@ export async function compressImageForUpload(
 
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          // Fallback sur le fichier d'origine en cas d'indisponibilité canvas
-          resolve({ blob: file, mimeType: file.type });
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error('Traitement image indisponible sur ce navigateur.'));
           return;
         }
 
-        // Fond blanc propre pour les éventuelles transparences PNG
+        // Fond blanc propre pour les éventuelles transparences PNG et suppression EXIF/GPS par ré-encodage
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
+        URL.revokeObjectURL(objectUrl);
 
         const tryJpeg = () => {
           canvas.toBlob(
             (blob) => {
-              if (blob && blob.size < file.size) {
+              if (blob) {
                 resolve({ blob, mimeType: 'image/jpeg' });
               } else {
-                resolve({ blob: file, mimeType: file.type });
+                reject(new Error('Échec de la conversion de l’image en JPEG.'));
               }
             },
             'image/jpeg',
@@ -64,16 +80,12 @@ export async function compressImageForUpload(
           );
         };
 
-        // Priorité au WebP (plus compact à qualité égale) avec fallback JPEG
+        // Priorité au WebP (plus compact à qualité égale) avec fallback JPEG (jamais le fichier brut EXIF)
         try {
           canvas.toBlob(
             (blob) => {
               if (blob && blob.type === 'image/webp') {
-                if (blob.size < file.size) {
-                  resolve({ blob, mimeType: 'image/webp' });
-                } else {
-                  resolve({ blob: file, mimeType: file.type });
-                }
+                resolve({ blob, mimeType: 'image/webp' });
               } else {
                 tryJpeg();
               }
@@ -84,19 +96,25 @@ export async function compressImageForUpload(
         } catch {
           tryJpeg();
         }
-      };
-
-      img.onerror = () => {
-        resolve({ blob: file, mimeType: file.type });
-      };
-
-      img.src = (event.target?.result as string) || '';
+      } catch (err) {
+        URL.revokeObjectURL(objectUrl);
+        reject(err);
+      }
     };
 
-    reader.onerror = () => {
-      resolve({ blob: file, mimeType: file.type });
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      if (isHeic) {
+        reject(
+          new Error(
+            'Ce navigateur ne peut pas convertir ce fichier HEIC/HEIF. Sélectionnez une photo JPEG, PNG ou WebP.'
+          )
+        );
+      } else {
+        reject(new Error('Impossible de lire ce fichier image. Utilisez JPEG, PNG ou WebP.'));
+      }
     };
 
-    reader.readAsDataURL(file);
+    img.src = objectUrl;
   });
 }

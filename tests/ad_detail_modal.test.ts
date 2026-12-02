@@ -16,11 +16,11 @@ describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
     priceUnit: 'mois',
     description: 'Bel appartement à louer',
     images: [
-      'https://firebasestorage.googleapis.com/v0/b/bizbooster.appspot.com/o/ads%2Fimg1.jpg?alt=media',
-      'https://images.unsplash.com/photo-1560518883-ce09059eeffa?auto=format&fit=crop&w=1000&q=80',
-      'https://malicious-site.com/exploit.jpg', // Devrait être filtré par S-14
+      'https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.appspot.com/o/ads%2Fimg1.jpg?alt=media',
+      '/illustrations/immobilier-appartement.svg',
+      'https://malicious-site.com/exploit.jpg', // Devrait être filtré par S-14 / S8
     ],
-    videoUrl: 'https://firebasestorage.googleapis.com/v0/b/bizbooster.appspot.com/o/ads%2Fvideo.mp4',
+    videoUrl: 'https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.appspot.com/o/ads%2Fvideo.mp4',
     contactPhone: '+241 77 00 00 00',
     contactName: 'Agence Test',
     durationDays: 30,
@@ -62,11 +62,16 @@ describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
     }).not.toThrow();
   });
 
-  it('S-14 : valide les URLs de médias et écarte les domaines arbitraires', () => {
-    expect(isTrustedMediaUrl('https://firebasestorage.googleapis.com/v0/b/app/o/photo.jpg')).toBe(true);
-    expect(isTrustedMediaUrl('https://storage.googleapis.com/app/photo.jpg')).toBe(true);
-    expect(isTrustedMediaUrl('https://images.unsplash.com/photo-sample')).toBe(true);
+  it('S-14 & S8 : valide uniquement les URLs du bucket du projet ou locales et écarte les domaines/buckets tiers', () => {
+    expect(isTrustedMediaUrl('https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.appspot.com/o/ads%2Fphoto.jpg')).toBe(true);
+    expect(isTrustedMediaUrl('https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.firebasestorage.app/o/ads%2Fphoto.jpg')).toBe(true);
+    expect(isTrustedMediaUrl('https://storage.googleapis.com/bizbooster-gabon.appspot.com/ads/photo.jpg')).toBe(true);
+    expect(isTrustedMediaUrl('/illustrations/immobilier.svg')).toBe(true);
 
+    // Buckets tiers et domaines externes rejetés
+    expect(isTrustedMediaUrl('https://firebasestorage.googleapis.com/v0/b/other-app.appspot.com/o/photo.jpg')).toBe(false);
+    expect(isTrustedMediaUrl('https://images.unsplash.com/photo-sample')).toBe(false);
+    expect(isTrustedMediaUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false);
     expect(isTrustedMediaUrl('https://evil.com/fake.jpg')).toBe(false);
     expect(isTrustedMediaUrl('http://insecure.com/fake.jpg')).toBe(false);
     expect(isTrustedMediaUrl('javascript:alert(1)')).toBe(false);

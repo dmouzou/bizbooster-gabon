@@ -464,6 +464,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={120}
                 value={necroDeceasedName}
                 onChange={(e) => onNecroDeceasedNameChange(e.target.value)}
                 placeholder="Ex: Feu Jean-Félix Mba"
@@ -494,6 +495,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={150}
                 value={necroCeremonyLocation}
                 onChange={(e) => onNecroCeremonyLocationChange(e.target.value)}
                 placeholder="Ex: Casep-Ga, Libreville"
@@ -506,6 +508,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={40}
                 value={necroFamilyContact}
                 onChange={(e) => onNecroFamilyContactChange(e.target.value)}
                 placeholder="Ex: 077 12 34 56"
@@ -513,6 +516,9 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               />
             </div>
           </div>
+          <p className="text-[11px] text-rose-200/90 bg-slate-800/80 border border-slate-700 rounded-xl p-2.5 leading-relaxed">
+            <strong>Respect & autorisation (CGU Art. 2.6) :</strong> en publiant un avis nécrologique, vous attestez agir au nom ou avec l'accord exprès de la famille du défunt, dans le strict respect de sa dignité.
+          </p>
         </div>
       )}
 
@@ -547,6 +553,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={120}
                 value={avisTargetName}
                 onChange={(e) => onAvisTargetNameChange(e.target.value)}
                 placeholder="Ex: Titre foncier N° 4589 / Chien Husky..."
@@ -561,6 +568,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={150}
                 value={avisLastSeenLocation}
                 onChange={(e) => onAvisLastSeenLocationChange(e.target.value)}
                 placeholder="Ex: Carrefour Charbonnages, Libreville"
@@ -573,6 +581,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="number"
+                min={0}
                 value={avisRewardAmount}
                 onChange={(e) => onAvisRewardAmountChange(e.target.value === '' ? '' : Number(e.target.value))}
                 placeholder="Ex: 100000"
@@ -580,6 +589,9 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               />
             </div>
           </div>
+          <p className="text-[11px] text-red-900 bg-white/80 border border-red-200 rounded-xl p-2.5 leading-relaxed">
+            <strong>Protection des personnes :</strong> pour toute disparition de personne (en particulier mineur), prévenez prioritairement les autorités compétentes (Police/Gendarmerie) et veillez à obtenir le consentement de la famille avant diffusion.
+          </p>
         </div>
       )}
 
@@ -674,6 +686,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={100}
                 value={autresEmploisProfession}
                 onChange={(e) => onAutresEmploisProfessionChange(e.target.value)}
                 placeholder="Ex: Comptable, Ingénieur..."
@@ -702,6 +715,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               </label>
               <input
                 type="text"
+                maxLength={80}
                 value={autresEmploisExperience}
                 onChange={(e) => onAutresEmploisExperienceChange(e.target.value)}
                 placeholder="Ex: 3 ans"
@@ -758,6 +772,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
         <textarea
           value={description}
           rows={5}
+          maxLength={4000}
           onChange={(e) => onDescriptionChange(e.target.value)}
           placeholder="Décrivez précisément votre bien ou prestation : caractéristiques, état général, modalités de visite, conditions particulières..."
           className="w-full bg-white border border-slate-300 rounded-xl p-3 text-xs text-slate-900 focus:ring-2 focus:ring-emerald-500 min-h-[110px]"
@@ -790,6 +805,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
             <input
               type="text"
               value={contactName}
+              maxLength={80}
               disabled={isOwnerVerified}
               onChange={(e) => onContactNameChange(e.target.value)}
               placeholder="Ex: Jean Mba ou Agence Prestige"
@@ -804,6 +820,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
             <input
               type="tel"
               value={contactPhone}
+              maxLength={24}
               onChange={(e) => onContactPhoneChange(e.target.value)}
               placeholder="Ex: 077 00 11 22 ou +241..."
               className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 min-h-[44px]"

@@ -63,11 +63,12 @@ describe("Configuration administrable Passerelle (Phase 2)", () => {
       expect(uid).toBe("super_456");
     });
 
-    it("autorise un token avec isSuperAdmin: true", async () => {
-      const uid = await assertSuperAdmin({
-        auth: { uid: "super_789", token: { isSuperAdmin: true } },
-      });
-      expect(uid).toBe("super_789");
+    it("S5 : refuse un token ne portant qu'un drapeau booléen isSuperAdmin: true sans rôle SUPER_ADMIN", async () => {
+      await expect(
+        assertSuperAdmin({
+          auth: { uid: "super_789", token: { isSuperAdmin: true } },
+        })
+      ).rejects.toThrow(/Accès réservé exclusivement au Super Administrateur/);
     });
   });
 

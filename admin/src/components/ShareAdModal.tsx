@@ -11,10 +11,10 @@ interface ShareAdModalProps {
 }
 
 export const ShareAdModal: React.FC<ShareAdModalProps> = ({ isOpen, onClose, ad }) => {
-  if (!isOpen || !ad) return null;
-
   const [copied, setCopied] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  if (!isOpen || !ad) return null;
 
   const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/?ad=${ad.id}` : '';
   const shareTitle = `${ad.title} • ${formatFCFA(ad.price)}`;

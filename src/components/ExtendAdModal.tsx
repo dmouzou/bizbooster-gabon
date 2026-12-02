@@ -314,7 +314,9 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
                   <span className="text-lg font-black text-amber-400">
                     {isFreeExtension
                       ? `0 FCFA (Exonéré ${isVip ? 'VIP' : 'Business'})`
-                      : formatFCFA(getExtensionPrice(selectedExtension.price))}
+                      : quoteLoading
+                      ? formatFCFA(getExtensionPrice(selectedExtension.price))
+                      : formatFCFA(serverQuote?.amount ?? getExtensionPrice(selectedExtension.price))}
                   </span>
                 </div>
               </div>

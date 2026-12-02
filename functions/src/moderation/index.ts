@@ -2,6 +2,7 @@ import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getStorage } from "firebase-admin/storage";
 import { getAuth } from "firebase-admin/auth";
+import { extractOwnedStoragePath, deleteOwnedStorageFiles } from "../storageHelpers";
 
 /**
  * Garde d'authentification et de rôle pour la modération côté serveur (Phase 3 - Étape 3.1)
@@ -170,12 +171,87 @@ export const rejectExtension = onCall(CALLABLE_OPTIONS, async (request) => {
         id: notifId,
         notifId,
         userId: ad.userId,
-        type: "AD_REJECTED",
+        type: "EXTENSION_REJECTED",
         title: "Prolongation non accordée",
         message: `Votre demande d'extension pour l'annonce « ${ad.title || ""} » n'a pas été validée. Motif : ${cleanReason}. Votre annonce reste active jusqu'à son échéance initiale.`,
         adId,
         dispatchedAt: nowIso,
         timestamp: Date.now(),
+        status: "DISPATCHED",
+      });
+    }
+  });
+
+  return { success: true, adId };
+});
+
+/**
+ * 1c. suspendAd (F3) : Suspension administrative d'une annonce en ligne (sans l'assimiler à un rejet).
+ * Gèle le boost actif et la durée restante, journalise SUSPEND_AD et notifie l'utilisateur.
+ */
+export const suspendAd = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { adId, reason } = request.data || {};
+  if (!adId || typeof adId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
+  }
+  const cleanReason = String(reason || "Annonce suspendue par la modération.").trim().slice(0, 500);
+
+  const db = getFirestore();
+  const adRef = db.collection("ads").doc(adId);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  await db.runTransaction(async (tx) => {
+    const adDoc = await tx.get(adRef);
+    if (!adDoc.exists) {
+      throw new HttpsError("not-found", "Annonce introuvable.");
+    }
+    const ad = adDoc.data() || {};
+    if (ad.status === "SUSPENDED" && ad.suspensionReason === cleanReason) {
+      return;
+    }
+
+    const adUpdates: Record<string, unknown> = {
+      status: "SUSPENDED",
+      suspensionReason: cleanReason,
+      suspendedAt: nowIso,
+      moderatedAt: nowIso,
+      moderatedBy: admin.uid,
+      updatedAt: nowIso,
+    };
+
+    if (ad.isFeatured && ad.featuredUntil && new Date(ad.featuredUntil).getTime() > now) {
+      adUpdates.featuredPausedAt = nowIso;
+      adUpdates.isFeatured = false;
+    }
+
+    tx.update(adRef, adUpdates);
+
+    const logRef = db.collection("moderation_logs").doc();
+    tx.set(logRef, {
+      action: "SUSPEND_AD",
+      targetId: adId,
+      adminId: admin.uid,
+      adminEmail: admin.email || null,
+      reason: cleanReason,
+      adTitle: ad.title || "Sans titre",
+      timestamp: FieldValue.serverTimestamp(),
+    });
+
+    if (ad.userId) {
+      const notifId = `susp_${adId}_${now}`;
+      const notifRef = db.collection("user_notifications").doc(`${ad.userId}_${notifId}`);
+      tx.set(notifRef, {
+        id: notifId,
+        notifId,
+        userId: ad.userId,
+        type: "AD_SUSPENDED",
+        title: "Annonce suspendue par la modération",
+        message: `Votre annonce « ${ad.title || ""} » a été suspendue. Motif : ${cleanReason}`,
+        adId,
+        dispatchedAt: nowIso,
+        timestamp: now,
         status: "DISPATCHED",
       });
     }
@@ -250,53 +326,23 @@ export const deleteAd = onCall(CALLABLE_OPTIONS, async (request) => {
     console.warn("[deleteAd] Résolution des rapports associée:", err);
   }
 
-  // B22: Nettoyage Storage des fichiers associés (photos, vidéo, CV, jobDoc)
+  // B22 & S9: Nettoyage Storage strict (bucket projet + préfixe du propriétaire uniquement)
   if (deletedAdData) {
     try {
-      const bucket = getStorage().bucket();
-      const filesToDelete: string[] = [];
       const ad = deletedAdData as Record<string, unknown>;
+      const ownerUid = typeof ad.userId === "string" ? ad.userId : undefined;
+      const filesToDelete: unknown[] = [];
       if (Array.isArray(ad.images)) {
-        for (const imgUrl of ad.images) {
-          if (typeof imgUrl === "string") filesToDelete.push(imgUrl);
-        }
+        filesToDelete.push(...ad.images);
       }
-      if (ad.videoUrl && typeof ad.videoUrl === "string") {
-        filesToDelete.push(ad.videoUrl);
-      }
-      if (ad.cvUrl && typeof ad.cvUrl === "string") {
-        filesToDelete.push(ad.cvUrl);
-      }
-      if (ad.jobDocUrl && typeof ad.jobDocUrl === "string") {
-        filesToDelete.push(ad.jobDocUrl);
-      }
+      if (ad.videoUrl) filesToDelete.push(ad.videoUrl);
+      if (ad.cvUrl) filesToDelete.push(ad.cvUrl);
+      if (ad.jobDocUrl) filesToDelete.push(ad.jobDocUrl);
       const autresEmplois = ad.autresEmploisData as Record<string, unknown> | undefined;
-      if (autresEmplois?.cvUrl && typeof autresEmplois.cvUrl === "string") {
-        filesToDelete.push(autresEmplois.cvUrl);
-      }
-      if (autresEmplois?.jobDocUrl && typeof autresEmplois.jobDocUrl === "string") {
-        filesToDelete.push(autresEmplois.jobDocUrl);
-      }
+      if (autresEmplois?.cvUrl) filesToDelete.push(autresEmplois.cvUrl);
+      if (autresEmplois?.jobDocUrl) filesToDelete.push(autresEmplois.jobDocUrl);
 
-      for (const fileUrl of filesToDelete) {
-        try {
-          const decoded = decodeURIComponent(fileUrl);
-          const match = decoded.match(/\/o\/([^?]+)/) || decoded.match(/storage\.googleapis\.com\/[^/]+\/(.+)/);
-          if (match && match[1]) {
-            const objectPath = match[1];
-            // S9 : Vérifier que le chemin appartient bien aux répertoires applicatifs autorisés
-            if (
-              objectPath.startsWith("ads/") ||
-              objectPath.startsWith("cvs/") ||
-              objectPath.startsWith("videos/")
-            ) {
-              await bucket.file(objectPath).delete({ ignoreNotFound: true });
-            }
-          }
-        } catch (e) {
-          console.warn("[deleteAd] Échec suppression fichier storage:", fileUrl, e);
-        }
-      }
+      await deleteOwnedStorageFiles(filesToDelete, ownerUid, ["ads", "cvs", "videos"]);
     } catch (storageErr) {
       console.warn("[deleteAd] Erreur nettoyage storage:", storageErr);
     }
@@ -319,14 +365,26 @@ export const approveKyc = onCall(CALLABLE_OPTIONS, async (request) => {
     throw new HttpsError("invalid-argument", "idDocumentUrl est obligatoire pour approuver un KYC.");
   }
 
-  // B20: Valider que le chemin cible kyc/{uid}/
-  const expectedPath = `kyc/${uid}/`;
-  const encodedExpectedPath = `kyc%2F${uid}%2F`;
-  if (!idDocumentUrl.includes(expectedPath) && !idDocumentUrl.includes(encodedExpectedPath)) {
+  // B20 & S7: Valider que le chemin cible appartient au bucket du projet sous kyc/{uid}/ et existe réellement
+  const objectPath = extractOwnedStoragePath(idDocumentUrl, uid, ["kyc"]);
+  if (!objectPath) {
     throw new HttpsError(
       "invalid-argument",
-      "L'URL du document KYC doit appartenir au sous-dossier kyc/{uid}/ de l'utilisateur."
+      "Le document KYC doit être un fichier stocké sur le bucket du projet sous kyc/{uid}/."
     );
+  }
+
+  try {
+    const [exists] = await getStorage().bucket().file(objectPath).exists();
+    if (!exists) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Le fichier KYC est introuvable dans Firebase Storage."
+      );
+    }
+  } catch (err) {
+    if (err instanceof HttpsError) throw err;
+    console.warn("[approveKyc] Erreur vérification existence fichier Storage:", err);
   }
 
   const db = getFirestore();
@@ -484,7 +542,7 @@ export const setSubscription = onCall(CALLABLE_OPTIONS, async (request) => {
     tx.update(userRef, {
       subscriptionTier,
       subscriptionExpiresAt: subscriptionTier === "STANDARD" ? FieldValue.delete() : newExpiresAt,
-      subscriptionStartedAt: FieldValue.serverTimestamp(),
+      subscriptionStartedAt: nowIso,
       updatedAt: nowIso,
     });
 
@@ -631,6 +689,8 @@ export const dismissReport = onCall(CALLABLE_OPTIONS, async (request) => {
     tx.update(reportRef, {
       status: "DISMISSED",
       dismissalNote: cleanNote,
+      resolutionNote: cleanNote,
+      resolutionNotes: cleanNote,
       dismissedAt: FieldValue.serverTimestamp(),
       dismissedBy: admin.uid,
     });
@@ -864,4 +924,47 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
 
   return { success: true, targetUserId };
 });
+
+/**
+ * 12. getSignedDocumentUrl (S6 & S7) : Délivre une URL signée de courte durée (15 min)
+ * pour consulter de manière sécurisée les pièces KYC ou CVs sans exposer de lien permanent.
+ */
+export const getSignedDocumentUrl = onCall(CALLABLE_OPTIONS, async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError("unauthenticated", "Authentification requise.");
+  }
+  const { pathOrUrl, folder } = (request.data || {}) as {
+    pathOrUrl?: unknown;
+    folder?: "kyc" | "cvs";
+  };
+  const allowedFolders = folder === "kyc" ? ["kyc"] : folder === "cvs" ? ["cvs"] : ["kyc", "cvs"];
+  const objectPath = extractOwnedStoragePath(pathOrUrl, undefined, allowedFolders);
+  if (!objectPath) {
+    throw new HttpsError("invalid-argument", "Chemin de document invalide.");
+  }
+
+  const segments = objectPath.split("/");
+  const docOwnerUid = segments[1];
+  const isOwner = request.auth.uid === docOwnerUid;
+  if (!isOwner) {
+    // Pour KYC : seuls les admins ou le propriétaire peuvent lire. Pour CVs : utilisateurs connectés ou admins.
+    if (segments[0] === "kyc") {
+      await assertAdmin(request.auth);
+    }
+  }
+
+  const file = getStorage().bucket().file(objectPath);
+  const [exists] = await file.exists();
+  if (!exists) {
+    throw new HttpsError("not-found", "Document introuvable dans Storage.");
+  }
+
+  const [signedUrl] = await file.getSignedUrl({
+    action: "read",
+    expires: Date.now() + 15 * 60 * 1000,
+  });
+
+  return { signedUrl, objectPath, expiresInSeconds: 900 };
+});
+
 

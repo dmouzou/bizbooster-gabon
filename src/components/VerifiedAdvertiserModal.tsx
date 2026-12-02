@@ -6,12 +6,14 @@ interface VerifiedAdvertiserModalProps {
   isOpen: boolean;
   onClose: () => void;
   advertiserName?: string;
+  isPartner?: boolean;
 }
 
 export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = ({
   isOpen,
   onClose,
   advertiserName,
+  isPartner = false,
 }) => {
   if (!isOpen) return null;
   if (typeof document === 'undefined') return null;
@@ -25,6 +27,8 @@ export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = (
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="bg-white rounded-t-3xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-200 overflow-hidden my-0 sm:my-auto animate-in zoom-in-95 pb-[env(safe-area-inset-bottom)] sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
@@ -35,6 +39,7 @@ export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = (
               e.stopPropagation();
               onClose();
             }}
+            aria-label="Fermer"
             className="absolute right-4 top-4 p-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
@@ -43,13 +48,15 @@ export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = (
             <ShieldCheck className="w-7 h-7 text-emerald-300" />
           </div>
           <span className="text-[11px] font-black uppercase tracking-wider text-emerald-300 bg-white/10 px-2.5 py-0.5 rounded-full inline-block mb-1">
-            Certification Officielle
+            {isPartner ? 'Partenaire Certifié' : 'Certification Officielle'}
           </span>
           <h3 className="text-xl font-extrabold text-white tracking-tight">
-            Annonceur Vérifié
+            {isPartner ? 'Partenaire certifié BIZBOOSTER' : 'Annonceur Vérifié'}
           </h3>
           <p className="text-xs text-emerald-100 mt-1 leading-relaxed">
-            Identité civile certifiée par l'équipe de modération BIZBOOSTER Gabon
+            {isPartner
+              ? "Compte partenaire officiel agréé par l'administration BIZBOOSTER Gabon"
+              : "Identité civile certifiée par l'équipe de modération BIZBOOSTER Gabon"}
           </p>
         </div>
 
@@ -62,7 +69,7 @@ export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = (
               </div>
               <div>
                 <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">
-                  Identité vérifiée pour
+                  {isPartner ? 'Partenaire certifié :' : 'Identité vérifiée pour'}
                 </span>
                 <span className="text-sm font-extrabold text-emerald-950">
                   {advertiserName}
@@ -77,7 +84,11 @@ export const VerifiedAdvertiserModal: React.FC<VerifiedAdvertiserModalProps> = (
               <span>Qu'est-ce que ce badge garantit ?</span>
             </h4>
             <p className="text-slate-600">
-              Cet annonceur a volontairement soumis une <strong>pièce d'identité officielle en cours de validité</strong> (Carte Nationale d'Identité gabonaise, Passeport biométrique ou Titre de séjour régulier au Gabon).
+              {isPartner ? (
+                <>Cet annonceur est un <strong>partenaire officiel BIZBOOSTER Gabon</strong> identifié directement par notre équipe administrative.</>
+              ) : (
+                <>Cet annonceur a volontairement soumis une <strong>pièce d'identité officielle en cours de validité</strong> (Carte Nationale d'Identité gabonaise, Passeport biométrique ou Titre de séjour régulier au Gabon).</>
+              )}
             </p>
           </div>
 

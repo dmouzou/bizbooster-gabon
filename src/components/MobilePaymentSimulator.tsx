@@ -320,7 +320,11 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     } catch (err: any) {
       console.error('SingPay initiation error:', err);
       setStep('FAILED');
-      const msg = err.message || "Impossible d'initialiser le paiement avec SingPay.";
+      const raw = String(err?.message || '');
+      const msg =
+        err?.code === 'functions/resource-exhausted' || err?.code === 'functions/failed-precondition' || err?.code === 'functions/invalid-argument' || err?.code === 'functions/unavailable'
+          ? raw
+          : "Impossible d'initialiser le paiement mobile pour le moment. Veuillez réessayer.";
       setFailureReason(msg);
     }
   };
@@ -351,12 +355,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
     if (unsubscribeSnapshotRef.current) unsubscribeSnapshotRef.current();
 
-    // Renouveler la clé d'idempotence pour la nouvelle tentative
-    idempotencyKeyRef.current =
-      typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : Math.random().toString(36).substring(2);
-
+    // P2 : Réutiliser la même clé d'idempotence lors d'une nouvelle tentative sur la même commande
     setStep('FORM');
     setFailureReason('');
     setPhoneError('');
@@ -434,8 +433,8 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
                   )}
                 </div>
                 <span className="text-[10px] text-red-300">074 / 076 / 077</span>
-                <span className="text-[9px] font-bold text-emerald-400 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                  SingPay Actif
+                <span className="text-[9px] font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
+                  Mobile Money Gabon
                 </span>
               </button>
             </div>

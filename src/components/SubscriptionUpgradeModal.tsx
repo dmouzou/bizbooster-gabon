@@ -5,7 +5,7 @@ import { SubscriptionTier } from '../types';
 
 interface SubscriptionUpgradeModalProps {
   isOpen: boolean;
-  tier: SubscriptionTier;
+  tier: SubscriptionTier | 'VIP';
   onClose: () => void;
   onGoToPublish?: () => void;
 }
@@ -24,10 +24,10 @@ interface TierInfo {
   features: string[];
 }
 
-const TIER_DETAILS: Record<Exclude<SubscriptionTier, 'STANDARD'>, TierInfo> = {
+const TIER_DETAILS: Record<Exclude<SubscriptionTier, 'STANDARD'> | 'VIP', TierInfo> = {
   PRO: {
     name: 'Pro',
-    badge: 'Badge Vérifié Pro',
+    badge: 'Badge Abonné Pro',
     heroGradient: 'from-blue-600 via-indigo-600 to-slate-900',
     accentBg: 'bg-blue-500/20 text-blue-300 border-blue-400/30',
     textColor: 'text-blue-400',
@@ -86,6 +86,24 @@ const TIER_DETAILS: Record<Exclude<SubscriptionTier, 'STANDARD'>, TierInfo> = {
       "Badge officiel 'Entreprise Partenaire Business'",
       "Priorité algorithmique maximale parmi tous les abonnés",
       "Accompagnement VIP dédié & publication assistée via WhatsApp",
+    ],
+  },
+  VIP: {
+    name: 'Partenaire VIP',
+    badge: 'Badge Partenaire VIP',
+    heroGradient: 'from-amber-600 via-amber-700 to-slate-950',
+    accentBg: 'bg-amber-500/20 text-amber-200 border-amber-400/30',
+    textColor: 'text-amber-300',
+    ringColor: 'ring-amber-500/30',
+    tagline: 'Votre statut Partenaire VIP BIZBOOSTER est actif avec exonération complète.',
+    simultaneousAds: 10,
+    boostersCount: 10,
+    extensionDiscount: '100% GRATUIT & Illimité (Partenaire VIP)',
+    features: [
+      "10 annonces simultanées incluses sans frais",
+      "Prolongations et mises en tête gratuites (Partenaire VIP)",
+      "Badge officiel 'Partenaire certifié BIZBOOSTER'",
+      "Priorité algorithmique maximale sur la plateforme",
     ],
   },
 };

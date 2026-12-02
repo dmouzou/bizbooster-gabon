@@ -334,11 +334,8 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
     list.sort((a, b) => {
       const lA = getLottery(a);
       const lB = getLottery(b);
-      // Marge faible (2%) : départage par score
-      if (Math.abs(lB - lA) < 42949672) {
-        return (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
-      }
-      return lB - lA;
+      if (lB !== lA) return lB - lA;
+      return (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
     });
   };
 
@@ -553,11 +550,18 @@ export function recordAdInteraction(ad: Ad): void {
     const today = new Date().toISOString().split('T')[0];
     const interactionKey = `${ad.id}_${today}`;
 
-    // Plafond d'une interaction par annonce et par jour pour limiter la dérive
+    // Plafond d'une interaction par annonce et par jour + purge des jours anciens (U13)
     let todayInteractions: Record<string, boolean> = {};
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.INTERACTIONS_TODAY);
-      if (raw) todayInteractions = JSON.parse(raw);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, boolean>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (k.endsWith(`_${today}`) && v) {
+            todayInteractions[k] = true;
+          }
+        }
+      }
     } catch (_) {}
 
     if (todayInteractions[interactionKey]) {
@@ -671,34 +675,65 @@ export function sortAdsRecent(
 }
 
 /**
- * Tri par prix équitable (Phase 4.9) :
- * Les annonces à 0 FCFA sont placées en fin de tri croissant.
- * Normalise les durées de loyer (mois, jour, trimestre, an) pour une comparaison équitable.
+ * Normalise le prix d'une annonce sur une base mensuelle pour comparer les tarifs équitablement (U13).
+ */
+export function normalizeAdPriceToMonthly(ad: Ad): number {
+  const p = Number(ad.price || 0);
+  if (!Number.isFinite(p) || p <= 0) return 0;
+  const unit = ad.priceUnit as string | undefined;
+  if (unit === 'heure') return p * 8 * 22;
+  if (unit === 'jour') return p * 30;
+  if (unit === 'semaine') return p * 4;
+  if (unit === 'trimestre') return Math.round(p / 3);
+  if (unit === 'an') return Math.round(p / 12);
+  return p;
+}
+
+/**
+ * Tri par prix équitable (Phase 4.9 & U13) :
+ * Les annonces gratuites / 0 FCFA sont placées en fin de tri croissant ou décroissant.
+ * Normalise les durées (heure, jour, semaine, mois, trimestre, an) pour une comparaison équitable.
  */
 export function sortAdsByPriceAsc(ads: Ad[]): Ad[] {
-  const normalizePriceToMonthly = (ad: Ad): number => {
-    const p = Number(ad.price || 0);
-    if (p <= 0) return 0;
-    const unit = ad.priceUnit as string | undefined;
-    if (unit === 'jour') return p * 30;
-    if (unit === 'semaine') return p * 4;
-    if (unit === 'trimestre') return Math.round(p / 3);
-    if (unit === 'an') return Math.round(p / 12);
-    return p;
-  };
-
   const nonZero: Ad[] = [];
   const zeroPrice: Ad[] = [];
 
   for (const ad of ads) {
     const p = Number(ad.price || 0);
-    if (p <= 0 || ad.mainCategory === 'NECROLOGIE' || ad.mainCategory === 'AVIS_DE_RECHERCHE') {
+    if (
+      !Number.isFinite(p) ||
+      p <= 0 ||
+      ad.mainCategory === 'NECROLOGIE' ||
+      ad.mainCategory === 'AVIS_DE_RECHERCHE'
+    ) {
       zeroPrice.push(ad);
     } else {
       nonZero.push(ad);
     }
   }
 
-  nonZero.sort((a, b) => normalizePriceToMonthly(a) - normalizePriceToMonthly(b));
+  nonZero.sort((a, b) => normalizeAdPriceToMonthly(a) - normalizeAdPriceToMonthly(b));
+  return [...nonZero, ...zeroPrice];
+}
+
+export function sortAdsByPriceDesc(ads: Ad[]): Ad[] {
+  const nonZero: Ad[] = [];
+  const zeroPrice: Ad[] = [];
+
+  for (const ad of ads) {
+    const p = Number(ad.price || 0);
+    if (
+      !Number.isFinite(p) ||
+      p <= 0 ||
+      ad.mainCategory === 'NECROLOGIE' ||
+      ad.mainCategory === 'AVIS_DE_RECHERCHE'
+    ) {
+      zeroPrice.push(ad);
+    } else {
+      nonZero.push(ad);
+    }
+  }
+
+  nonZero.sort((a, b) => normalizeAdPriceToMonthly(b) - normalizeAdPriceToMonthly(a));
   return [...nonZero, ...zeroPrice];
 }

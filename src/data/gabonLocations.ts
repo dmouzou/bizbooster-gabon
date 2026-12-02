@@ -183,7 +183,7 @@ export const GABON_PROVINCES: GabonProvince[] = [
       {
         name: 'Tchibanga',
         neighborhoods: [
-          'Minvoul Tchibanga',
+          'Centre-ville Tchibanga',
           'Ibanga',
           'Mavoundi',
           'Bakala',

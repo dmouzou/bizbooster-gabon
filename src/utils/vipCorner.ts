@@ -66,18 +66,19 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
     return false;
   }
 
-  // 1. Filtrage strict Immobilier : uniquement villa, maison, appartement, terrain/parcelle
+  // 1. Filtrage strict Immobilier : uniquement villa, maison, appartement, terrain/parcelle (type obligatoire)
   if (category === 'IMMOBILIER') {
     const propType = (params.propertyType || '').toLowerCase().trim();
-    if (propType) {
-      const isAllowed = VIP_ALLOWED_IMMOBILIER_TYPES.some((t) => propType.includes(t));
-      if (!isAllowed) {
-        return false;
-      }
+    if (!propType) {
+      return false;
+    }
+    const isAllowed = VIP_ALLOWED_IMMOBILIER_TYPES.some((t) => propType.includes(t));
+    if (!isAllowed) {
+      return false;
     }
   }
 
-  // 2. Filtrage strict Matériel Roulant : uniquement voitures et motos
+  // 2. Filtrage strict Matériel Roulant : uniquement voitures et motos (catégorie obligatoire)
   let vehCat = '';
   if (category === 'MATERIEL_ROULANT') {
     vehCat = (
@@ -88,11 +89,12 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
     )
       .toLowerCase()
       .trim();
-    if (vehCat) {
-      const isAllowed = VIP_ALLOWED_MATERIEL_ROULANT_CATEGORIES.some((t) => vehCat.includes(t));
-      if (!isAllowed) {
-        return false;
-      }
+    if (!vehCat) {
+      return false;
+    }
+    const isAllowed = VIP_ALLOWED_MATERIEL_ROULANT_CATEGORIES.some((t) => vehCat.includes(t));
+    if (!isAllowed) {
+      return false;
     }
   }
 
@@ -107,6 +109,7 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
       return numPrice >= VIP_THRESHOLDS.IMMOBILIER.VENTE;
     }
     // Location units
+    if (unit === 'heure') return numPrice * 8 >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_JOUR;
     if (unit === 'jour') return numPrice >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_JOUR;
     if (unit === 'an') return numPrice >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_AN;
     if (unit === 'trimestre') return numPrice >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_TRIMESTRE;
@@ -126,6 +129,8 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
     // Location units
     if (unit === 'jour') return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_JOUR;
     if (unit === 'mois') return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_MOIS;
+    if (unit === 'trimestre') return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_MOIS * 3;
+    if (unit === 'an') return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_MOIS * 12;
     if (unit === 'heure') return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_HEURE;
     return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_JOUR;
   }

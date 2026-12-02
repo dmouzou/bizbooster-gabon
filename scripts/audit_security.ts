@@ -138,23 +138,29 @@ async function runSecurityAudit() {
     console.dir(suspiciousPayments, { depth: null });
   }
 
-  // 4. Audit Firebase Auth
+  // 4. Audit Firebase Auth (paginé sur l'ensemble des comptes)
   console.log('\n4. Audit Firebase Auth...');
   try {
-    const listUsersResult = await auth.listUsers(1000);
-    console.log(`   Nombre total de comptes Auth: ${listUsersResult.users.length}`);
+    const allAuthUsers = [];
+    let nextPageToken: string | undefined;
+    do {
+      const page = await auth.listUsers(1000, nextPageToken);
+      allAuthUsers.push(...page.users);
+      nextPageToken = page.pageToken;
+    } while (nextPageToken);
+    console.log(`   Nombre total de comptes Auth: ${allAuthUsers.length}`);
 
     const orphanAuthUsers: string[] = [];
     const unknownAdminClaims: string[] = [];
 
-    for (const u of listUsersResult.users) {
+    for (const u of allAuthUsers) {
       const userDoc = await db.collection('users').doc(u.uid).get();
       if (!userDoc.exists) {
         orphanAuthUsers.push(
           `Uid: ${u.uid} | Tel: ${u.phoneNumber || 'aucun'} | Email: ${u.email || 'aucun'}`
         );
       }
-      if (u.customClaims?.role && !['ADMIN', 'SUPER_ADMIN'].includes(u.customClaims.role as string)) {
+      if (u.customClaims?.role && !['USER', 'ADMIN', 'SUPER_ADMIN'].includes(u.customClaims.role as string)) {
         unknownAdminClaims.push(`Uid: ${u.uid} | Role Claim: ${u.customClaims.role}`);
       }
     }

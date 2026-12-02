@@ -48,6 +48,40 @@ export const setRole = onCall(
     throw new HttpsError("not-found", "Utilisateur cible introuvable.");
   }
 
+  const currentData = userDoc.data() || {};
+  const currentNorm = String(currentData.role || "USER").trim().toUpperCase().replace(/[\s_-]+/g, "");
+  const currentRole = currentNorm === "SUPERADMIN" ? "SUPER_ADMIN" : currentNorm === "ADMIN" ? "ADMIN" : "USER";
+
+  // S5 : Interdire de se rétrograder soi-même
+  if (targetUid === request.auth.uid && role !== "SUPER_ADMIN") {
+    throw new HttpsError(
+      "failed-precondition",
+      "Vous ne pouvez pas rétrograder votre propre compte Super Administrateur."
+    );
+  }
+
+  // S5 : Interdire le saut direct USER -> SUPER_ADMIN (doit passer par ADMIN ou création manuelle)
+  if (currentRole === "USER" && role === "SUPER_ADMIN") {
+    throw new HttpsError(
+      "failed-precondition",
+      "Un compte utilisateur standard doit d'abord être modérateur (ADMIN) avant toute promotion Super Administrateur."
+    );
+  }
+
+  // S5 : Protéger le dernier Super Administrateur contre toute rétrogradation
+  if (currentRole === "SUPER_ADMIN" && role !== "SUPER_ADMIN") {
+    const superAdminsSnap = await db
+      .collection("users")
+      .where("role", "in", ["SUPER_ADMIN", "SUPER ADMIN"])
+      .get();
+    if (superAdminsSnap.size <= 1) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Impossible de rétrograder le dernier Super Administrateur actif."
+      );
+    }
+  }
+
   // 1. Poser le custom claim sur Firebase Auth
   await getAuth().setCustomUserClaims(targetUid, { role });
 

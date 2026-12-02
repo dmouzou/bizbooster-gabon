@@ -4,6 +4,7 @@ import {
   onDocumentCreated,
   onDocumentUpdated,
   onDocumentWritten,
+  onDocumentDeleted,
 } from "firebase-functions/v2/firestore";
 import {onCall, onRequest, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
@@ -19,6 +20,10 @@ import {isAdVipCornerEligible} from "./vipCorner";
 import {isExplicitTestAd} from "./testAds";
 import {syncAdViewCounters} from "./syncViewCounters";
 import {
+  extractOwnedStoragePath,
+  deleteOwnedStorageFiles,
+} from "./storageHelpers";
+import {
   calculateServerPrice,
   quoteOrder,
   PricingError,
@@ -29,6 +34,14 @@ import {
   MAX_VALIDITY_DAYS,
 } from "./pricing";
 import {assertSuperAdmin, MOOV_PREFIXES, AIRTEL_PREFIXES} from "./adminAuth";
+
+export const SIMULTANEOUS_AD_LIMITS: Record<string, number> = {
+  STANDARD: 3,
+  PRO: 4,
+  ELITE: 7,
+  BUSINESS: 10,
+  VIP: 10,
+};
 
 export const MOOV_PAYMENT_ENABLED = false;
 
@@ -696,17 +709,20 @@ export const saveGatewayConfig = onCall(
 
     const db = getFirestore();
 
-    // Limite de débit : 10 enregistrements par heure
-    const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
-    const recentAudits = await db
-      .collection("gateway_audit")
-      .where("at", ">=", oneHourAgo)
-      .get();
-    if (recentAudits.size >= 10) {
-      throw new HttpsError(
-        "resource-exhausted",
-        "Limite de 10 enregistrements par heure atteinte pour la passerelle."
-      );
+    // Limite de débit : 10 enregistrements par heure (P11 : toujours autoriser l'arrêt d'urgence isLive=false)
+    const isKillSwitchOnly = data.isLive === false;
+    if (!isKillSwitchOnly) {
+      const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
+      const recentAudits = await db
+        .collection("gateway_audit")
+        .where("at", ">=", oneHourAgo)
+        .get();
+      if (recentAudits.size >= 10) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Limite de 10 enregistrements par heure atteinte pour la passerelle."
+        );
+      }
     }
 
     const projectId = process.env.GCLOUD_PROJECT || "bizbooster-gabon";
@@ -837,7 +853,7 @@ export const migrateGatewayConfig = onCall(
       walletId: data.singpayWalletId || data.walletId || "",
       webhookSecret: data.singpayWebhookSecret || data.webhookSecret || "",
       disbursementId: data.singpayDisbursementId || data.disbursementId || "",
-      isLive: data.isLive ?? true,
+      isLive: data.isLive === true,
       version: 1,
       updatedAt: new Date().toISOString(),
       updatedBy: uid,
@@ -1596,6 +1612,14 @@ export const initiateSingPayPayment = onCall(
 
     const {rawDigits} = normalizeGabonPhone(String(phoneNumber));
 
+    // P12 : Validation stricte des 8 chiffres gabonais côté serveur
+    if (!/^\d{8}$/.test(rawDigits)) {
+      throw new HttpsError(
+        "invalid-argument",
+        "Numéro Mobile Money gabonais invalide (8 chiffres requis)."
+      );
+    }
+
     // Validation stricte des opérateurs selon les préfixes officiels
     const isMoov = MOOV_PREFIXES.some((p) => rawDigits.startsWith(p));
     const isAirtel = AIRTEL_PREFIXES.some((p) => rawDigits.startsWith(p));
@@ -1664,11 +1688,35 @@ export const initiateSingPayPayment = onCall(
       throw err;
     }
 
-    if (quote.amount <= 0 && !priceContext.isExempt && !quote.metadata.usesFreeQuota) {
+    if (quote.amount <= 0 && !priceContext.isExempt && !quote.metadata.usesFreeQuota && quote.productId !== "AD_EXTEND") {
       throw new HttpsError(
         "invalid-argument",
         "Le montant calculé par le serveur doit être supérieur à 0 FCFA."
       );
+    }
+
+    // P7 : Vérification côté serveur du plafond d'annonces simultanées (3 / 4 / 7 / 10)
+    if (
+      quote.productId === "AD_PUBLISH" &&
+      !priceContext.isExempt &&
+      !quote.metadata.requiresSubscription
+    ) {
+      const maxSimultaneous =
+        SIMULTANEOUS_AD_LIMITS[priceContext.effectiveTier] ?? 3;
+      const activeAdsSnap = await db
+        .collection("ads")
+        .where("userId", "==", callerUid)
+        .where("status", "in", ["ACTIVE", "PENDING_REVIEW"])
+        .get();
+      const countOther = activeAdsSnap.docs.filter(
+        (d) => d.id !== cleanAdId
+      ).length;
+      if (countOther >= maxSimultaneous) {
+        throw new HttpsError(
+          "failed-precondition",
+          `Plafond de ${maxSimultaneous} annonces simultanées atteint pour le forfait ${priceContext.effectiveTier}. Passez à un forfait supérieur pour publier davantage.`
+        );
+      }
     }
 
     // 3.4 Idempotence : référence = BZB_<uid8>_<hash(idempotencyKey)>
@@ -1687,6 +1735,63 @@ export const initiateSingPayPayment = onCall(
     const clientMsisdn = formatSingPayClientMsisdn(rawDigits);
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+
+    // P12 : Les commandes à 0 FCFA (exonéré, quota gratuit, prolongation Business) ne doivent pas appeler SingPay
+    if (quote.amount <= 0) {
+      const zeroPayRef = db.collection("payments").doc(serverReference);
+      await zeroPayRef.set({
+        reference: serverReference,
+        userId: callerUid,
+        productId: quote.productId,
+        metadata: quote.metadata,
+        amount: 0,
+        lines: quote.lines,
+        operator: requestedOperator,
+        clientPhoneMasked: maskNumber(clientMsisdn),
+        status: "INITIATING",
+        attributed: false,
+        configVersion: cfg.version || 1,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+      }, {merge: true});
+      await settlePayment(serverReference, {
+        status: "SUCCESS",
+        singpayStatus: "ZeroAmount",
+        singpayResult: "SUCCESS",
+        amountReceived: 0,
+      });
+      return {
+        reference: serverReference,
+        amount: 0,
+        expiresAt,
+        lines: quote.lines,
+        operator: requestedOperator,
+        status: "SUCCESS",
+      };
+    }
+
+    // P12 : Limite de débit USSD push par numéro cible (max 5 pushs / 15 min)
+    const targetRateRef = db.collection("payment_rate_limits").doc(`msisdn_${rawDigits}`);
+    const nowMs = Date.now();
+    await db.runTransaction(async (tx) => {
+      const rSnap = await tx.get(targetRateRef);
+      const rData = rSnap.data() || {};
+      const windowStart = Number(rData.windowStart || 0);
+      const inWindow = nowMs - windowStart < 15 * 60 * 1000;
+      const count = inWindow ? Number(rData.count || 0) : 0;
+      if (count >= 5) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Trop de tentatives de paiement vers ce numéro. Patientez 15 minutes."
+        );
+      }
+      tx.set(targetRateRef, {
+        windowStart: inWindow ? windowStart : nowMs,
+        count: count + 1,
+        updatedAt: nowIso,
+      });
+    });
 
     const paymentRef = db.collection("payments").doc(serverReference);
 
@@ -2399,7 +2504,7 @@ export const reconcilePayments = onSchedule(
       }
     }
 
-    // 3. Traiter également les paiements en NEEDS_REVIEW suite à incident réseau webhook (B7)
+    // 3. Traiter également les paiements en NEEDS_REVIEW suite à incident réseau webhook (B7 & P8)
     const needsReviewSnap = await db
       .collection("payments")
       .where("status", "==", "NEEDS_REVIEW")
@@ -2408,9 +2513,11 @@ export const reconcilePayments = onSchedule(
       .get();
 
     for (const doc of needsReviewSnap.docs) {
+      const data = doc.data() || {};
+      const attempts = Number(data.reconcileAttempts || 0);
+      if (attempts >= 12) continue;
       if (cfg.clientId && cfg.clientSecret) {
         try {
-          const data = doc.data() || {};
           const txId = data.singpayTransactionId;
           let queryUrl = "";
           const headers: Record<string, string> = {
@@ -2434,8 +2541,13 @@ export const reconcilePayments = onSchedule(
                 singpayResult: mapped.result,
                 amountReceived: json.transaction?.amount !== undefined ? Number(json.transaction.amount) : undefined,
               });
+              continue;
             }
           }
+          await doc.ref.update({
+            reconcileAttempts: attempts + 1,
+            lastReconciledAt: new Date().toISOString(),
+          }).catch(() => {});
         } catch (e) {
           console.warn(`reconcilePayments: Erreur vérification SingPay NEEDS_REVIEW pour ${doc.id}:`, e);
         }
@@ -2507,11 +2619,39 @@ export const recordSmsSent = onCall(
     }
 
     const db = getFirestore();
-    const today = new Date().toISOString().split("T")[0];
+    // S11 : Limite de débit sur recordSmsSent (max 5 par numéro / 15 min)
+    const cleanDigits = e164.replace(/\D/g, "");
+    const smsLimitRef = db.collection("sms_rate_limits").doc(`rec_${cleanDigits}`);
+    const nowMs = Date.now();
+
+    // A4 : Alignement fuseau horaire Libreville (UTC+1) avec le panneau admin
+    const today = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Libreville",
+    }).format(new Date(nowMs));
     const metricRef = db.doc("system_counters/scalability_metrics");
 
     await db.runTransaction(async (tx) => {
-      const snap = await tx.get(metricRef);
+      const [limitSnap, snap] = await Promise.all([
+        tx.get(smsLimitRef),
+        tx.get(metricRef),
+      ]);
+      const limitData = limitSnap.data() || {};
+      const windowStart = Number(limitData.windowStart || 0);
+      const inWindow = nowMs - windowStart < 15 * 60 * 1000;
+      const count = inWindow ? Number(limitData.count || 0) : 0;
+      if (count >= 5) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Trop de notifications SMS enregistrées pour ce numéro."
+        );
+      }
+
+      tx.set(smsLimitRef, {
+        windowStart: inWindow ? windowStart : nowMs,
+        count: count + 1,
+        updatedAt: new Date(nowMs).toISOString(),
+      });
+
       const data = snap.data() || {};
       const isNewDay = data.todayDate !== today;
 
@@ -2521,7 +2661,7 @@ export const recordSmsSent = onCall(
           todayDate: today,
           smsSentToday: isNewDay ? 1 : FieldValue.increment(1),
           smsSentAllTime: FieldValue.increment(1),
-          lastSmsSentAt: new Date().toISOString(),
+          lastSmsSentAt: new Date(nowMs).toISOString(),
         },
         {merge: true}
       );
@@ -2675,7 +2815,7 @@ export async function resolveAdPayment(
     const expiresAt = new Date(now + durationDays * 86400000).toISOString();
     const maxPhotos = Number(payMeta.photoCount) || 3;
     const boostRequested = Boolean(payMeta.withBoost);
-    const withVideo = Boolean(payMeta.withVideo);
+    const withVideo = Boolean(payMeta.withVideo ?? payMeta.hasVideo);
 
     return {
       verified: true,
@@ -2765,6 +2905,24 @@ export const onAdCreated = onDocumentCreated(
       updatedAt: new Date().toISOString(),
     };
 
+    // S8 : Filtrer les URLs médias pour n'accepter que le bucket du projet sous le dossier du propriétaire
+    if (Array.isArray(adData.images)) {
+      const sanitizedImages = adData.images.filter(
+        (u: unknown) =>
+          typeof u === "string" &&
+          extractOwnedStoragePath(u, userId, ["ads"]) !== null
+      );
+      if (sanitizedImages.length !== adData.images.length) {
+        updates.images = sanitizedImages;
+      }
+    }
+    if (
+      adData.videoUrl &&
+      extractOwnedStoragePath(adData.videoUrl, userId, ["videos"]) === null
+    ) {
+      updates.videoUrl = FieldValue.delete();
+    }
+
     // S16 : Verrouiller contactName après validation KYC
     if (effective.isOwnerVerified && (userData.verifiedName || userData.name)) {
       updates.contactName = userData.verifiedName || userData.name;
@@ -2772,6 +2930,22 @@ export const onAdCreated = onDocumentCreated(
 
     const now = Date.now();
     const nowIso = new Date(now).toISOString();
+
+    // P7 : Vérification côté serveur du plafond d'annonces simultanées (3 / 4 / 7 / 10)
+    let simultaneousLimitExceeded = false;
+    if (!isExempt && !adData.paymentReference) {
+      const maxSimultaneous =
+        SIMULTANEOUS_AD_LIMITS[effective.ownerTier || "STANDARD"] ?? 3;
+      const activeSnap = await db
+        .collection("ads")
+        .where("userId", "==", userId)
+        .where("status", "in", ["ACTIVE", "PENDING_REVIEW"])
+        .get();
+      const otherCount = activeSnap.docs.filter((d) => d.id !== adId).length;
+      if (otherCount >= maxSimultaneous) {
+        simultaneousLimitExceeded = true;
+      }
+    }
 
     // B10: Validation stricte de durationDays contre PRICING_DURATIONS
     const rawDuration = Number(adData.durationDays);
@@ -2830,6 +3004,13 @@ export const onAdCreated = onDocumentCreated(
       if (adData.boostRequested || adData.withBoost) {
         updates.boostRequested = true;
       }
+    } else if (simultaneousLimitExceeded) {
+      updates.status = "PENDING_PAYMENT";
+      updates.paymentVerified = false;
+      updates.moderationReason = "QUOTA_SIMULTANE_ATTEINT";
+      updates.isFeatured = false;
+      updates.featuredAt = null;
+      updates.featuredUntil = null;
     } else {
       // P6 : Vérification et décrémentation atomique du quota gratuit en transaction
       let isCoveredByQuota = false;
@@ -3007,11 +3188,20 @@ export const approveAd = onCall(
           updatedAt: nowIso,
         });
       } else {
-        // B3: Conserver expiresAt si publishedAt existe et expiresAt est dans le futur
+        // B3 & F2: Conserver expiresAt si publishedAt existe et expiresAt est dans le futur,
+        // et restituer la durée de pause en modération (reviewPausedAt)
         let expiresAt: string;
         const publishedAt = ad.publishedAt || nowIso;
         if (ad.publishedAt && ad.expiresAt && new Date(ad.expiresAt).getTime() > now) {
-          expiresAt = ad.expiresAt;
+          if (ad.reviewPausedAt) {
+            const pausedMs = Math.max(0, now - new Date(ad.reviewPausedAt).getTime());
+            const maxAllowed = now + MAX_VALIDITY_DAYS * 86400000;
+            expiresAt = new Date(
+              Math.min(maxAllowed, new Date(ad.expiresAt).getTime() + pausedMs)
+            ).toISOString();
+          } else {
+            expiresAt = ad.expiresAt;
+          }
         } else {
           const rawDuration = Number(ad.durationDays);
           const durationDays =
@@ -3028,6 +3218,7 @@ export const approveAd = onCall(
           moderatedAt: nowIso,
           moderatedBy: request.auth!.uid,
           moderationReason: FieldValue.delete(),
+          reviewPausedAt: FieldValue.delete(),
           updatedAt: nowIso,
         };
 
@@ -3145,7 +3336,9 @@ export const boostAd = onCall(
         userData.exemptFromPaymentAndKyc ||
         userData.subscriptionTier === "VIP"
       );
-      const freeBoosts = Number(userData.freeBoostsRemaining || 0);
+      const freeBoosts = Number(
+        userData.freeBoostsRemaining ?? userData.freeBoosts ?? 0
+      );
 
       if (!isExempt && freeBoosts <= 0) {
         throw new HttpsError(
@@ -3155,8 +3348,10 @@ export const boostAd = onCall(
       }
 
       if (!isExempt) {
+        const nextBoosts = Math.max(0, freeBoosts - 1);
         transaction.update(userRef, {
-          freeBoostsRemaining: Math.max(0, freeBoosts - 1),
+          freeBoostsRemaining: nextBoosts,
+          freeBoosts: nextBoosts,
           updatedAt: nowIso,
         });
       }
@@ -3320,7 +3515,11 @@ export const extendAdVip = onCall(
       ad.expiresAt ? new Date(ad.expiresAt).getTime() : now,
       now
     );
-    const requestedDays = Math.min(Number(days) || 30, 365);
+    const parsedDays = Number(days ?? 30);
+    if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+      throw new HttpsError("invalid-argument", "Le nombre de jours doit être strictement positif.");
+    }
+    const requestedDays = Math.min(Math.floor(parsedDays), 365);
     const maxExpiry = now + 365 * 86400000;
     const computedExpiry = Math.min(base + requestedDays * 86400000, maxExpiry);
     const newExpiresAt = new Date(computedExpiry).toISOString();
@@ -3409,13 +3608,25 @@ export const requestExtension = onCall(
         ad.expiresAt ? new Date(ad.expiresAt).getTime() : now,
         now
       );
-      const requestedDays = Math.min(Number(days) || 30, 365);
+      const parsedDays = Number(days ?? 30);
+      if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+        throw new HttpsError("invalid-argument", "Le nombre de jours doit être strictement positif.");
+      }
+      const requestedDays = Math.min(Math.floor(parsedDays), 365);
       const maxExpiry = now + 365 * 86400000;
       const computedExpiry = Math.min(base + requestedDays * 86400000, maxExpiry);
       const newExpiresAt = new Date(computedExpiry).toISOString();
+      const effectiveAddedDays = Math.max(
+        1,
+        Math.round((computedExpiry - base) / 86400000)
+      );
 
       const adUpdates: Record<string, unknown> = {
         expiresAt: newExpiresAt,
+        durationDays: Math.min(
+          365,
+          (Number(ad.durationDays) || 0) + effectiveAddedDays
+        ),
         lastExtendedAt: new Date(now).toISOString(),
         updatedAt: new Date(now).toISOString(),
       };
@@ -3596,9 +3807,116 @@ export const activateExemptSubscription = onCall(
   }
 );
 
+/**
+ * S9 : Nettoyage automatique Storage lorsqu'une annonce est supprimée (par propriétaire ou admin).
+ */
+export const onAdDeleted = onDocumentDeleted("ads/{adId}", async (event) => {
+  const ad = event.data?.data();
+  if (!ad) return;
+  const ownerUid = typeof ad.userId === "string" ? ad.userId : undefined;
+  const files: unknown[] = [];
+  if (Array.isArray(ad.images)) files.push(...ad.images);
+  if (ad.videoUrl) files.push(ad.videoUrl);
+  if (ad.cvUrl) files.push(ad.cvUrl);
+  if (ad.jobDocUrl) files.push(ad.jobDocUrl);
+  const autres = ad.autresEmploisData as Record<string, unknown> | undefined;
+  if (autres?.cvUrl) files.push(autres.cvUrl);
+  if (autres?.jobDocUrl) files.push(autres.jobDocUrl);
+  await deleteOwnedStorageFiles(files, ownerUid, ["ads", "cvs", "videos"]);
+});
+
+/**
+ * S13 : Liaison serveur du numéro de téléphone vérifié depuis Firebase Auth à la création du profil.
+ */
+export const onUserCreated = onDocumentCreated("users/{uid}", async (event) => {
+  const snap = event.data;
+  if (!snap) return;
+  const uid = event.params.uid;
+  try {
+    const authUser = await getAuth().getUser(uid);
+    const data = snap.data() || {};
+    const updates: Record<string, unknown> = {};
+    if (authUser.phoneNumber && data.phoneNumber !== authUser.phoneNumber) {
+      updates.phoneNumber = authUser.phoneNumber;
+      if (!data.contactPhone) {
+        updates.contactPhone = authUser.phoneNumber;
+      }
+    }
+    if (Object.keys(updates).length > 0) {
+      updates.updatedAt = new Date().toISOString();
+      await snap.ref.update(updates);
+    }
+  } catch (err) {
+    console.warn(`[onUserCreated] Liaison téléphone impossible pour ${uid}:`, err);
+  }
+});
+
+/**
+ * P3 & P10 : Permet de rattacher un paiement AD_PUBLISH validé à une annonce en PENDING_PAYMENT
+ * (régularisation ou reprise après coupure post-paiement).
+ */
+export const attachAdPayment = onCall({cors: true}, async (request) => {
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError("unauthenticated", "Authentification requise.");
+  }
+  const {adId, paymentReference} = (request.data || {}) as {
+    adId?: unknown;
+    paymentReference?: unknown;
+  };
+  if (!adId || typeof adId !== "string" || !paymentReference || typeof paymentReference !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant d'annonce et référence de paiement requis.");
+  }
+
+  const db = getFirestore();
+  const adRef = db.collection("ads").doc(adId);
+  const adSnap = await adRef.get();
+  if (!adSnap.exists) {
+    throw new HttpsError("not-found", "Annonce introuvable.");
+  }
+  const adData = adSnap.data() || {};
+  if (adData.userId !== request.auth.uid) {
+    throw new HttpsError("permission-denied", "Vous n'êtes pas le propriétaire de cette annonce.");
+  }
+  if (adData.status !== "PENDING_PAYMENT") {
+    throw new HttpsError("failed-precondition", "Seule une annonce en attente de paiement peut être régularisée.");
+  }
+
+  const resolved = await resolveAdPayment(adId, request.auth.uid, paymentReference);
+  if (!resolved.verified) {
+    throw new HttpsError("failed-precondition", resolved.failureReason || "Paiement non vérifié.");
+  }
+
+  const nowIso = new Date().toISOString();
+  const updates: Record<string, unknown> = {
+    status: "PENDING_REVIEW",
+    paymentReference,
+    paymentVerified: true,
+    durationDays: resolved.durationDays,
+    expiresAt: resolved.expiresAt,
+    paidAmount: resolved.paidAmount,
+    paymentMethod: resolved.paymentMethod,
+    transactionRef: resolved.transactionRef,
+    moderationReason: FieldValue.delete(),
+    updatedAt: nowIso,
+  };
+  if (resolved.boostRequested) {
+    updates.boostRequested = true;
+  }
+  if (resolved.maxPhotos && Array.isArray(adData.images) && adData.images.length > resolved.maxPhotos) {
+    updates.images = adData.images.slice(0, resolved.maxPhotos);
+  }
+  if (!resolved.withVideo && adData.videoUrl) {
+    updates.videoUrl = FieldValue.delete();
+  }
+
+  await adRef.update(updates);
+  return {success: true, adId, status: "PENDING_REVIEW"};
+});
+
 export { setRole } from "./setRole";
 export {
   rejectAd,
+  suspendAd,
   deleteAd,
   approveKyc,
   rejectKyc,
@@ -3610,6 +3928,7 @@ export {
   rejectExtension,
   logKycView,
   banUser,
+  getSignedDocumentUrl,
 } from "./moderation";
 export { registerView } from "./registerView";
 export { isExplicitTestAd } from "./testAds";

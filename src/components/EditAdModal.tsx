@@ -188,7 +188,6 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
   // Media
   const [images, setImages] = useState<string[]>(ad.images || []);
-  const [newImageUrl, setNewImageUrl] = useState('');
   const [videoUrl, setVideoUrl] = useState(ad.videoUrl || '');
 
   // UI state
@@ -258,7 +257,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       setVideoUrl(ad.videoUrl || '');
       setErrorMsg(null);
     }
-  }, [ad]);
+  }, [ad?.id]);
 
   // Province / City / Neighborhood helpers
   const currentProvince = GABON_PROVINCES.find((p) => p.name === selectedProvinceName) || GABON_PROVINCES[0];
@@ -281,16 +280,6 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
   const handleRemoveImage = (indexToRemove: number) => {
     setImages((prev) => prev.filter((_, idx) => idx !== indexToRemove));
-  };
-
-  const handleAddImageUrl = () => {
-    if (!newImageUrl.trim()) return;
-    if (images.length >= 10) {
-      setErrorMsg('Plafond atteint : 10 photos maximum autorisées.');
-      return;
-    }
-    setImages((prev) => [...prev, newImageUrl.trim()]);
-    setNewImageUrl('');
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -351,7 +340,10 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       const sanitizedFilename = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
       const storagePath = `cvs/${auth.currentUser.uid}/${Date.now()}_${sanitizedFilename}`;
       const storageRef = ref(storage, storagePath);
-      await uploadBytes(storageRef, file);
+      await uploadBytes(storageRef, file, {
+        contentType: file.type || 'application/pdf',
+        cacheControl: 'private,max-age=3600',
+      });
       const downloadUrl = await getDownloadURL(storageRef);
       setCvUrl(downloadUrl);
       setCvFileName(sanitizedFilename);
@@ -1705,54 +1697,37 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
             <div className="flex flex-col sm:flex-row items-center gap-2">
               <label className="w-full sm:w-auto px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-2">
                 <Upload className="w-4 h-4 text-slate-500" />
-                <span>{uploadingImage ? 'Téléversement...' : 'Téléverser photo'}</span>
+                <span>{uploadingImage ? 'Téléversement...' : 'Téléverser une photo'}</span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   onChange={handleFileUpload}
                   disabled={uploadingImage}
                   className="hidden"
                 />
               </label>
+              <span className="text-[11px] text-slate-500">
+                Formats acceptés : JPEG, PNG, WebP (hébergés sur BIZBOOSTER)
+              </span>
+            </div>
 
-              <div className="flex-1 w-full flex items-center gap-2">
-                <input
-                  type="url"
-                  value={newImageUrl}
-                  onChange={(e) => setNewImageUrl(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddImageUrl();
-                    }
-                  }}
-                  placeholder="Ou coller une URL d'image (https://...)"
-                  className="flex-1 text-xs bg-white border border-slate-200 rounded-xl px-3 py-2 text-slate-800 focus:outline-emerald-500"
-                />
+            {videoUrl && (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Film className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span className="text-xs font-bold text-slate-700 truncate">
+                    Vidéo descriptive attachée
+                  </span>
+                </div>
                 <button
                   type="button"
-                  onClick={handleAddImageUrl}
-                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl transition-colors shrink-0"
+                  onClick={() => setVideoUrl('')}
+                  className="text-xs font-bold text-red-600 hover:text-red-700 cursor-pointer shrink-0"
                 >
-                  <Plus className="w-4 h-4" />
+                  Retirer la vidéo
                 </button>
               </div>
-            </div>
-
-            {/* Video link */}
-            <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1.5">
-                <Film className="w-3.5 h-3.5 text-blue-600" />
-                <span>Lien vidéo (Optionnel) :</span>
-              </label>
-              <input
-                type="url"
-                value={videoUrl}
-                onChange={(e) => setVideoUrl(e.target.value)}
-                placeholder="https://youtube.com/... ou https://..."
-                className="w-full text-xs bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-slate-800 focus:outline-emerald-500"
-              />
-            </div>
+            )}
           </div>
 
           {/* Section 5: Contact info */}
@@ -1777,6 +1752,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                 </div>
                 <input
                   type="text"
+                  maxLength={80}
                   value={contactName}
                   onChange={(e) => setContactName(e.target.value)}
                   placeholder="Ex: M. Ndong"

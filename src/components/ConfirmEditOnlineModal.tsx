@@ -15,11 +15,26 @@ export const ConfirmEditOnlineModal: React.FC<ConfirmEditOnlineModalProps> = ({
   onClose,
   onConfirm,
 }) => {
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !ad) return null;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div
+      className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      onClick={onClose}
+    >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-edit-online-title"
         className="bg-white rounded-t-3xl sm:rounded-3xl w-full max-w-md overflow-hidden shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 pb-[env(safe-area-inset-bottom)] sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
@@ -30,7 +45,7 @@ export const ConfirmEditOnlineModal: React.FC<ConfirmEditOnlineModalProps> = ({
               <ShieldAlert className="w-5 h-5 text-slate-950" />
             </div>
             <div>
-              <h3 className="font-black text-sm text-slate-950">
+              <h3 id="confirm-edit-online-title" className="font-black text-sm text-slate-950">
                 Avertissement de Modération
               </h3>
               <p className="text-[11px] font-semibold text-slate-900/80">

@@ -24,8 +24,8 @@ describe('Phase 4 : AdDetailPage (Mobile Detail View)', () => {
       neighborhood: 'La Sablière',
     },
     images: [
-      'https://firebasestorage.googleapis.com/v0/b/bizbooster.appspot.com/o/ads%2Fp1.webp?alt=media',
-      'https://firebasestorage.googleapis.com/v0/b/bizbooster.appspot.com/o/ads%2Fp2.webp?alt=media',
+      'https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.appspot.com/o/ads%2Fp1.webp?alt=media',
+      'https://firebasestorage.googleapis.com/v0/b/bizbooster-gabon.appspot.com/o/ads%2Fp2.webp?alt=media',
     ],
   };
 

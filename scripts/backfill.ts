@@ -18,6 +18,7 @@ import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import * as fs from 'fs';
 import * as path from 'path';
 import { isExplicitTestAd } from '../functions/src/testAds';
+import { isAdVipCornerEligible } from '../functions/src/vipCorner';
 
 // Initialisation Firebase Admin
 if (getApps().length === 0) {
@@ -56,45 +57,6 @@ function computeEffectiveUserTier(userData: any, nowMs: number): 'STANDARD' | 'P
   const expMs = new Date(expiresAt).getTime();
   if (isNaN(expMs) || expMs <= nowMs) return 'STANDARD';
   return tier;
-}
-
-function isVipCornerEligible(adData: any): boolean {
-  const cat = adData.mainCategory;
-  if (cat !== 'IMMOBILIER' && cat !== 'MATERIEL_ROULANT') return false;
-
-  const price = Number(adData.price) || 0;
-  const unit = adData.priceUnit || 'total';
-
-  if (cat === 'IMMOBILIER') {
-    const tType = adData.transactionType;
-    if (tType === 'LOCATION') {
-      if (unit === 'jour') return price >= 100000;
-      return price >= 1000000;
-    }
-    if (tType === 'VENTE') {
-      return price >= 50000000;
-    }
-    return false;
-  }
-
-  if (cat === 'MATERIEL_ROULANT') {
-    const vCat = (adData.vehicleData?.category || adData.rollingStockCategory || adData.vehicleCategory || '').toLowerCase();
-    const tType = adData.transactionType;
-    if (vCat === 'engins lourds' || vCat === 'bateaux' || vCat === 'aviation') {
-      return true;
-    }
-    const isMoto = vCat.includes('moto');
-    if (tType === 'LOCATION') {
-      if (unit === 'jour') return price >= 50000;
-      return price >= 1000000;
-    }
-    if (tType === 'VENTE') {
-      return isMoto ? price >= 5000000 : price >= 25000000;
-    }
-    return false;
-  }
-
-  return false;
 }
 
 export async function runBackfill(isCommit = false) {
@@ -213,8 +175,15 @@ export async function runBackfill(isCommit = false) {
       }
     }
 
-    // 3. Recalcul de isVipCorner
-    const shouldBeVipCorner = isVipCornerEligible(adData);
+    // 3. Recalcul de isVipCorner via la source canonique
+    const shouldBeVipCorner = isAdVipCornerEligible({
+      mainCategory: adData.mainCategory,
+      price: adData.price,
+      priceUnit: adData.priceUnit,
+      transactionType: adData.transactionType,
+      propertyData: adData.propertyData,
+      vehicleData: adData.vehicleData,
+    });
     if (!!adData.isVipCorner !== shouldBeVipCorner) {
       original.isVipCorner = adData.isVipCorner;
       updates.isVipCorner = shouldBeVipCorner;
@@ -222,12 +191,10 @@ export async function runBackfill(isCommit = false) {
       statsVipCorner++;
     }
 
-    // 4. Vues aberrantes
+    // 4. Vues aberrantes (avertissement uniquement : ne jamais réinitialiser viewsCount destructivement)
     const currentViews = Number(adData.viewsCount) || 0;
     if (currentViews > aberrantViewsThreshold) {
-      original.viewsCount = adData.viewsCount;
-      updates.viewsCount = 0;
-      reasons.push(`viewsCount aberrant remis à zéro : ${currentViews} -> 0`);
+      reasons.push(`ALERTE viewsCount élevé détecté (${currentViews} > seuil ${aberrantViewsThreshold}) — conservé sans suppression`);
       statsViews++;
     }
 

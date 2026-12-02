@@ -205,18 +205,10 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------------
-    // FRAUD REPORTS
+    // FRAUD REPORTS (S15 : création uniquement via Cloud Function reportAd)
     // ---------------------------------------------------------------
     match /reports/{reportId} {
-      allow create: if isSignedIn()
-                    && reportId == request.resource.data.adId + '_' + request.auth.uid
-                    && request.resource.data.keys().hasOnly(['adId', 'reason', 'details', 'reporterId', 'reporterPhone', 'status', 'createdAt'])
-                    && request.resource.data.status == 'PENDING'
-                    && request.resource.data.reporterId == request.auth.uid
-                    && request.resource.data.createdAt == request.time
-                    && request.resource.data.reason is string && request.resource.data.reason.size() <= 200
-                    && request.resource.data.get('details', '').size() <= 2000;
-
+      allow create: if false;
       allow read, update, delete: if isAdmin();
     }
 
@@ -292,7 +284,8 @@ service cloud.firestore {
     // AD COUNTERS (Compteurs de vues répartis, C-03 / O-08)
     // ---------------------------------------------------------------
     match /ad_counters/{adId} {
-      allow read: if true;
+      allow get: if true;
+      allow list: if isAdmin();
       allow write: if false; // écrit exclusivement par la Cloud Function registerView
     }
   }

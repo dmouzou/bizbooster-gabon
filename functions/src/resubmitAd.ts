@@ -1,5 +1,6 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { extractOwnedStoragePath, deleteOwnedStorageFiles } from "./storageHelpers";
 
 const CALLABLE_OPTIONS = {
   region: process.env.FUNCTION_REGION || "us-central1",
@@ -95,14 +96,25 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
     }
   }
 
-  // Cap photos à 5 max (quota maximum de la plateforme) (P5, E1)
+  // Cap photos à 5 max (quota maximum de la plateforme) et validation bucket/propriétaire (P5, E1, S8)
   if (Array.isArray(filteredUpdates.images)) {
+    const uid = request.auth.uid;
     filteredUpdates.images = filteredUpdates.images
-      .filter((img: unknown) => typeof img === "string" && (img.startsWith("https://") || img.startsWith("http://")))
+      .filter(
+        (img: unknown) =>
+          typeof img === "string" &&
+          extractOwnedStoragePath(img, uid, ["ads"]) !== null
+      )
       .slice(0, 5);
   }
 
   // Validation des champs édités (F2)
+  if (filteredUpdates.contactPhone !== undefined && filteredUpdates.contactPhone !== null) {
+    const digits = String(filteredUpdates.contactPhone).replace(/\D/g, "");
+    if (digits.length < 8 || digits.length > 15) {
+      throw new HttpsError("invalid-argument", "Numéro de téléphone de contact invalide.");
+    }
+  }
   if (filteredUpdates.title !== undefined) {
     const cleanTitle = String(filteredUpdates.title || "").trim();
     if (cleanTitle.length < 3 || cleanTitle.length > 150) {
@@ -128,6 +140,7 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
   const db = getFirestore();
   const adRef = db.collection("ads").doc(adId);
   const nowIso = new Date().toISOString();
+  const filesToCleanup: unknown[] = [];
 
   await db.runTransaction(async (tx) => {
     const adDoc = await tx.get(adRef);
@@ -146,9 +159,20 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("failed-precondition", `Une annonce au statut ${currentStatus} ne peut pas être réémise.`);
     }
 
-    // Sécurité vidéo (E1) : interdire l'ajout d'une vidéo payante lors de l'édition si non payée à l'origine
-    if (filteredUpdates.videoUrl && !ad.videoUrl && !ad.hasVideo) {
-      delete filteredUpdates.videoUrl;
+    // Sécurité vidéo (E1, S8) : interdire l'ajout d'une vidéo payante lors de l'édition si non payée à l'origine
+    if (filteredUpdates.videoUrl) {
+      const validVideo = extractOwnedStoragePath(filteredUpdates.videoUrl, request.auth!.uid, ["videos"]) !== null;
+      if (!validVideo || (!ad.videoUrl && !ad.hasVideo)) {
+        delete filteredUpdates.videoUrl;
+      }
+    }
+
+    // S8 : Valider également les documents CV / jobDoc éventuels
+    if (typeof filteredUpdates.cvUrl === "string" && extractOwnedStoragePath(filteredUpdates.cvUrl, request.auth!.uid, ["cvs"]) === null) {
+      delete filteredUpdates.cvUrl;
+    }
+    if (typeof filteredUpdates.jobDocUrl === "string" && extractOwnedStoragePath(filteredUpdates.jobDocUrl, request.auth!.uid, ["cvs"]) === null) {
+      delete filteredUpdates.jobDocUrl;
     }
 
     // S16 : Verrouiller contactName après validation KYC
@@ -165,8 +189,13 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
       moderationReason: FieldValue.delete(),
       rejectionReason: FieldValue.delete(),
       updatedAt: nowIso,
-      resubmittedAt: FieldValue.serverTimestamp(),
+      resubmittedAt: nowIso,
     };
+
+    // F2 : Geler l'horloge d'expiration pendant la re-modération d'une annonce active
+    if (currentStatus === "ACTIVE" && ad.expiresAt && !ad.reviewPausedAt) {
+      nextPayload.reviewPausedAt = nowIso;
+    }
 
     // Gestion de la suppression explicite de champs (E2, D10)
     if (Array.isArray(deletedKeys)) {
@@ -186,6 +215,25 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
       }
     }
 
+    // S9 : Identifier les fichiers remplacés ou supprimés à nettoyer dans Storage
+    if (Array.isArray(ad.images) && Array.isArray(filteredUpdates.images)) {
+      const kept = new Set(filteredUpdates.images);
+      for (const oldImg of ad.images) {
+        if (typeof oldImg === "string" && !kept.has(oldImg)) {
+          filesToCleanup.push(oldImg);
+        }
+      }
+    }
+    for (const mediaKey of ["videoUrl", "cvUrl", "jobDocUrl"] as const) {
+      const oldVal = ad[mediaKey];
+      const wasDeleted = Array.isArray(deletedKeys) && deletedKeys.includes(mediaKey);
+      const wasReplaced =
+        typeof filteredUpdates[mediaKey] === "string" && filteredUpdates[mediaKey] !== oldVal;
+      if (oldVal && (wasDeleted || wasReplaced)) {
+        filesToCleanup.push(oldVal);
+      }
+    }
+
     // Si l'annonce était active avec un boost en cours, geler le boost pendant la modération
     if (currentStatus === "ACTIVE" && ad.isFeatured && ad.featuredUntil) {
       const featUntilMs = new Date(ad.featuredUntil).getTime();
@@ -197,6 +245,10 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
 
     tx.update(adRef, nextPayload);
   });
+
+  if (filesToCleanup.length > 0) {
+    await deleteOwnedStorageFiles(filesToCleanup, request.auth.uid, ["ads", "cvs", "videos"]);
+  }
 
   return { success: true, adId };
 });

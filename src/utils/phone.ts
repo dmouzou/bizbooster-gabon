@@ -573,10 +573,10 @@ export function getAuthErrorMessage(err: unknown, country: SupportedCountry = 'G
       return 'Service SMS momentanément saturé. Réessayez plus tard.';
 
     case 'auth/operation-not-allowed':
-      return `Connexion par SMS non activée pour ${countryInfo.name}. (Configuration à corriger en console.)`;
+      return `Connexion par SMS momentanément indisponible pour ${countryInfo.name}.`;
 
     case 'auth/unauthorized-domain':
-      return 'Domaine non autorisé. (Configuration à corriger en console.)';
+      return 'Accès non autorisé depuis ce domaine.';
 
     case 'auth/email-already-in-use':
     case 'auth/provider-already-linked':
@@ -592,17 +592,17 @@ export function getAuthErrorMessage(err: unknown, country: SupportedCountry = 'G
     case 'functions/not-found':
     case 'functions/unavailable':
     case 'functions/internal':
-      return 'Service momentanément indisponible. (Ne jamais l\'afficher comme "aucun compte".)';
+      return 'Service momentanément indisponible. Veuillez réessayer dans quelques instants.';
 
     default:
       if (rawMessage.includes('already been rendered in this element')) {
         return 'Contrôle de sécurité reCAPTCHA réinitialisé. Veuillez renvoyer le code.';
       }
       if (code.includes('error-code:-39') || rawMessage.includes('error-code:-39')) {
-        return 'Erreur inattendue (error-code:-39). Journalisez l\'erreur complète dans la console et vérifiez la configuration d\'App Check et de reCAPTCHA.';
+        return 'Vérification de sécurité impossible pour le moment. Veuillez recharger la page et réessayer.';
       }
       if (code) {
-        return `Erreur inattendue (${code}). Journalisez l'erreur complète dans la console et vérifiez la configuration d\'App Check et de reCAPTCHA.`;
+        return 'Une erreur est survenue lors de la vérification. Veuillez réessayer.';
       }
       return rawMessage || 'Une erreur inattendue est survenue. Veuillez réessayer.';
   }

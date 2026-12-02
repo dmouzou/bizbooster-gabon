@@ -50,18 +50,38 @@ import { ToastContainer } from './components/ui/Toast';
 import { BizboosterLogo } from './components/BizboosterLogo';
 import { CatalogVipSwitch } from './components/CatalogVipSwitch';
 
+// U3 : Rechargement automatique unique si un chunk JS périmé échoue après déploiement
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    try {
+      return await factory();
+    } catch (err) {
+      const key = 'bizbooster_chunk_retry';
+      if (typeof window !== 'undefined' && !sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        window.location.reload();
+        return new Promise<{ default: T }>(() => {});
+      }
+      throw err;
+    }
+  });
+}
+
 // Lazy-loaded heavy modal components for bundle optimization (F3)
-const AdDetailModal = React.lazy(() => import('./components/AdDetailModal').then((m) => ({ default: m.AdDetailModal })));
-const AdDetailPage = React.lazy(() => import('./components/AdDetailPage').then((m) => ({ default: m.AdDetailPage })));
-const FilterSheet = React.lazy(() => import('./components/FilterSheet').then((m) => ({ default: m.FilterSheet })));
-const PublishAdModal = React.lazy(() => import('./components/PublishAdModal').then((m) => ({ default: m.PublishAdModal })));
-const EditAdModal = React.lazy(() => import('./components/EditAdModal').then((m) => ({ default: m.EditAdModal })));
-const UserDashboard = React.lazy(() => import('./components/UserDashboard').then((m) => ({ default: m.UserDashboard })));
-const PhoneAuthModal = React.lazy(() => import('./components/PhoneAuthModal').then((m) => ({ default: m.PhoneAuthModal })));
-const UiKitchenSink = React.lazy(() => import('./components/ui/UiKitchenSink').then((m) => ({ default: m.UiKitchenSink })));
+const AdDetailModal = lazyWithRetry(() => import('./components/AdDetailModal').then((m) => ({ default: m.AdDetailModal })));
+const AdDetailPage = lazyWithRetry(() => import('./components/AdDetailPage').then((m) => ({ default: m.AdDetailPage })));
+const FilterSheet = lazyWithRetry(() => import('./components/FilterSheet').then((m) => ({ default: m.FilterSheet })));
+const PublishAdModal = lazyWithRetry(() => import('./components/PublishAdModal').then((m) => ({ default: m.PublishAdModal })));
+const EditAdModal = lazyWithRetry(() => import('./components/EditAdModal').then((m) => ({ default: m.EditAdModal })));
+const UserDashboard = lazyWithRetry(() => import('./components/UserDashboard').then((m) => ({ default: m.UserDashboard })));
+const PhoneAuthModal = lazyWithRetry(() => import('./components/PhoneAuthModal').then((m) => ({ default: m.PhoneAuthModal })));
+const UiKitchenSink = lazyWithRetry(() => import('./components/ui/UiKitchenSink').then((m) => ({ default: m.UiKitchenSink })));
 import { isAdOwner } from './utils/formatters';
 import { normalizeJobSeekerSalary } from './utils/formatters';
-import { sortAdsPersonalized, sortAdsRecent, sortAdsByPriceAsc, recordCategoryInterest } from './utils/personalization';
+import { sortAdsPersonalized, sortAdsRecent, sortAdsByPriceAsc, sortAdsByPriceDesc, recordCategoryInterest } from './utils/personalization';
+import { GABON_PROVINCES } from './data/gabonLocations';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from './utils/vipCorner';
 import { AVIS_RECHERCHE_CATEGORIES, AUTRES_EMPLOIS_SUBCATEGORIES, EVENT_TYPES } from './data/categoriesData';
 import {
@@ -87,8 +107,8 @@ import { auth, db, functions } from './services/firebase';
 import { isTestAd, isPublicCatalogAd, isEventPast, sanitizeAdForCreation, validateEventSchedule, getVisibleFavoriteIds } from './utils/ads';
 import { resolveAdViewsCount } from './utils/viewCounters';
 import { markNotificationAsSeenLocally, rejectionNotifId } from './services/notificationService';
-// S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
-const AdminApp = React.lazy(() => import('./AdminApp'));
+  // S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
+const AdminApp = lazyWithRetry(() => import('./AdminApp'));
 
 function normalizeSearchText(str: string): string {
   return (str || '')
@@ -550,6 +570,12 @@ function PublicApp({
   const [vehicleBrand, setVehicleBrand] = useState('');
   const [vehicleModel, setVehicleModel] = useState('');
   const [vehicleTransaction, setVehicleTransaction] = useState<TransactionType | 'ALL'>('ALL');
+  const [vehicleProvince, setVehicleProvince] = useState('');
+  const [vehicleCity, setVehicleCity] = useState('');
+
+  // Localisation générique pour Bric-à-Brac / Avis / Autres Emplois / Événements (U9)
+  const [extraProvince, setExtraProvince] = useState('');
+  const [extraCity, setExtraCity] = useState('');
 
   // Global transaction filter when in 'ALL'
   const [globalTransaction, setGlobalTransaction] = useState<TransactionType | 'ALL'>('ALL');
@@ -804,13 +830,11 @@ function PublicApp({
     }
   };
 
-  const hasProcessedUrlAdRef = useRef(false);
-
-  // Deep-linking for shared ad (Requirement 5: ?ad=... or #ad-...) - (D3)
+  // Deep-linking for shared ad (U5 : prise en charge directe via getDoc si absent du flux et message introuvable)
   useEffect(() => {
-    if (ads.length === 0) return;
+    let cancelled = false;
 
-    const checkUrlForAd = () => {
+    const checkUrlForAd = async () => {
       try {
         const searchParams = new URLSearchParams(window.location.search);
         const adIdFromQuery = searchParams.get('ad');
@@ -818,16 +842,9 @@ function PublicApp({
         const adIdFromHash = hash.startsWith('#ad-')
           ? hash.replace(/^#ad-/, '')
           : (hash.startsWith('#') && hash.length > 1 ? hash.slice(1) : null);
-        const targetAdId = adIdFromQuery || adIdFromHash;
+        const targetAdId = (adIdFromQuery || adIdFromHash || '').trim();
 
-        if (targetAdId) {
-          const matchedAd = ads.find((a) => a.id === targetAdId);
-          if (matchedAd) {
-            setSelectedAdForDetail(matchedAd);
-            setFrontendTab('catalog');
-          }
-        } else {
-          // If URL no longer contains ad and detail was open (e.g., browser back button), close and restore scroll
+        if (!targetAdId) {
           setSelectedAdForDetail((curr) => {
             if (curr && savedDetailScrollYRef.current !== null) {
               const targetY = savedDetailScrollYRef.current;
@@ -837,20 +854,44 @@ function PublicApp({
             }
             return null;
           });
+          return;
+        }
+
+        const matchedAd = ads.find((a) => a.id === targetAdId);
+        if (matchedAd) {
+          setSelectedAdForDetail(matchedAd);
+          setFrontendTab('catalog');
+          return;
+        }
+
+        // Repli direct Firestore (pour liens partagés avant chargement complet ou hors liste initiale)
+        try {
+          const snap = await getDoc(doc(db, 'ads', targetAdId));
+          if (cancelled) return;
+          if (snap.exists()) {
+            const loadedAd = { id: snap.id, ...(snap.data() as any) } as Ad;
+            if (loadedAd.status === 'ACTIVE' || isAdOwner(loadedAd, currentUser)) {
+              setSelectedAdForDetail(loadedAd);
+              setFrontendTab('catalog');
+              return;
+            }
+          }
+          showToast('Annonce introuvable ou expirée.');
+        } catch {
+          if (!cancelled) showToast('Annonce introuvable ou inaccessible.');
         }
       } catch (err) {
         console.error('Error parsing shared ad URL:', err);
       }
     };
 
-    if (!hasProcessedUrlAdRef.current) {
-      hasProcessedUrlAdRef.current = true;
-      checkUrlForAd();
-    }
-
+    checkUrlForAd();
     window.addEventListener('popstate', checkUrlForAd);
-    return () => window.removeEventListener('popstate', checkUrlForAd);
-  }, [ads]);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('popstate', checkUrlForAd);
+    };
+  }, [ads, currentUser]);
 
   // Point 3: Affichage de la modale de préférences uniquement après 15s ET si dans le catalogue ET si aucun autre onglet/modale n'est ouvert
   useEffect(() => {
@@ -1072,7 +1113,7 @@ function PublicApp({
         }
       }
 
-      // 5. Specific Matériel Roulant filters (Section B-2)
+      // 5. Specific Matériel Roulant filters (Section B-2 + U9)
       if (activeCategory === 'MATERIEL_ROULANT') {
         if (vehicleTransaction !== 'ALL' && ad.transactionType !== vehicleTransaction) {
           return false;
@@ -1084,6 +1125,12 @@ function PublicApp({
           return false;
         }
         if (vehicleModel && ad.vehicleData?.model?.toLowerCase() !== vehicleModel.toLowerCase()) {
+          return false;
+        }
+        if (vehicleProvince && ad.location?.province?.toLowerCase() !== vehicleProvince.toLowerCase()) {
+          return false;
+        }
+        if (vehicleCity && ad.location?.city?.toLowerCase() !== vehicleCity.toLowerCase()) {
           return false;
         }
       }
@@ -1163,7 +1210,21 @@ function PublicApp({
         }
       }
 
-      // 9. Specific Avis de Recherche filters (Point 2)
+      // 9. Specific Avis de Recherche, Autres Emplois, Événements & Bric-à-Brac location filters (U9)
+      if (
+        activeCategory === 'BRIC_A_BRAC' ||
+        activeCategory === 'AVIS_DE_RECHERCHE' ||
+        activeCategory === 'AUTRES_EMPLOIS' ||
+        activeCategory === 'EVENEMENTS'
+      ) {
+        if (extraProvince && ad.location?.province?.toLowerCase() !== extraProvince.toLowerCase()) {
+          return false;
+        }
+        if (extraCity && ad.location?.city?.toLowerCase() !== extraCity.toLowerCase()) {
+          return false;
+        }
+      }
+
       if (activeCategory === 'AVIS_DE_RECHERCHE') {
         if (avisFilterCategory !== 'ALL') {
           const adCat = ad.avisRechercheData?.category;
@@ -1204,7 +1265,7 @@ function PublicApp({
     } else if (feedSortMode === 'PRICE_ASC') {
       return sortAdsByPriceAsc(list);
     } else if (feedSortMode === 'PRICE_DESC') {
-      return [...list].sort((a, b) => (b.price || 0) - (a.price || 0));
+      return sortAdsByPriceDesc(list);
     } else if (feedSortMode === 'POPULAR') {
       return [...list].sort((a, b) => (b.viewsCount || 0) - (a.viewsCount || 0));
     }
@@ -1228,6 +1289,10 @@ function PublicApp({
     vehicleBrand,
     vehicleModel,
     vehicleTransaction,
+    vehicleProvince,
+    vehicleCity,
+    extraProvince,
+    extraCity,
     tutoringKind,
     tutoringSubject,
     tutoringLevel,
@@ -1463,6 +1528,10 @@ function PublicApp({
     setVehicleBrand('');
     setVehicleModel('');
     setVehicleTransaction('ALL');
+    setVehicleProvince('');
+    setVehicleCity('');
+    setExtraProvince('');
+    setExtraCity('');
     setEmploiJobKind('ALL');
     setEmploiJobType('ALL');
     setEmploiProvince('');
@@ -1540,6 +1609,24 @@ function PublicApp({
     setCurrentUser(null);
     setIsLogoutConfirmOpen(false);
     sessionStorage.clear();
+    // S20 : Purger les données utilisateur sensibles stockées dans localStorage lors de la déconnexion
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (
+          k &&
+          (k.startsWith('bizbooster_publish_draft') ||
+            k.startsWith('bizbooster_user_') ||
+            k.startsWith('bizbooster_seen_notifications') ||
+            k === 'bizbooster_guest_favorites' ||
+            k === 'bizbooster_interactions_today')
+        ) {
+          keysToRemove.push(k);
+        }
+      }
+      keysToRemove.forEach((k) => localStorage.removeItem(k));
+    } catch {}
     // Requirement 5: Reload page on logout to completely reset session and reCAPTCHA state
     window.location.reload();
   };
@@ -1993,10 +2080,12 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         setCurrentUser((prev) => (prev ? { ...prev, ...filteredUpdate, id: uid } : null));
       }
 
-      // Point 1: If advertiser name is updated, automatically synchronize the new name on ALL their ads
+      // U4 : Synchroniser uniquement les annonces non actives (les annonces ACTIVE ne contournent pas la modération)
       if (updated.name && updated.name.trim() && (!currentUser || updated.name.trim() !== currentUser.name)) {
         const newName = updated.name.trim();
-        const userAdsToUpdate = ads.filter((ad) => isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid));
+        const userAdsToUpdate = ads.filter(
+          (ad) => (isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)) && ad.status !== 'ACTIVE'
+        );
         if (userAdsToUpdate.length > 0) {
           try {
             const batch = writeBatch(db);
@@ -2136,13 +2225,13 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               <div className="relative z-10 max-w-2xl space-y-2 sm:space-y-3">
                 <div className="inline-flex items-center gap-1.5 sm:gap-2 bg-emerald-500/20 text-emerald-300 text-[11px] sm:text-xs font-bold px-2.5 py-0.5 sm:px-3 sm:py-1 rounded-full border border-emerald-400/30 backdrop-blur-xs">
                   <Sparkles className="w-3 sm:w-3.5 h-3 sm:h-3.5 text-amber-300" />
-                  <span>Portail Annonces & Commerce au Gabon • 100% Vérifié</span>
+                  <span>Portail Annonces & Commerce au Gabon • Modération Active</span>
                 </div>
                 <h1 className="text-xl sm:text-3xl lg:text-4xl font-black tracking-tight leading-tight">
                   Achetez, Louez ou Vendez rapidement dans tout le <span className="text-amber-400">Gabon</span>.
                 </h1>
                 <p className="text-xs sm:text-sm text-emerald-100/90 leading-relaxed hidden sm:block">
-                  Immobilier géolocalisé par province, ville et quartier, Matériel Roulant (voitures, 4x4, engins), Bric-à-Brac et Emploi. Toutes les annonces sont vérifiées avant publication.
+                  9 rubriques dans les 9 provinces : Immobilier, Matériel Roulant, Bric-à-Brac, Emploi, Prestations, Cours à domicile, Événements, Avis de recherche et Nécrologie.
                 </p>
 
                 {/* Quick actions row in Hero */}
@@ -2301,7 +2390,15 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     onChangeModel={setVehicleModel}
                     selectedTransaction={vehicleTransaction}
                     onChangeTransaction={setVehicleTransaction}
-                    onResetFilters={handleResetVehiclesFilters}
+                    selectedProvince={vehicleProvince}
+                    onChangeProvince={setVehicleProvince}
+                    selectedCity={vehicleCity}
+                    onChangeCity={setVehicleCity}
+                    onResetFilters={() => {
+                      handleResetVehiclesFilters();
+                      setVehicleProvince('');
+                      setVehicleCity('');
+                    }}
                   />
                 )}
 
@@ -2524,6 +2621,57 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+                {/* U9 : Filtre localisation générique (Bric-à-Brac, Avis de recherche, Autres emplois, Événements) */}
+                {(activeCategory === 'BRIC_A_BRAC' ||
+                  activeCategory === 'AVIS_DE_RECHERCHE' ||
+                  activeCategory === 'AUTRES_EMPLOIS' ||
+                  activeCategory === 'EVENEMENTS') && (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                    <span className="text-xs font-black text-slate-800 uppercase tracking-wider shrink-0">
+                      Localisation :
+                    </span>
+                    <select
+                      value={extraProvince}
+                      onChange={(e) => {
+                        setExtraProvince(e.target.value);
+                        setExtraCity('');
+                      }}
+                      className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+                    >
+                      <option value="">Toutes les provinces</option>
+                      {GABON_PROVINCES.map((p) => (
+                        <option key={p.code} value={p.name}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      value={extraCity}
+                      onChange={(e) => setExtraCity(e.target.value)}
+                      disabled={!extraProvince}
+                      className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 disabled:opacity-50"
+                    >
+                      <option value="">Toutes les villes</option>
+                      {(GABON_PROVINCES.find((p) => p.name === extraProvince)?.cities || []).map((c) => (
+                        <option key={c.name} value={c.name}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    {(extraProvince || extraCity) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExtraProvince('');
+                          setExtraCity('');
+                        }}
+                        className="text-xs font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer"
+                      >
+                        Réinitialiser ✕
+                      </button>
+                    )}
                   </div>
                 )}
               </>
@@ -3246,16 +3394,20 @@ export default function App() {
       );
     }
 
-    // Garde d'accès dans le routeur (S-11) : Un compte connecté non-admin est refusé sans charger le chunk AdminApp
-    if (currentUser && !isUserAdmin(currentUser)) {
+    // Garde d'accès dans le routeur (S-11 & S18) : Ne jamais charger le chunk AdminApp si non connecté ou non-admin
+    if (!currentUser || !isUserAdmin(currentUser)) {
       return (
         <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center select-none">
           <div className="w-16 h-16 rounded-2xl bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center justify-center mb-5 shadow-xl">
             <ShieldCheck className="w-8 h-8 text-rose-400" />
           </div>
-          <h1 className="text-2xl font-black mb-2">Accès Cockpit Administrateur Refusé</h1>
+          <h1 className="text-2xl font-black mb-2">
+            {currentUser ? 'Accès Cockpit Administrateur Refusé' : 'Espace Administration Protégé'}
+          </h1>
           <p className="text-slate-400 text-sm max-w-md mb-6 leading-relaxed">
-            Cette interface d'arbitrage et de modération est strictement réservée au personnel administratif de BIZBOOSTER Gabon.
+            {currentUser
+              ? "Cette interface d'arbitrage et de modération est strictement réservée au personnel administratif de BIZBOOSTER Gabon."
+              : "Veuillez vous connecter avec un compte administrateur autorisé ou accéder directement au portail d'administration dédié."}
           </p>
           <button
             onClick={switchToFrontend}

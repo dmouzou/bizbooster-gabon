@@ -109,9 +109,9 @@ export const KYC_PRESET_REASONS = [
 ];
 
 /**
- * Validation d'origine de ressource Storage (S-14, R7)
+ * Validation d'origine de ressource Storage (S-14, S8)
  * N'autorise que les domaines officiels Google Cloud / Firebase Storage
- * ET exige le bucket du projet pour bloquer les buckets tiers.
+ * ET exige le bucket exact du projet pour bloquer les buckets tiers.
  */
 export function isValidStorageUrl(url?: string): boolean {
   if (!url || typeof url !== 'string') return false;
@@ -122,7 +122,6 @@ export function isValidStorageUrl(url?: string): boolean {
     const allowedBuckets = [
       'bizbooster-gabon.appspot.com',
       'bizbooster-gabon.firebasestorage.app',
-      'bizbooster.appspot.com',
     ];
     const envBucket = (import.meta as any)?.env?.VITE_FIREBASE_STORAGE_BUCKET;
     if (envBucket && typeof envBucket === 'string' && !allowedBuckets.includes(envBucket)) {
@@ -130,58 +129,40 @@ export function isValidStorageUrl(url?: string): boolean {
     }
 
     // Direct domain hosting bucket, e.g. https://bizbooster-gabon.appspot.com/path
-    const isDirectBucketHost = allowedBuckets.some(
-      (b) => parsed.hostname === b || parsed.hostname === b.replace(/\.appspot\.com$/, '') + '.appspot.com'
-    );
+    const isDirectBucketHost = allowedBuckets.includes(parsed.hostname);
+    if (isDirectBucketHost) return true;
 
-    // Google Cloud Storage / Firebase Storage APIs with bucket in path
-    const isGoogleStorageHost = [
-      'firebasestorage.googleapis.com',
-      'storage.googleapis.com',
-      'storage.cloud.google.com',
-    ].includes(parsed.hostname);
+    // Google Cloud Storage / Firebase Storage APIs with exact bucket segment in path
+    if (parsed.hostname === 'firebasestorage.googleapis.com') {
+      const match = parsed.pathname.match(/^\/v0\/b\/([^/]+)\/o\//);
+      return Boolean(match && allowedBuckets.includes(match[1]));
+    }
 
-    const hasAllowedBucketPath = allowedBuckets.some(
-      (b) =>
-        parsed.pathname.includes(`/b/${b}/`) ||
-        parsed.pathname.startsWith(`/${b}/`) ||
-        parsed.pathname.includes(`/b/${b.replace(/\.appspot\.com$/, '')}/`)
-    );
+    if (
+      parsed.hostname === 'storage.googleapis.com' ||
+      parsed.hostname === 'storage.cloud.google.com'
+    ) {
+      const match = parsed.pathname.match(/^\/([^/]+)\//);
+      return Boolean(match && allowedBuckets.includes(match[1]));
+    }
 
-    return isDirectBucketHost || (isGoogleStorageHost && hasAllowedBucketPath);
+    return false;
   } catch {
     return false;
   }
 }
 
 /**
- * Validation d'origine de médias (S-14)
- * Autorise Firebase / Google Cloud Storage, les images data/blob, ainsi que le domaine Unsplash pour les images de démonstration.
+ * Validation d'origine de médias (S-14, S8)
+ * Autorise uniquement le bucket Storage du projet, les images data/blob locales,
+ * et les illustrations locales `/illustrations/`.
  */
 export function isTrustedMediaUrl(url?: string): boolean {
   if (!url || typeof url !== 'string') return false;
-  if (url.startsWith('data:image/') || url.startsWith('blob:')) return true;
-  if (isValidStorageUrl(url)) return true;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol === 'https:') {
-      if (
-        [
-          'firebasestorage.googleapis.com',
-          'storage.googleapis.com',
-          'storage.cloud.google.com',
-        ].includes(parsed.hostname)
-      ) {
-        return true;
-      }
-      if (parsed.hostname === 'images.unsplash.com' || parsed.hostname.endsWith('.unsplash.com')) {
-        return true;
-      }
-    }
-  } catch {
-    return false;
-  }
-  return false;
+  if (url.startsWith('/illustrations/')) return true;
+  if (url.startsWith('data:image/') && !url.startsWith('data:image/svg+xml')) return true;
+  if (url.startsWith('blob:')) return true;
+  return isValidStorageUrl(url);
 }
 
 /**

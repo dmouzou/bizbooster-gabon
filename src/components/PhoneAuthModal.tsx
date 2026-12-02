@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { COUNTRY_LOCATIONS } from '../data/countryLocations';
+import { CGU_METADATA } from '../data/cguData';
 import { CguModal } from './CguModal';
 import {
   normalizePhone,
@@ -507,6 +508,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         operator: selectedCountry === 'GA' ? detectOperator(digitsForReg) : null,
         role: 'USER',
         termsAccepted: true,
+        termsVersion: CGU_METADATA.version,
         termsAcceptedAt: new Date().toISOString(),
         createdAt: new Date().toISOString(),
         contactPhone: toE164(digitsForReg, selectedCountry),

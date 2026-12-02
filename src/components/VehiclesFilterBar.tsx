@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
-import { Car, Wrench, Shield, Check, RotateCcw } from 'lucide-react';
+import { Car, Wrench, Shield, Check, RotateCcw, MapPin } from 'lucide-react';
 import { RollingStockCategory, TransactionType } from '../types';
+import { GABON_PROVINCES } from '../data/gabonLocations';
 import {
   CAR_BRANDS_AND_MODELS,
   DUMP_TRUCK_BRANDS,
@@ -32,6 +33,11 @@ interface VehiclesFilterBarProps {
   setTransactionType?: (type: TransactionType | 'ALL') => void;
   onChangeTransaction?: (type: TransactionType | 'ALL') => void;
 
+  selectedProvince?: string;
+  onChangeProvince?: (prov: string) => void;
+  selectedCity?: string;
+  onChangeCity?: (city: string) => void;
+
   onReset?: () => void;
   onResetFilters?: () => void;
 }
@@ -49,7 +55,17 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
   const selectedTransaction = props.selectedTransaction ?? props.transactionType ?? 'ALL';
   const onChangeTransaction = props.onChangeTransaction ?? props.setTransactionType ?? (() => {});
 
+  const selectedProvince = props.selectedProvince ?? '';
+  const onChangeProvince = props.onChangeProvince ?? (() => {});
+  const selectedCity = props.selectedCity ?? '';
+  const onChangeCity = props.onChangeCity ?? (() => {});
+
   const onResetFilters = props.onResetFilters ?? props.onReset ?? (() => {});
+
+  const availableCities = useMemo(() => {
+    if (!selectedProvince) return [];
+    return GABON_PROVINCES.find((p) => p.name.toLowerCase() === selectedProvince.toLowerCase())?.cities || [];
+  }, [selectedProvince]);
 
   const subcategories: RollingStockCategory[] = [
     'Voitures',
@@ -73,7 +89,9 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
     selectedSubcategory !== 'ALL' ||
     selectedBrand !== '' ||
     selectedModel !== '' ||
-    selectedTransaction !== 'ALL';
+    selectedTransaction !== 'ALL' ||
+    selectedProvince !== '' ||
+    selectedCity !== '';
 
   return (
     <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 mb-6 shadow-lg border border-slate-800">
@@ -296,6 +314,97 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
             </select>
           </div>
         )}
+
+        {/* Motos */}
+        {selectedSubcategory === 'Motos' && (
+          <div>
+            <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center gap-1">
+              <Car className="w-3.5 h-3.5 text-blue-400" />
+              Type de Moto / Scooter
+            </label>
+            <select
+              value={selectedModel}
+              onChange={(e) => onChangeModel(e.target.value)}
+              className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-blue-400"
+            >
+              <option value="">Toutes les motos</option>
+              {MOTORBIKE_TYPES.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {/* Vélos */}
+        {selectedSubcategory === 'Vélos' && (
+          <div>
+            <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center gap-1">
+              <Car className="w-3.5 h-3.5 text-blue-400" />
+              Type de Vélo
+            </label>
+            <select
+              value={selectedModel}
+              onChange={(e) => onChangeModel(e.target.value)}
+              className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-blue-400"
+            >
+              <option value="">Tous les vélos</option>
+              {BICYCLE_TYPES.map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
+        {/* Localisation Gabon (U9) */}
+        <div>
+          <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center gap-1">
+            <MapPin className="w-3.5 h-3.5 text-blue-400" />
+            Province
+          </label>
+          <select
+            value={selectedProvince}
+            onChange={(e) => {
+              onChangeProvince(e.target.value);
+              onChangeCity('');
+            }}
+            className="w-full bg-slate-800 border border-slate-700 text-white rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-blue-400"
+          >
+            <option value="">Toutes les provinces</option>
+            {GABON_PROVINCES.map((p) => (
+              <option key={p.code} value={p.name}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1.5 flex items-center gap-1">
+            <MapPin className="w-3.5 h-3.5 text-blue-400" />
+            Ville
+          </label>
+          <select
+            value={selectedCity}
+            onChange={(e) => onChangeCity(e.target.value)}
+            disabled={!selectedProvince}
+            className={`w-full rounded-xl px-3 py-2 text-xs font-semibold border transition-all ${
+              selectedProvince
+                ? 'bg-slate-800 border-slate-700 text-white focus:ring-2 focus:ring-blue-400'
+                : 'bg-slate-800/40 border-slate-800 text-slate-500 cursor-not-allowed'
+            }`}
+          >
+            <option value="">{selectedProvince ? 'Toutes les villes' : '← Choisissez une province'}</option>
+            {availableCities.map((c) => (
+              <option key={c.name} value={c.name}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
 
         {/* Reset button if active */}
         {hasActiveFilters && (

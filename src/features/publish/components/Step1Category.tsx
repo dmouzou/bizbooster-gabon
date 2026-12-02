@@ -304,7 +304,7 @@ export const Step1Category: React.FC<Step1CategoryProps> = ({
                 const pObj = GABON_PROVINCES.find((p) => p.name === newProv);
                 if (pObj && pObj.cities.length > 0) {
                   onCityChange(pObj.cities[0].name);
-                  onNeighborhoodChange(pObj.cities[0].neighborhoods[0] || '');
+                  onNeighborhoodChange('');
                 }
               }}
               className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 min-h-[44px]"
@@ -327,10 +327,7 @@ export const Step1Category: React.FC<Step1CategoryProps> = ({
               onChange={(e) => {
                 const newCity = e.target.value;
                 onCityChange(newCity);
-                const cObj = currentProvinceData.cities.find((c) => c.name === newCity);
-                if (cObj && cObj.neighborhoods.length > 0) {
-                  onNeighborhoodChange(cObj.neighborhoods[0]);
-                }
+                onNeighborhoodChange('');
               }}
               className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 min-h-[44px]"
               id="publish-city-select"
@@ -397,6 +394,7 @@ export const Step1Category: React.FC<Step1CategoryProps> = ({
               type="text"
               list="publish-neighborhood-suggestions"
               value={neighborhood}
+              maxLength={80}
               onChange={(e) => onNeighborhoodChange(e.target.value)}
               placeholder="Ex: Louis, Angondjé (Carrefour GP), Nzeng-Ayong, Oloumi..."
               className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-slate-800 focus:ring-2 focus:ring-emerald-500 placeholder:text-slate-400 min-h-[44px]"

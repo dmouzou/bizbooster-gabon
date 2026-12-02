@@ -6,13 +6,15 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   where,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
-import { Ad, AdReport, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from './types';
+import { Ad, AdReport, ModerationLog, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from './types';
 import { AdminPanel } from './components/AdminPanel';
 import { AdDetailModal } from './components/AdDetailModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
@@ -35,6 +37,9 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
   const [ads, setAds] = useState<Ad[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [reports, setReports] = useState<AdReport[]>([]);
+  const [payments, setPayments] = useState<any[]>([]);
+  const [moderationLogs, setModerationLogs] = useState<ModerationLog[]>([]);
+  const [adminListenerError, setAdminListenerError] = useState<string | null>(null);
   const [counterViews, setCounterViews] = useState<Record<string, number>>({});
   const [selectedAd, setSelectedAd] = useState<Ad | null>(null);
   const [deleteModalState, setDeleteModalState] = useState<{
@@ -87,7 +92,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         return;
       }
       try {
-        const tokenResult = await fbUser.getIdTokenResult();
+        const tokenResult = await fbUser.getIdTokenResult(true);
         const roleClaim = tokenResult.claims.role;
         if (roleClaim === 'ADMIN' || roleClaim === 'SUPER_ADMIN') {
           const profile: UserProfile = {
@@ -133,26 +138,35 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       setAds([]);
       setUsers([]);
       setReports([]);
+      setPayments([]);
+      setModerationLogs([]);
+      setAdminListenerError(null);
       setCounterViews({});
       return;
     }
 
+    setAdminListenerError(null);
+    const onListenerError = (label: string) => (err: any) => {
+      console.error(`Admin ${label} listener error:`, err);
+      setAdminListenerError(`Erreur de synchronisation Firestore (${label}) : ${err?.message || 'Accès refusé ou réseau indisponible.'}`);
+    };
+
     const unsubAds = onSnapshot(
       collection(db, 'ads'),
       (snap) => setAds(snap.docs.map((d) => normalizeJobSeekerSalary({ ...d.data(), id: d.id } as Ad))),
-      (err) => console.error('Admin ads listener error:', err)
+      onListenerError('annonces')
     );
 
     const unsubUsers = onSnapshot(
       collection(db, 'users'),
       (snap) => setUsers(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as UserProfile)),
-      (err) => console.error('Admin users listener error:', err)
+      onListenerError('utilisateurs')
     );
 
     const unsubReports = onSnapshot(
       collection(db, 'reports'),
       (snap) => setReports(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as AdReport)),
-      (err) => console.error('Admin reports listener error:', err)
+      onListenerError('signalements')
     );
 
     const unsubCounters = onSnapshot(
@@ -167,7 +181,19 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         });
         setCounterViews(next);
       },
-      (err) => console.error('Admin ad_counters listener error:', err)
+      onListenerError('compteurs de vues')
+    );
+
+    const unsubPayments = onSnapshot(
+      query(collection(db, 'payments'), orderBy('createdAt', 'desc'), limit(150)),
+      (snap) => setPayments(snap.docs.map((d) => ({ ...d.data(), id: d.id }))),
+      onListenerError('paiements')
+    );
+
+    const unsubModerationLogs = onSnapshot(
+      query(collection(db, 'moderation_logs'), orderBy('timestamp', 'desc'), limit(100)),
+      (snap) => setModerationLogs(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as ModerationLog)),
+      onListenerError('journaux de modération')
     );
 
     return () => {
@@ -175,6 +201,8 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       unsubUsers();
       unsubReports();
       unsubCounters();
+      unsubPayments();
+      unsubModerationLogs();
     };
   }, [status]);
 
@@ -204,6 +232,21 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
     } catch (e: any) {
       console.error(e);
       showAlert("Échec du rejet : " + (e?.message || 'Erreur réseau.'), 'error');
+      throw e;
+    }
+  };
+
+  const handleSuspendAd = async (adId: string, reason: string) => {
+    try {
+      const suspendAdCallable = httpsCallable<{ adId: string; reason: string }, { success: boolean }>(
+        functions,
+        'suspendAd'
+      );
+      await suspendAdCallable({ adId, reason });
+      showAlert("Annonce suspendue (remise en modération).", 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert("Échec de la suspension : " + (e?.message || 'Erreur réseau.'), 'error');
       throw e;
     }
   };
@@ -580,13 +623,28 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       fallbackTitle="Anomalie d'affichage dans le Cockpit Administrateur"
       onReset={handleSwitchToFrontend}
     >
+      {adminListenerError && (
+        <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex items-center justify-between gap-3">
+          <span>{adminListenerError}</span>
+          <button
+            type="button"
+            onClick={() => setAdminListenerError(null)}
+            className="underline shrink-0 cursor-pointer"
+          >
+            Masquer
+          </button>
+        </div>
+      )}
       <AdminPanel
         currentUser={currentAdmin}
         ads={allAds}
         users={users}
         reports={reports}
+        payments={payments}
+        moderationLogs={moderationLogs}
         onApproveAd={handleApproveAd}
         onRejectAd={handleRejectAd}
+        onSuspendAd={handleSuspendAd}
         onRejectExtension={handleRejectExtension}
         onDeleteAd={handleDeleteAd}
         onSelectAdDetail={setSelectedAd}

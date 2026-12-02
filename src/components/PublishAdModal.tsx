@@ -80,7 +80,7 @@ async function uploadRawFile(file: File, folder: 'cvs' | 'videos'): Promise<stri
   const storageRef = ref(storage, path);
   await uploadBytes(storageRef, file, {
     contentType: file.type || (folder === 'videos' ? 'video/mp4' : 'application/pdf'),
-    cacheControl: 'public,max-age=31536000,immutable',
+    cacheControl: folder === 'cvs' ? 'private,max-age=3600' : 'public,max-age=31536000,immutable',
   });
   return getDownloadURL(storageRef);
 }
@@ -106,12 +106,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const [alertModalConfig, setAlertModalConfig] = useState<AlertModalConfig | null>(null);
 
   const isExempt = Boolean(currentUser?.exemptFromPaymentAndKyc || currentUser?.isExempt);
-  const isOwnerVerified =
-    currentUser?.idVerificationStatus === 'VERIFIED' ||
-    !!currentUser?.idVerifiedAt ||
-    (!!currentUser?.idDocumentUrl &&
-      currentUser?.idVerificationStatus !== 'REJECTED' &&
-      currentUser?.idVerificationStatus !== 'PENDING');
+  const isOwnerVerified = currentUser?.idVerificationStatus === 'VERIFIED';
 
   // Form State
   const [mainCategory, setMainCategory] = useState<MainCategory>('IMMOBILIER');
@@ -192,7 +187,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const [priceUnit, setPriceUnit] = useState<PriceUnit>('mois');
   const [description, setDescription] = useState('');
 
-  const [preGeneratedAdId] = useState<string>(() => doc(collection(db, 'ads')).id);
+  const [preGeneratedAdId, setPreGeneratedAdId] = useState<string>(() => doc(collection(db, 'ads')).id);
 
   // Boost
   const [isBoostFeatured, setIsBoostFeatured] = useState(false);
@@ -261,6 +256,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
   const handleResumeDraft = () => {
     if (!existingDraft) return;
+    if (existingDraft.preGeneratedAdId) setPreGeneratedAdId(existingDraft.preGeneratedAdId);
     if (existingDraft.step && existingDraft.step <= 6) setStep(existingDraft.step as PublishStep);
     if (existingDraft.mainCategory) setMainCategory(existingDraft.mainCategory);
     if (existingDraft.transactionType) setTransactionType(existingDraft.transactionType);
@@ -359,6 +355,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
       try {
         const draftObj = {
           savedAt: new Date().toISOString(),
+          preGeneratedAdId,
           step,
           mainCategory,
           transactionType,
@@ -686,7 +683,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   };
 
   // Step Validation logic
-  const handleNextStep = () => {
+  const handleNextStep = async () => {
     setMediaError(null);
 
     // Étape 1 -> Étape 2
@@ -708,8 +705,9 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         return;
       }
 
-      if (!contactPhone.trim()) {
-        setMediaError('Veuillez renseigner un contact téléphonique valide au Gabon.');
+      const phoneDigits = contactPhone.replace(/\D/g, '');
+      if (!contactPhone.trim() || phoneDigits.length < 8 || phoneDigits.length > 15) {
+        setMediaError('Veuillez renseigner un numéro de téléphone valide (8 chiffres minimum, ex. 077 00 11 22).');
         return;
       }
 
@@ -822,8 +820,50 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
       return;
     }
 
-    // Étape 5 -> Étape 6
+    // Étape 5 -> Étape 6 : P3 - Téléverser tous les médias AVANT le paiement
     if (step === 5) {
+      const hasPendingMedia = photos.some((p) => Boolean(p.file)) || (hasVideo && Boolean(videoFile)) || Boolean(cvFile);
+      if (hasPendingMedia) {
+        setIsSubmitting(true);
+        try {
+          const uploadedPhotos: PhotoMediaItem[] = [];
+          for (let i = 0; i < photos.length; i++) {
+            const item = photos[i];
+            if (item.file) {
+              setUploadProgressText(`Téléversement sécurisé de la photo ${i + 1}/${photos.length}...`);
+              const uploadedUrl = await uploadAdImage(item.file);
+              uploadedPhotos.push({ id: item.id, url: uploadedUrl, name: item.name, size: item.size });
+            } else {
+              uploadedPhotos.push(item);
+            }
+          }
+          setPhotos(uploadedPhotos);
+
+          if (hasVideo && videoFile) {
+            setUploadProgressText('Téléversement de la vidéo descriptive...');
+            const uploadedVideoUrl = await uploadRawFile(videoFile, 'videos');
+            setVideoPreviewUrl(uploadedVideoUrl);
+            setVideoFile(null);
+          }
+
+          if (cvFile) {
+            setUploadProgressText('Téléversement sécurisé de votre CV...');
+            const uploadedCvUrl = await uploadRawFile(cvFile, 'cvs');
+            setCvDataUrl(uploadedCvUrl);
+            setCvFile(null);
+          }
+        } catch (uploadErr: any) {
+          console.error('Erreur pré-téléversement médias:', uploadErr);
+          setMediaError(
+            uploadErr?.message ||
+              "Échec du téléversement d'un fichier avant paiement. Aucun prélèvement n'a été effectué ; réessayez."
+          );
+          return;
+        } finally {
+          setIsSubmitting(false);
+          setUploadProgressText('');
+        }
+      }
       setStep(6);
       return;
     }

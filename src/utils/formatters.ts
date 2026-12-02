@@ -2,7 +2,9 @@ import { PRICING_CONFIG } from '../data/categoriesData';
 import { SubscriptionTier } from '../types';
 
 export function formatFCFA(amount: number): string {
-  return new Intl.NumberFormat('fr-FR').format(amount) + ' FCFA';
+  const numeric = Number(amount);
+  const safe = Number.isFinite(numeric) ? numeric : 0;
+  return new Intl.NumberFormat('fr-FR').format(safe) + ' FCFA';
 }
 
 export function formatRemainingTime(expiresAtIso?: string | null): {
@@ -49,6 +51,16 @@ export function formatRemainingTime(expiresAtIso?: string | null): {
       label: `${days}j ${hours}h restants`,
       days,
       hours
+    };
+  }
+
+  if (hours <= 0) {
+    const mins = Math.max(1, Math.floor(diffMs / 60000));
+    return {
+      isExpired: false,
+      label: `< 1h (${mins} min)`,
+      days: 0,
+      hours: 0,
     };
   }
 

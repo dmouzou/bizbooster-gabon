@@ -5,8 +5,8 @@ export interface CguSection {
 }
 
 export const CGU_METADATA = {
-  version: '2.4',
-  effectiveDate: '3 Octobre 2026',
+  version: '2.5',
+  effectiveDate: '3 Décembre 2026',
   jurisdiction: 'République Gabonaise (Tribunaux de Libreville)',
   platform: 'BIZBOOSTER Gabon',
   supportContact: '+241 65 40 30 20 / contact@bizbooster-gabon.ga'
@@ -18,7 +18,7 @@ export const CGU_SECTIONS: CguSection[] = [
     title: 'Préambule & Présentation de la Plateforme',
     content: [
       "La plateforme BIZBOOSTER Gabon (ci-après désignée « BIZBOOSTER » ou « la Plateforme ») est un portail numérique d'annonces classées et de mise en relation au Gabon, couvrant l'ensemble des neuf (9) provinces (Estuaire, Haut-Ogooué, Moyen-Ogooué, Ngounié, Nyanga, Ogooué-Ivindo, Ogooué-Lolo, Ogooué-Maritime, Woleu-Ntem).",
-      "BIZBOOSTER met à la disposition des personnes physiques et morales résidant ou exerçant une activité au Gabon une infrastructure technique leur permettant de diffuser et de consulter des annonces dans des rubriques spécialisées : Immobilier, Matériel Roulant (Véhicules, Camions, Engins), Bric-à-Brac & Équipements, Emploi & Services à domicile, Cours à domicile, et Nécrologie.",
+      "BIZBOOSTER met à la disposition des personnes physiques et morales résidant ou exerçant une activité au Gabon une infrastructure technique leur permettant de diffuser et de consulter des annonces dans neuf (9) rubriques spécialisées : Immobilier, Matériel Roulant (Véhicules, Camions, Engins, Motos, Vélos), Bric-à-Brac & Équipements, Emploi & Métiers de maison / Bâtiment, Autres Emplois & Prestations, Cours à domicile, Événements, Avis de recherche, et Nécrologie.",
       "L'accès, l'inscription, la navigation et l'utilisation de BIZBOOSTER impliquent l'acceptation sans réserve de l'intégralité des présentes Conditions Générales d'Utilisation (CGU) et de la Charte Déontologique Annonceur."
     ]
   },
@@ -26,7 +26,7 @@ export const CGU_SECTIONS: CguSection[] = [
     id: 'acces-compte',
     title: 'Article 1 : Accès au Service, Inscription & Sécurité du Compte',
     content: [
-      "L'inscription sur BIZBOOSTER s'effectue au moyen d'un numéro de téléphone mobile gabonais actif et valide (+241 sous opérateur Airtel Gabon ou Moov Africa Gabon Telecom), validé par code de confirmation SMS (OTP).",
+      "L'inscription sur BIZBOOSTER s'effectue au moyen d'un numéro de téléphone mobile actif et valide (principalement gabonais +241 sous Airtel Gabon ou Moov Africa Gabon Telecom, ou tout indicatif pris en charge), validé par code de confirmation SMS/WhatsApp (OTP).",
       "Chaque utilisateur est personnellement et exclusivement responsable du maintien de la confidentialité de ses identifiants de connexion et de son mot de passe. Toute action réalisée depuis un compte authentifié est réputée avoir été effectuée par le titulaire du compte.",
       "L'utilisateur s'engage à fournir des informations véridiques, exactes et tenues à jour au moment de son inscription et de la publication de ses annonces."
     ]
@@ -49,7 +49,7 @@ export const CGU_SECTIONS: CguSection[] = [
     title: 'Article 3 : Badge « Vérifié » Facultatif & Égalité de Traitement',
     content: [
       "3.1. Caractère optionnel : Conformément aux réalités locales et économiques, la vérification de pièce d'identité (CNI gabonaise, passeport en cours de validité ou carte de séjour) est purement FACULTATIVE. Elle ne constitue en aucun cas une condition obligatoire pour publier une annonce, prolonger une publication ou utiliser les services de paiement.",
-      "3.2. Signal de confiance : Le badge « Vérifié » permet aux annonceurs qui le souhaitent de rassurer les acheteurs en confirmant la transmission d'un document officiel d'identification à l'administration de BIZBOOSTER.",
+      "3.2. Signal de confiance & Partenaires certifiés : Le badge « Vérifié » atteste soit la transmission d'une pièce d'identité officielle à l'administration de BIZBOOSTER (avec verrouillage du nom d'annonceur vérifié), soit le statut de « Partenaire certifié BIZBOOSTER » attribué par convention directe à des partenaires professionnels identifiés.",
       "3.3. Égalité stricte des annonces : Les annonces publiées par des utilisateurs non vérifiés et celles publiées par des utilisateurs vérifiés sont traitées sur un pied d'égalité absolu en termes de visibilité, d'accès aux catégories, d'indexation, de tarification et de durée."
     ]
   },
@@ -60,7 +60,7 @@ export const CGU_SECTIONS: CguSection[] = [
       "4.1. Durée de validité : Toute annonce est active pour la durée choisie lors de sa publication (de 3 jours à 60 jours renouvelables). Conformément aux règles de sécurité de BIZBOOSTER, le plafond cumulé maximal de validité continue est de 365 jours. Aucune annonce ne peut rester en ligne plus de 365 jours consécutifs sans actualisation.",
       "4.2. Quota simultané & Abonnements : En formule Standard (sans abonnement), la diffusion est limitée à 3 annonces actives simultanées, facturées au tarif de la plateforme (0 annonce gratuite incluse). Pour diffuser plus de 3 annonces simultanées et bénéficier d'annonces gratuites mensuelles, l'annonceur peut souscrire à un forfait professionnel mensuel (Pro : jusqu'à 4 annonces, Élite : jusqu'à 7 annonces, Business : jusqu'à 10 annonces simultanées, plafond maximal absolu de la plateforme).",
       "4.3. Moyens de paiement acceptés : Les options payantes (publication, durée prolongée, photos additionnelles au-delà du quota gratuit de la formule — 3 pour Standard/Pro, 4 pour Élite, 5 pour Business —, vidéo descriptive, boosts En Tête de Liste, forfaits d'abonnement) sont réglées via les solutions de Mobile Money nationales gabonaises : Airtel Money Gabon et Moov Money Gabon.",
-      "4.4. Tout achat de boost ou d'option de parution est ferme et non remboursable dès lors que la prestation technique de diffusion a été amorcée."
+      "4.4. Remboursements & réclamations : Tout achat de boost ou d'option de parution est ferme dès l'amorce de la diffusion. Toutefois, en cas de débit Mobile Money confirmé sans attribution technique de la prestation (transaction en révision), l'utilisateur peut adresser une réclamation sous 7 jours avec sa référence de paiement à contact@bizbooster-gabon.ga pour régularisation ou remboursement manuel."
     ]
   },
   {
@@ -95,8 +95,9 @@ export const CGU_SECTIONS: CguSection[] = [
     id: 'donnees-personnelles',
     title: 'Article 7 : Protection des Données & Confidentialité',
     content: [
-      "Les données collectées (numéro de téléphone, nom d'annonceur, historique d'annonces) sont traitées conformément aux bonnes pratiques de protection de la vie privée et de sécurité numérique.",
-      "BIZBOOSTER s'engage à ne jamais céder, louer ni commercialiser les coordonnées téléphoniques des annonceurs à des tiers à des fins de prospection publicitaire extérieure."
+      "Responsable du traitement : BIZBOOSTER Gabon (contact : contact@bizbooster-gabon.ga). Les données collectées (numéro de téléphone, nom d'annonceur, localisation, historique d'annonces, références de paiement Mobile Money et, de manière facultative, pièce d'identité KYC) sont traitées pour l'exécution du service, la modération et la lutte anti-fraude.",
+      "Durée de conservation & stockage local : Les données du compte sont conservées pendant toute la durée d'activité du compte (les journaux de paiement et de modération sont archivés conformément aux obligations légales ; les justificatifs KYC restent conservés en accès restreint administrateur à des fins d'audit anti-usurpation). Des données locales (brouillons, préférences d'affichage, favoris) sont stockées dans le navigateur (localStorage) et nettoyées à la déconnexion.",
+      "Droits des utilisateurs & confidentialité : Conformément aux standards de protection des données, tout utilisateur dispose d'un droit d'accès, de rectification et de suppression de son compte en écrivant à contact@bizbooster-gabon.ga. BIZBOOSTER s'engage à ne jamais céder, louer ni commercialiser les coordonnées téléphoniques des annonceurs à des tiers."
     ]
   },
   {

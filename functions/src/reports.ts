@@ -21,8 +21,13 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
     throw new HttpsError("unauthenticated", "Vous devez être connecté pour signaler une annonce.");
   }
 
-  const { adId, reason, details, reporterPhone } = request.data || {};
-  if (!adId || typeof adId !== "string") {
+  const { adId, reason, details } = request.data || {};
+  if (
+    !adId ||
+    typeof adId !== "string" ||
+    adId.includes("/") ||
+    adId.length > 128
+  ) {
     throw new HttpsError("invalid-argument", "Identifiant d'annonce manquant ou invalide.");
   }
 
@@ -40,11 +45,31 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
   const reportDocId = `${adId}_${reporterUid}`;
   const db = getFirestore();
 
+  // S15 : Limite de débit par utilisateur (max 10 signalements par heure)
+  const oneHourAgoIso = new Date(Date.now() - 3600 * 1000).toISOString();
+  const recentReports = await db
+    .collection("reports")
+    .where("reporterId", "==", reporterUid)
+    .where("createdAt", ">=", oneHourAgoIso)
+    .limit(11)
+    .get();
+  if (recentReports.size >= 10) {
+    throw new HttpsError(
+      "resource-exhausted",
+      "Trop de signalements envoyés récemment. Veuillez patienter avant d'en soumettre un nouveau."
+    );
+  }
+
   const reportRef = db.collection("reports").doc(reportDocId);
   const adRef = db.collection("ads").doc(adId);
+  const reporterUserRef = db.collection("users").doc(reporterUid);
 
   await db.runTransaction(async (tx) => {
-    const [adDoc, reportDoc] = await Promise.all([tx.get(adRef), tx.get(reportRef)]);
+    const [adDoc, reportDoc, reporterDoc] = await Promise.all([
+      tx.get(adRef),
+      tx.get(reportRef),
+      tx.get(reporterUserRef),
+    ]);
 
     if (!adDoc.exists) {
       throw new HttpsError("not-found", "Annonce introuvable.");
@@ -55,17 +80,24 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
     }
 
     const adData = adDoc.data() || {};
+    const reporterData = reporterDoc.exists ? reporterDoc.data() || {} : {};
+    const serverReporterPhone = String(
+      request.auth!.token?.phone_number ||
+        reporterData.phoneNumber ||
+        reporterData.contactPhone ||
+        ""
+    ).trim();
     const nowIso = new Date().toISOString();
     const adTitle = adData.title || "Sans titre";
     const adOwnerPhone = adData.contactPhone || adData.phoneNumber || null;
 
-    // 1. Création du rapport PENDING (F4 : ajout adTitle, adOwnerPhone et createdAt formaté)
+    // 1. Création du rapport PENDING (F4 & S15 : téléphone issu du serveur)
     tx.set(reportRef, {
       adId,
       adTitle,
       adOwnerPhone,
       reporterId: reporterUid,
-      reporterPhone: String(reporterPhone || "").trim(),
+      reporterPhone: serverReporterPhone,
       reason: cleanReason,
       details: cleanDetails,
       status: "PENDING",

@@ -20,7 +20,7 @@ import {
   Users,
   Layers,
 } from 'lucide-react';
-import { Ad, UserProfile, MainCategory } from '../types';
+import { Ad, UserProfile, MainCategory, isUserAdmin } from '../types';
 import { formatFCFA } from '../utils/formatters';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { isTestAd } from '../utils/ads';
@@ -28,6 +28,7 @@ import { isTestAd } from '../utils/ads';
 interface RealTimeAnalyticsProps {
   ads: Ad[];
   users?: UserProfile[];
+  payments?: any[];
 }
 
 interface ActivityEvent {
@@ -51,7 +52,7 @@ export const OFFICIAL_CATEGORIES: { key: MainCategory; label: string; color: str
   { key: 'EVENEMENTS', label: 'Événements', color: '#c026d3' },
 ];
 
-export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users = [] }) => {
+export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users = [], payments }) => {
   // Filtrer les annonces de test partout (I-01)
   const realAds = useMemo(() => ads.filter((ad) => !isTestAd(ad)), [ads]);
 
@@ -60,7 +61,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
     let active = 0;
     let pending = 0;
     let rejected = 0;
-    let totalRevenue = 0;
+    let adPaidRevenue = 0;
     let totalViews = 0;
     let totalCatalogValue = 0;
     let totalVente = 0;
@@ -79,12 +80,20 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       if (ad.transactionType === 'VENTE') totalVente++;
       else if (ad.transactionType === 'LOCATION') totalLocation++;
 
-      totalRevenue += Number(ad.paidAmount) || 0;
+      adPaidRevenue += Number(ad.paidAmount) || 0;
       totalViews += Number(ad.viewsCount) || 0;
     });
 
+    const hasPaymentsFeed = Array.isArray(payments) && payments.length > 0;
+    const totalRevenue = hasPaymentsFeed
+      ? payments
+          .filter((p) => p?.status === 'SUCCESS')
+          .reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
+      : adPaidRevenue;
+
+    const nonStaffUsers = users.filter((u) => !isUserAdmin(u));
     const advertisersCount = users.length > 0
-      ? users.length
+      ? nonStaffUsers.length
       : new Set(realAds.map((a) => a.contactPhone || a.contactName)).size;
 
     return {
@@ -93,6 +102,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       pending,
       rejected,
       totalRevenue,
+      hasPaymentsFeed,
       totalViews,
       totalCatalogValue,
       totalVente,
@@ -100,7 +110,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       advertisersCount,
       testAdsCount: ads.length - realAds.length,
     };
-  }, [ads, realAds, users]);
+  }, [ads, realAds, users, payments]);
 
   // 2. Répartition par Province (9 Provinces) sans repli forcé sur Estuaire (I-01)
   const provinceChartData = useMemo(() => {
@@ -138,7 +148,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
     return [
       { name: 'Vente (Achat définitif)', value: vente, color: '#f59e0b' },
       { name: 'Location (Mensuelle/Journalière)', value: location, color: '#059669' },
-      { name: 'Emploi / Services', value: autres, color: '#8b5cf6' },
+      { name: 'Autres catégories', value: autres, color: '#8b5cf6' },
     ];
   }, [realAds]);
 
@@ -186,7 +196,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
         if (!cityMap[city]) {
           cityMap[city] = { loyerTotal: 0, loyerCount: 0, venteTotal: 0, venteCount: 0 };
         }
-        if (ad.transactionType === 'LOCATION') {
+        if (ad.transactionType === 'LOCATION' && (!ad.priceUnit || ad.priceUnit === 'mois')) {
           cityMap[city].loyerTotal += Number(ad.price) || 0;
           cityMap[city].loyerCount += 1;
         } else if (ad.transactionType === 'VENTE') {
@@ -225,7 +235,19 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
           minute: '2-digit',
         }),
         type: 'NEW_AD',
-        text: `Annonce "${ad.title}" (${ad.status === 'ACTIVE' ? 'En ligne' : ad.status === 'PENDING_REVIEW' ? 'En attente' : 'Rejetée'})`,
+        text: `Annonce "${ad.title}" (${
+          ad.status === 'ACTIVE'
+            ? 'En ligne'
+            : ad.status === 'PENDING_REVIEW'
+            ? 'En attente'
+            : ad.status === 'PENDING_PAYMENT'
+            ? 'Paiement requis'
+            : ad.status === 'SUSPENDED'
+            ? 'Suspendue'
+            : ad.status === 'EXPIRED'
+            ? 'Expirée'
+            : 'Rejetée'
+        })`,
         location: loc,
         timestamp: ts,
       });
@@ -280,7 +302,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-400"></span>
               </span>
               <span className="text-xs font-black uppercase tracking-wider text-emerald-400">
-                Observatoire BIZBOOSTER · Chiffres Exacts de Production
+                Observatoire BIZBOOSTER · Indicateurs Temps Réel
               </span>
               <span className="bg-emerald-800/80 text-emerald-200 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-600/40">
                 Annonces réelles (hors tests)
@@ -345,7 +367,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
             {formatFCFA(kpis.totalRevenue)}
           </div>
           <p className="text-[11px] text-slate-500 font-medium mt-1">
-            Airtel Money & Moov Money
+            {kpis.hasPaymentsFeed ? 'Transactions validées (collection payments)' : 'Airtel Money & Moov Money'}
           </p>
         </div>
 
@@ -408,15 +430,15 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
           </div>
         </div>
 
-        {/* Chart 2: Répartition complète par Catégorie (8 Catégories officielles) */}
+        {/* Chart 2: Répartition complète par Catégorie (9 Catégories officielles) */}
         <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-xs flex flex-col justify-between">
           <div className="mb-2">
             <h3 className="font-extrabold text-sm sm:text-base text-slate-900 tracking-tight flex items-center gap-2">
               <Layers className="w-4 h-4 text-indigo-600" />
-              <span>Répartition par Catégorie (8 Catégories Officielles)</span>
+              <span>Répartition par Catégorie (9 Catégories Officielles)</span>
             </h3>
             <p className="text-xs text-slate-500">
-              Distribution de l'offre entre les 8 pôles thématiques de BIZBOOSTER
+              Distribution de l'offre entre les 9 pôles thématiques de BIZBOOSTER
             </p>
           </div>
 
@@ -499,10 +521,10 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
           <div className="flex items-center justify-between mb-4">
             <div>
               <h3 className="font-extrabold text-sm sm:text-base text-slate-900 tracking-tight">
-                Moyenne des Loyers & Prix de Vente par Ville (Immobilier Actif)
+                Moyenne des Loyers Mensuels & Prix de Vente par Ville (Immobilier Actif)
               </h3>
               <p className="text-xs text-slate-500">
-                Calculée en temps réel d'après les annonces actives réelles de chaque ville
+                Calculée en temps réel d'après les annonces actives réelles de chaque ville (hors tarifs journaliers/horaires)
               </p>
             </div>
             <span className="text-[11px] font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md">

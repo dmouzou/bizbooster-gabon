@@ -4,6 +4,7 @@ import {
   BricABracCategory, 
   DomesticJobType, 
   EventType,
+  MainCategory,
   NecrologieMinistry, 
   PropertyType, 
   RollingStockCategory, 
@@ -130,3 +131,20 @@ export const PRICING_CONFIG = {
   videoPrice: 2000, // FCFA pour courte vidéo descriptive (30s max)
   maxCharLength: 4000 // Limite de caractères du descriptif (4000 caractères max aligné sur firestore.rules)
 };
+
+export const MAIN_CATEGORY_LABELS: Record<MainCategory, string> = {
+  IMMOBILIER: 'Immobilier',
+  MATERIEL_ROULANT: 'Matériel roulant',
+  BRIC_A_BRAC: 'Bric-à-Brac',
+  EMPLOI: 'Emploi maison & bâtiment',
+  COURS_A_DOMICILE: 'Cours à domicile',
+  NECROLOGIE: 'Nécrologie',
+  AVIS_DE_RECHERCHE: 'Avis de recherche',
+  AUTRES_EMPLOIS: 'Autres emplois',
+  EVENEMENTS: 'Événements',
+};
+
+export function getCategoryLabel(category?: MainCategory | string): string {
+  if (!category) return 'Annonce';
+  return MAIN_CATEGORY_LABELS[category as MainCategory] || String(category);
+}

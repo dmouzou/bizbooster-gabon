@@ -51,7 +51,7 @@ import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import { trackDownloadRequest } from '../services/platformMetrics';
 import { Ad, UserProfile, SubscriptionTier, BoosterPackType, AdPackType, PaymentOperator, isUserAdmin, isUserSuperAdmin } from '../types';
-import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, getAdTransactionBadge } from '../utils/formatters';
+import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, getAdTransactionBadge, calculateBill } from '../utils/formatters';
 import { isAdBoostFeatured } from '../utils/personalization';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { KycUploadModal } from './KycUploadModal';
@@ -63,7 +63,7 @@ import { getVisibleFavoriteIds } from '../utils/ads';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { normalizeGabonPhone, toSyntheticEmail, getAuthErrorMessage } from '../utils/phone';
-import { pollSingPayStatus } from '../services/singpay';
+import { pollSingPayStatus, attachAdPayment } from '../services/singpay';
 
 interface UserDashboardProps {
   currentUser: UserProfile;
@@ -115,8 +115,8 @@ const SUBSCRIPTION_TIERS = [
       "4 annonces gratuites incluses par mois (au-delà : facturées au tarif standard)",
       "Plafond de 4 annonces simultanées actives",
       "1 Boost 'En Tête de Liste' offert par mois (valeur 5 000 F)",
-      '-25% de réduction sur toutes les prolongations',
-      "Badge vérifié 'Pro' sur toutes vos annonces",
+      "-25% de réduction sur toutes les prolongations",
+      "Badge abonné 'Pro' sur toutes vos annonces",
       'Support prioritaire via WhatsApp',
     ],
   },
@@ -200,6 +200,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [isKycModalOpen, setIsKycModalOpen] = useState(false);
   const [previewDocModal, setPreviewDocModal] = useState<string | null>(null);
   const [adToReactivate, setAdToReactivate] = useState<Ad | null>(null);
+  const [adToRegularize, setAdToRegularize] = useState<Ad | null>(null);
 
   // Boost modal state (Requirement 4: single vs pack)
   const [adToBoost, setAdToBoost] = useState<Ad | null>(null);
@@ -266,7 +267,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
   const isExempt = !!(currentUser.exemptFromPaymentAndKyc || currentUser.isExempt);
   const kycStatus = currentUser.idVerificationStatus || 'NOT_SUBMITTED';
-  const isKycVerified = kycStatus === 'VERIFIED' || !!currentUser.idVerifiedAt || (!!currentUser.idDocumentUrl && kycStatus !== 'REJECTED' && kycStatus !== 'PENDING');
+  const isKycVerified = kycStatus === 'VERIFIED';
   // Point 1: ID card is an optional trust badge, no longer required for transactions or publishing
   const isAllowedToTransact = true;
 
@@ -451,10 +452,27 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setIsBoostingAd(true);
     try {
       if (paymentInfo?.transactionRef) {
-        try {
-          await pollSingPayStatus({ reference: paymentInfo.transactionRef });
-        } catch (pollErr) {
-          console.warn('Vérification statut paiement:', pollErr);
+        const res = await pollSingPayStatus({ reference: paymentInfo.transactionRef });
+        if (res.status === 'NEEDS_REVIEW' || (res.status === 'SUCCESS' && res.attributed === false)) {
+          showAlert(
+            "Votre paiement a été reçu et est en cours de vérification par notre équipe technique (référence : " +
+              paymentInfo.transactionRef +
+              ').',
+            'info',
+            'Vérification en cours'
+          );
+          setAdToBoost(null);
+          setShowBoostPayment(false);
+          setSelectedPackForBoost(null);
+          return;
+        }
+        if (res.status !== 'SUCCESS') {
+          showAlert(
+            res.failureReason || res.message || "Le paiement n'a pas encore été confirmé par le serveur.",
+            'error',
+            'Paiement non confirmé'
+          );
+          return;
         }
       }
       showAlert(
@@ -660,10 +678,23 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     if (!itemToPurchase) return;
     try {
       if (paymentInfo?.transactionRef) {
-        try {
-          await pollSingPayStatus({ reference: paymentInfo.transactionRef });
-        } catch (pollErr) {
-          console.warn('Vérification paiement:', pollErr);
+        const res = await pollSingPayStatus({ reference: paymentInfo.transactionRef });
+        if (res.status === 'NEEDS_REVIEW' || (res.status === 'SUCCESS' && res.attributed === false)) {
+          showAlert(
+            `Votre paiement (${paymentInfo.transactionRef}) est en cours de vérification manuelle par notre équipe.`,
+            'info',
+            'Vérification en cours'
+          );
+          setItemToPurchase(null);
+          return;
+        }
+        if (res.status !== 'SUCCESS') {
+          showAlert(
+            res.failureReason || res.message || "Le paiement n'est pas encore confirmé.",
+            'error',
+            'Paiement non confirmé'
+          );
+          return;
         }
       }
       if (itemToPurchase.type === 'SUBSCRIPTION' && itemToPurchase.tier) {
@@ -1138,7 +1169,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                     </span>
                   </div>
                   <p className="text-xs text-slate-600 mt-1 max-w-2xl">
-                    Vos {maxQuota} annonces les plus anciennes restent en ligne. Vos {suspendedQuotaAds.length} annonces les plus récentes ont été automatiquement suspendues et restent conservées intactes. Renouvelez votre forfait ou payez la réactivation à l'unité (selon les jours restants gelés) pour les remettre en ligne immédiatement.
+                    Vos annonces financées par votre abonnement expiré ont été automatiquement suspendues tout en restant conservées intactes (en formule Standard sans abonnement, 0 annonce gratuite est incluse, dans la limite de {maxQuota} annonces payantes simultanées). Renouvelez votre forfait ou payez la réactivation à l'unité (selon les jours restants gelés) pour les remettre en ligne.
                   </p>
                 </div>
               </div>
@@ -1376,6 +1407,16 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       </div>
 
                       <div className="flex items-center gap-1.5 flex-wrap">
+                        {ad.status === 'PENDING_PAYMENT' && (
+                          <button
+                            onClick={() => setAdToRegularize(ad)}
+                            className="min-h-[44px] px-3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                            title="Finaliser le paiement de cette annonce pour l'envoyer en modération"
+                          >
+                            <CreditCard className="w-3.5 h-3.5" />
+                            <span>Régulariser</span>
+                          </button>
+                        )}
                         {ad.status === 'SUSPENDED' && (!ad.suspensionReason || ad.suspensionReason === 'FORFAIT_EXPIRE_QUOTA') && (
                           <>
                             <button
@@ -2349,6 +2390,73 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               onCancel={() => {
                 setIsWaitingPayment(false);
                 setItemToPurchase(null);
+              }}
+              onPaymentPendingChange={setIsWaitingPayment}
+              initialPhone=""
+            />
+          </div>
+        </div>
+      )}
+
+      {/* P10 : Regularize PENDING_PAYMENT Ad Modal */}
+      {adToRegularize && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150 overflow-y-auto">
+          <div className="bg-white rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl p-5 sm:p-6 border border-slate-200 space-y-4 my-auto">
+            <div className="flex justify-between items-center">
+              <h4 className="font-black text-sm text-slate-900 uppercase">
+                Régulariser le paiement
+              </h4>
+              <button
+                onClick={() => !isWaitingPayment && setAdToRegularize(null)}
+                disabled={isWaitingPayment}
+                className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 disabled:opacity-30 cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <MobilePaymentSimulator
+              productId="AD_PUBLISH"
+              metadata={{
+                adId: adToRegularize.id,
+                durationDays: adToRegularize.durationDays || 30,
+                photoCount: adToRegularize.images?.length || 0,
+                hasVideo: Boolean(adToRegularize.videoUrl),
+                withBoost: Boolean(adToRegularize.boostRequested),
+                requiresSubscription: false,
+              }}
+              amount={
+                calculateBill(
+                  adToRegularize.durationDays || 30,
+                  adToRegularize.images?.length || 0,
+                  Boolean(adToRegularize.videoUrl),
+                  effectiveTier
+                ).total + (adToRegularize.boostRequested ? 5000 : 0)
+              }
+              itemDescription={`Régularisation : ${adToRegularize.title}`}
+              onSuccess={async (info) => {
+                setIsWaitingPayment(false);
+                try {
+                  await attachAdPayment({
+                    adId: adToRegularize.id,
+                    paymentReference: info.transactionRef,
+                  });
+                  setAdToRegularize(null);
+                  showAlert(
+                    "Paiement confirmé ! Votre annonce a été transmise à l'équipe de modération.",
+                    'success',
+                    'Paiement régularisé'
+                  );
+                } catch (err: any) {
+                  showAlert(
+                    'Erreur lors du rattachement du paiement : ' + (err?.message || 'Réessayez.'),
+                    'error'
+                  );
+                }
+              }}
+              onCancel={() => {
+                setIsWaitingPayment(false);
+                setAdToRegularize(null);
               }}
               onPaymentPendingChange={setIsWaitingPayment}
               initialPhone=""

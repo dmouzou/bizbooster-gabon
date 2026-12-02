@@ -36,9 +36,20 @@ async function migrateRoles() {
     const currentRole = data.role;
     const normalized = normalizeRole(currentRole);
 
-    // Vérifier si le rôle est déjà strictement conforme
+    // Vérifier si le rôle est déjà strictement conforme ET synchroniser les claims si besoin
     if (currentRole === normalized) {
       alreadyNormalizedCount++;
+      if (!isDryRun) {
+        try {
+          const authUser = await auth.getUser(docSnap.id);
+          if (authUser.customClaims?.role !== normalized) {
+            await auth.setCustomUserClaims(docSnap.id, { ...(authUser.customClaims || {}), role: normalized });
+            console.log(`  [Claims] Custom claim synchronisé pour ${docSnap.id} -> '${normalized}'`);
+          }
+        } catch (err: any) {
+          console.warn(`  [Notice] Impossible de synchroniser le custom claim Auth pour ${docSnap.id}:`, err?.message);
+        }
+      }
       continue;
     }
 

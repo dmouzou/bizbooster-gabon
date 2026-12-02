@@ -3,6 +3,7 @@ import { RefreshCw, Clock, Eye, AlertCircle, PlusCircle, Calendar, ShieldCheck, 
 import { Ad } from '../types';
 import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
+import { getCategoryLabel } from '../data/categoriesData';
 import { showToast } from './ui/Toast';
 
 interface MyAdsManagerProps {
@@ -28,9 +29,6 @@ export const MyAdsManager: React.FC<MyAdsManagerProps> = ({
           <div className="flex items-center gap-2">
             <span className="bg-amber-500 text-slate-950 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm">
               Espace Annonceur
-            </span>
-            <span className="text-xs text-slate-400 font-semibold">
-              Section C - Cahier des charges
             </span>
           </div>
           <h2 className="text-xl sm:text-2xl font-black text-white mt-1">
@@ -75,7 +73,7 @@ export const MyAdsManager: React.FC<MyAdsManagerProps> = ({
                     })()}
                     {ad.mainCategory !== 'EVENEMENTS' && ad.mainCategory !== 'AVIS_DE_RECHERCHE' && (
                       <span className="text-[10px] font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-sm">
-                        {ad.mainCategory}
+                        {getCategoryLabel(ad.mainCategory)}
                       </span>
                     )}
                   </div>

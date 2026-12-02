@@ -48,7 +48,7 @@ import { signOut, EmailAuthProvider, reauthenticateWithCredential } from 'fireba
 import { doc, setDoc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
-import { Ad, AdReport, MainCategory, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
+import { Ad, AdReport, MainCategory, ModerationLog, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
 import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
@@ -64,8 +64,11 @@ interface AdminPanelProps {
   ads: Ad[];
   users?: UserProfile[];
   reports?: AdReport[];
+  payments?: any[];
+  moderationLogs?: ModerationLog[];
   onApproveAd: (adId: string) => Promise<void> | void;
   onRejectAd: (adId: string, reason: string) => Promise<void> | void;
+  onSuspendAd?: (adId: string, reason: string) => Promise<void> | void;
   onRejectExtension?: (adId: string, reason: string) => Promise<void> | void;
   onDeleteAd: (adId: string) => Promise<void> | void;
   onSelectAdDetail: (ad: Ad) => void;
@@ -88,8 +91,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   ads,
   users = [],
   reports = [],
+  payments = [],
+  moderationLogs = [],
   onApproveAd,
   onRejectAd,
+  onSuspendAd,
   onRejectExtension,
   onDeleteAd,
   onSelectAdDetail,
@@ -222,7 +228,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     walletId: '',
     disbursementId: '',
     hasDisbursementId: false,
-    isLive: true,
+    isLive: false,
   });
 
   const [initialDisbursementId, setInitialDisbursementId] = useState<string>('');
@@ -244,11 +250,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     password: string;
     error: string | null;
     loading: boolean;
+    pendingPayload?: { rotateWebhookSecret?: boolean } | null;
   }>({
     isOpen: false,
     password: '',
     error: null,
     loading: false,
+    pendingPayload: null,
   });
 
   const [rotatedWebhookUrl, setRotatedWebhookUrl] = useState<string | null>(null);
@@ -273,7 +281,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         walletId: data.walletId || '',
         disbursementId: data.disbursementId || '',
         hasDisbursementId: Boolean(data.hasDisbursementId ?? data.disbursementId),
-        isLive: data.isLive ?? true,
+        isLive: data.isLive === true,
         updatedAt: data.updatedAt || null,
         updatedBy: data.updatedBy || null,
         version: data.version || 1,
@@ -329,6 +337,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           password: '',
           error: null,
           loading: false,
+          pendingPayload: null,
         });
         return;
       }
@@ -379,11 +388,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!auth.currentUser || !currentUser) return;
     setReauthModal((prev) => ({ ...prev, loading: true, error: null }));
     try {
-      const email = auth.currentUser.email || `${currentUser.phoneNumber?.replace(/\D/g, '')}@bizbooster.ga`;
+      const phoneDigits = (currentUser.phoneNumber || currentUser.contactPhone || '').replace(/\D/g, '');
+      const email = auth.currentUser.email || (phoneDigits ? `${phoneDigits}@bizbooster.ga` : '');
+      if (!email) {
+        setReauthModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: 'Compte email introuvable pour la ré-authentification par mot de passe.',
+        }));
+        return;
+      }
       const cred = EmailAuthProvider.credential(email, reauthModal.password);
       await reauthenticateWithCredential(auth.currentUser, cred);
-      setReauthModal({ isOpen: false, password: '', error: null, loading: false });
-      await executeSaveGatewayConfig();
+      const pending = reauthModal.pendingPayload;
+      setReauthModal({ isOpen: false, password: '', error: null, loading: false, pendingPayload: null });
+      if (pending?.rotateWebhookSecret) {
+        await executeRotateWebhookSecret();
+      } else {
+        await executeSaveGatewayConfig();
+      }
     } catch (err: any) {
       setReauthModal((prev) => ({
         ...prev,
@@ -496,7 +519,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [isSuper, activeTab, ads, users, metricsTick, liveScalabilityMetrics]);
 
   // Moderation filters
-  type ModerationStatusFilter = 'PENDING' | 'PRIORITY' | 'ACTIVE' | 'REJECTED' | 'ALL';
+  type ModerationStatusFilter = 'PENDING' | 'PRIORITY' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED' | 'EXPIRED' | 'PENDING_PAYMENT' | 'ALL';
   const [statusFilter, setStatusFilter] = useState<ModerationStatusFilter>('PENDING');
   const [categoryFilter, setCategoryFilter] = useState<MainCategory | 'ALL'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -533,6 +556,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Modal states
   const [rejectingAd, setRejectingAd] = useState<Ad | null>(null);
+  const [adActionMode, setAdActionMode] = useState<'REJECT' | 'SUSPEND'>('REJECT');
   const [rejectReason, setRejectReason] = useState('');
   const [customRejectText, setCustomRejectText] = useState('');
 
@@ -641,6 +665,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     let priority = 0;
     let active = 0;
     let rejected = 0;
+    let suspended = 0;
+    let expired = 0;
+    let pendingPayment = 0;
     let totalRevenue = 0;
     let totalViews = 0;
 
@@ -655,6 +682,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         active++;
       } else if (ad.status === 'REJECTED') {
         rejected++;
+      } else if (ad.status === 'SUSPENDED') {
+        suspended++;
+      } else if (ad.status === 'EXPIRED') {
+        expired++;
+      } else if (ad.status === 'PENDING_PAYMENT') {
+        pendingPayment++;
       }
 
       // Point 2 & B-15: Audience & Recettes excluent strictement les tests et annonces rejetées
@@ -666,16 +699,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
     });
 
+    const paymentsTotal = Array.isArray(payments) && payments.length > 0
+      ? payments.filter((p) => p?.status === 'SUCCESS').reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
+      : totalRevenue;
+
     return {
       total: ads.length,
       pending,
       priority,
       active,
       rejected,
-      totalRevenue,
+      suspended,
+      expired,
+      pendingPayment,
+      totalRevenue: paymentsTotal,
       totalViews,
     };
-  }, [ads, isAdPriorityUser]);
+  }, [ads, isAdPriorityUser, payments]);
+
+  const needsReviewPayments = useMemo(
+    () => (payments || []).filter((p) => p?.status === 'NEEDS_REVIEW'),
+    [payments]
+  );
 
   // Reports counts
   const reportStats = useMemo(() => {
@@ -705,6 +750,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (statusFilter === 'PRIORITY' && (!isPending || !isAdPriorityUser(ad))) return false;
       if (statusFilter === 'ACTIVE' && ad.status !== 'ACTIVE') return false;
       if (statusFilter === 'REJECTED' && ad.status !== 'REJECTED') return false;
+      if (statusFilter === 'SUSPENDED' && ad.status !== 'SUSPENDED') return false;
+      if (statusFilter === 'EXPIRED' && ad.status !== 'EXPIRED') return false;
+      if (statusFilter === 'PENDING_PAYMENT' && ad.status !== 'PENDING_PAYMENT') return false;
 
       // Point 3 & B-04: Filtre Super Admin robuste basé sur ad.isTest
       if (isSuper && !showTestAds && isTestAd(ad)) return false;
@@ -873,17 +921,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const finalReason = customRejectText.trim() || rejectReason || 'Non-conformité aux règles de publication.';
     setBusy(adId, true);
     try {
-      await onRejectAd(adId, finalReason);
+      if (adActionMode === 'SUSPEND' && onSuspendAd) {
+        await onSuspendAd(adId, finalReason);
+      } else {
+        await onRejectAd(adId, finalReason);
+      }
       setRejectingAd(null);
+      setAdActionMode('REJECT');
       setRejectReason('');
       setCustomRejectText('');
     } catch (err: any) {
-      console.error('Erreur rejet annonce:', err);
+      console.error('Erreur modération annonce:', err);
       setAlertModalConfig({
         isOpen: true,
         type: 'error',
-        title: 'Échec du rejet',
-        message: err.message || "Impossible de rejeter cette annonce.",
+        title: adActionMode === 'SUSPEND' ? 'Échec de la suspension' : 'Échec du rejet',
+        message: err.message || "Impossible d'effectuer cette action.",
       });
     } finally {
       setBusy(adId, false);
@@ -1312,11 +1365,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <Smartphone className="w-4 h-4" />
               <span>Passerelle SingPay</span>
               <span className={`text-[10px] font-black px-1.5 py-0.2 rounded-full ${
-                gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret)
+                gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret) && gatewayConfig.isLive
                   ? 'bg-emerald-400 text-slate-950'
+                  : gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret)
+                  ? 'bg-slate-300 text-slate-900'
                   : 'bg-amber-400 text-slate-950 animate-pulse'
               }`}>
-                {gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret) ? 'Airtel Actif' : 'À configurer'}
+                {gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret)
+                  ? gatewayConfig.isLive
+                    ? 'Passerelle Active'
+                    : 'En pause'
+                  : 'À configurer'}
               </span>
             </button>
           )}
@@ -1385,7 +1444,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {/* VIEW 1: OBSERVATOIRE MARCHÉ EN DIRECT (STRICTLY RESERVED TO ADMIN) */}
       {activeTab === 'OBSERVATOIRE' && (
         <div className="space-y-4">
-          <RealTimeAnalytics ads={ads} users={users} />
+          <RealTimeAnalytics ads={ads} users={users} payments={payments} />
         </div>
       )}
 
@@ -1547,6 +1606,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
 
               <button
+                onClick={() => setStatusFilter('SUSPENDED')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
+                  statusFilter === 'SUSPENDED'
+                    ? 'bg-orange-600 text-white shadow-xs font-bold'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <span>Suspendues ({stats.suspended})</span>
+              </button>
+
+              <button
+                onClick={() => setStatusFilter('EXPIRED')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
+                  statusFilter === 'EXPIRED'
+                    ? 'bg-slate-600 text-white shadow-xs font-bold'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <span>Expirées ({stats.expired})</span>
+              </button>
+
+              <button
+                onClick={() => setStatusFilter('PENDING_PAYMENT')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 ${
+                  statusFilter === 'PENDING_PAYMENT'
+                    ? 'bg-amber-700 text-white shadow-xs font-bold'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                <span>Paiement requis ({stats.pendingPayment})</span>
+              </button>
+
+              <button
                 onClick={() => setStatusFilter('ALL')}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
                   statusFilter === 'ALL'
@@ -1630,6 +1722,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 const isPending = ad.status === 'PENDING_REVIEW' || !!ad.pendingExtension;
                 const isActive = ad.status === 'ACTIVE';
                 const isRejected = ad.status === 'REJECTED';
+                const isSuspended = ad.status === 'SUSPENDED';
+                const isExpired = ad.status === 'EXPIRED';
+                const isPendingPayment = ad.status === 'PENDING_PAYMENT';
                 const isPriorityAd = isAdPriorityUser(ad);
 
                 return (
@@ -1682,7 +1777,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               En Ligne sur Frontend
                             </span>
                           )}
-                          {ad.status === 'ACTIVE' && ad.pendingExtension && (
+                          {ad.pendingExtension && (
                             <span className="bg-purple-100 text-purple-900 border border-purple-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm flex items-center gap-1 shadow-2xs">
                               <Clock className="w-3 h-3 text-purple-700" />
                               Extension payée en attente ({ad.pendingExtension.days || 30}j)
@@ -1692,6 +1787,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <span className="bg-red-100 text-red-900 border border-red-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm flex items-center gap-1">
                               <XCircle className="w-3 h-3 text-red-700" />
                               Rejetée
+                            </span>
+                          )}
+                          {isSuspended && (
+                            <span className="bg-orange-100 text-orange-900 border border-orange-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm flex items-center gap-1">
+                              <Ban className="w-3 h-3 text-orange-700" />
+                              Suspendue
+                            </span>
+                          )}
+                          {isExpired && (
+                            <span className="bg-slate-200 text-slate-800 border border-slate-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm flex items-center gap-1">
+                              <Clock className="w-3 h-3 text-slate-600" />
+                              Expirée
+                            </span>
+                          )}
+                          {isPendingPayment && (
+                            <span className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase px-2 py-0.5 rounded-sm flex items-center gap-1">
+                              <Coins className="w-3 h-3 text-amber-700" />
+                              Paiement en attente
                             </span>
                           )}
 
@@ -1782,7 +1895,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </button>
 
                       {/* B-11 : Traitement scindé entre prolongation payée et approbation classique */}
-                      {ad.status === 'ACTIVE' && ad.pendingExtension ? (
+                      {ad.pendingExtension ? (
                         <>
                           <button
                             disabled={busyIds.has(ad.id)}
@@ -1805,6 +1918,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <button
                             disabled={busyIds.has(ad.id)}
                             onClick={() => {
+                              setAdActionMode(onSuspendAd ? 'SUSPEND' : 'REJECT');
                               setRejectingAd(ad);
                               setRejectReason(PRESET_REASONS[1]);
                             }}
@@ -1828,6 +1942,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <button
                             disabled={busyIds.has(ad.id)}
                             onClick={() => {
+                              setAdActionMode('REJECT');
                               setRejectingAd(ad);
                               setRejectReason(PRESET_REASONS[0]);
                             }}
@@ -1841,6 +1956,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <button
                           disabled={busyIds.has(ad.id)}
                           onClick={() => {
+                            setAdActionMode(onSuspendAd ? 'SUSPEND' : 'REJECT');
                             setRejectingAd(ad);
                             setRejectReason(PRESET_REASONS[1]);
                           }}
@@ -1884,6 +2000,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <p className="text-xs text-slate-500 mt-1">
                 Toutes les annonces soumises ont été traitées ou correspondent à d'autres filtres.
               </p>
+            </div>
+          )}
+
+          {/* Journaux récents de modération & d'audit */}
+          {moderationLogs.length > 0 && (
+            <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-slate-600" />
+                  <span>Derniers journaux de modération ({moderationLogs.length})</span>
+                </h4>
+                <span className="text-[11px] text-slate-500">Audit serveur immuable</span>
+              </div>
+              <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
+                {moderationLogs.slice(0, 20).map((log) => (
+                  <div key={log.id} className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <div className="min-w-0">
+                      <span className="font-bold text-slate-900">{log.action}</span>
+                      {log.adTitle && <span className="text-slate-600"> · {log.adTitle}</span>}
+                      {log.reason && <span className="text-slate-500 italic"> — {log.reason}</span>}
+                    </div>
+                    <span className="text-[11px] text-slate-400 shrink-0 font-mono">
+                      {log.timestamp ? new Date(log.timestamp).toLocaleString('fr-FR') : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -2026,7 +2169,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                     // O-05 & S-16: Statistiques O(1) précalculées par userId
                     const userStats = userStatsMap.get(u.id) || { totalAds: 0, activeAds: 0, totalSpent: 0 };
-                    const isStaff = u.role === 'ADMIN' || u.role === 'SUPER_ADMIN';
+                    const isStaff = isUserAdmin(u);
 
                     return (
                       <tr key={u.id} className="hover:bg-slate-50/70 transition-colors">
@@ -2039,7 +2182,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <div>
                               <span className="font-extrabold text-slate-900 block">{u.name}</span>
                               <span className="text-[10px] text-slate-400">
-                                {u.role === 'ADMIN' ? '👑 Modérateur' : u.role === 'SUPER_ADMIN' ? '👑 Super Admin' : 'Annonceur'}
+                                {isUserSuperAdmin(u) ? '👑 Super Admin' : isUserAdmin(u) ? '👑 Modérateur' : 'Annonceur'}
                                 {u.createdAt ? ` • Inscrit le ${new Date(u.createdAt).toLocaleDateString('fr-FR')}` : ''}
                               </span>
                             </div>
@@ -2053,10 +2196,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             className={`text-[9px] font-black px-1.5 py-0.2 rounded inline-block mt-0.5 ${
                               u.operator === 'AIRTEL'
                                 ? 'bg-red-50 text-red-700 border border-red-200'
-                                : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                : u.operator === 'MOOV'
+                                ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                : 'bg-slate-100 text-slate-600 border border-slate-200'
                             }`}
                           >
-                            {u.operator === 'AIRTEL' ? 'Airtel Money' : 'Moov Money'}
+                            {u.operator === 'AIRTEL'
+                              ? 'Airtel Money'
+                              : u.operator === 'MOOV'
+                              ? 'Moov Money'
+                              : 'Opérateur inconnu'}
                           </span>
                         </td>
 
@@ -2112,12 +2261,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   }`}
                                 >
                                   {u.subscriptionTier === 'BUSINESS'
-                                    ? '🥇 Business (20 ads)'
+                                    ? '🥇 Business (10 ads)'
                                     : u.subscriptionTier === 'ELITE'
-                                    ? '🥈 Élite (14 ads)'
+                                    ? '🥈 Élite (7 ads)'
                                     : u.subscriptionTier === 'PRO'
-                                    ? '🥉 Pro (8 ads)'
-                                    : 'Standard (3 ads)'}
+                                    ? '🥉 Pro (4 ads)'
+                                    : 'Standard (0 gratuit)'}
                                 </span>
                               </div>
                               {isSuper && onUpdateUserSubscription && (
@@ -2153,33 +2302,50 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               </div>
                               {isSuper && onUpdateUserBoosters && (
                                 <div className="flex items-center gap-1 pt-0.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateBoostersWithBusy(u.id, Math.max(0, (u.freeBoostsRemaining || 0) - 1))}
-                                    disabled={busyIds.has(u.id) || (u.freeBoostsRemaining || 0) <= 0}
-                                    className="w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 disabled:opacity-30 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center cursor-pointer"
-                                    title="Diminuer de 1 booster (Super Admin)"
-                                  >
-                                    -
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateBoostersWithBusy(u.id, Math.min(20, (u.freeBoostsRemaining || 0) + 1))}
-                                    disabled={busyIds.has(u.id) || (u.freeBoostsRemaining || 0) >= 20}
-                                    className="w-6 h-6 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 disabled:opacity-30 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center cursor-pointer border border-emerald-200"
-                                    title="Ajouter 1 booster (Super Admin)"
-                                  >
-                                    +1
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleUpdateBoostersWithBusy(u.id, Math.min(20, (u.freeBoostsRemaining || 0) + 5))}
-                                    disabled={busyIds.has(u.id) || (u.freeBoostsRemaining || 0) >= 20}
-                                    className="px-1.5 h-6 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-800 disabled:opacity-30 disabled:cursor-not-allowed font-black text-[10px] flex items-center justify-center cursor-pointer border border-amber-200"
-                                    title="Ajouter 5 boosters (max 20) (Super Admin)"
-                                  >
-                                    +5
-                                  </button>
+                                  {[
+                                    {
+                                      label: '-',
+                                      next: Math.max(0, (u.freeBoostsRemaining || 0) - 1),
+                                      disabled: (u.freeBoostsRemaining || 0) <= 0,
+                                      cls: 'w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 disabled:opacity-30 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center cursor-pointer',
+                                      title: 'Diminuer de 1 booster (Super Admin)',
+                                    },
+                                    {
+                                      label: '+1',
+                                      next: Math.min(20, (u.freeBoostsRemaining || 0) + 1),
+                                      disabled: (u.freeBoostsRemaining || 0) >= 20,
+                                      cls: 'w-6 h-6 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 disabled:opacity-30 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center cursor-pointer border border-emerald-200',
+                                      title: 'Ajouter 1 booster (Super Admin)',
+                                    },
+                                    {
+                                      label: '+5',
+                                      next: Math.min(20, (u.freeBoostsRemaining || 0) + 5),
+                                      disabled: (u.freeBoostsRemaining || 0) >= 20,
+                                      cls: 'px-1.5 h-6 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-800 disabled:opacity-30 disabled:cursor-not-allowed font-black text-[10px] flex items-center justify-center cursor-pointer border border-amber-200',
+                                      title: 'Ajouter 5 boosters (max 20) (Super Admin)',
+                                    },
+                                  ].map((btn) => (
+                                    <button
+                                      key={btn.label}
+                                      type="button"
+                                      onClick={() =>
+                                        setAlertModalConfig({
+                                          isOpen: true,
+                                          type: 'confirm',
+                                          title: 'Modifier le solde de boosters ?',
+                                          message: `Passer les boosters gratuits de "${u.name || u.contactPhone}" de ${u.freeBoostsRemaining || 0} à ${btn.next} ?`,
+                                          confirmLabel: 'Confirmer',
+                                          cancelLabel: 'Annuler',
+                                          onConfirm: () => handleUpdateBoostersWithBusy(u.id, btn.next),
+                                        })
+                                      }
+                                      disabled={busyIds.has(u.id) || btn.disabled}
+                                      className={btn.cls}
+                                      title={btn.title}
+                                    >
+                                      {btn.label}
+                                    </button>
+                                  ))}
                                 </div>
                               )}
                             </div>
@@ -2241,17 +2407,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         {isSuper && (
                           <td className="p-3">
                             <div className="space-y-1.5">
-                              {u.role === 'SUPER_ADMIN' ? (
+                              {isUserSuperAdmin(u) ? (
                                 <div className="space-y-0.5">
                                   <span className="bg-amber-100 text-amber-950 border border-amber-300 font-black text-[10px] px-2 py-0.5 rounded-full inline-flex items-center gap-1 shadow-2xs">
                                     <Crown className="w-3 h-3 text-amber-600 fill-amber-500" />
                                     Super Admin
                                   </span>
                                   <span className="text-[9px] text-slate-400 block font-medium">
-                                    🔒 Non révocable via l'interface (Console Firestore uniquement)
+                                    🔒 Révocation protégée par la fonction serveur setRole (impossible pour le dernier Super Admin ou sur soi-même)
                                   </span>
                                 </div>
-                              ) : u.role === 'ADMIN' ? (
+                              ) : isUserAdmin(u) ? (
                                 <div className="space-y-1">
                                   <span className="bg-purple-100 text-purple-900 border border-purple-300 font-extrabold text-[10px] px-2 py-0.5 rounded-full inline-flex items-center gap-1">
                                     <ShieldCheck className="w-3 h-3 text-purple-700" />
@@ -2320,30 +2486,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   </button>
                                 )}
 
-                                {/* Validate / Reject KYC Buttons */}
-                                {u.idDocumentUrl && kycStatus === 'PENDING' && (
-                                  <>
-                                    {onApproveKyc && (
-                                      <button
-                                        disabled={busyIds.has(u.id)}
-                                        onClick={() => handleApproveKycUser(u)}
-                                        className="p-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
-                                        title="Valider la pièce d'identité"
-                                      >
-                                        <Check className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                    {onRejectKyc && (
-                                      <button
-                                        disabled={busyIds.has(u.id)}
-                                        onClick={() => setRejectingKycUser(u)}
-                                        className="p-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
-                                        title="Rejeter la pièce"
-                                      >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </>
+                                {/* Reject KYC shortcut (approval requires inspecting document in preview modal - S7) */}
+                                {u.idDocumentUrl && kycStatus === 'PENDING' && onRejectKyc && (
+                                  <button
+                                    disabled={busyIds.has(u.id)}
+                                    onClick={() => setRejectingKycUser(u)}
+                                    className="p-1.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+                                    title="Rejeter la pièce"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
                                 )}
 
                                 {/* F9 : Action de blocage permanent */}
@@ -2653,7 +2805,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {onDismissReport && (
                             <button
                               disabled={busyIds.has(report.id)}
-                              onClick={() => handleDismissReportWithBusy(report.id)}
+                              onClick={() =>
+                                setAlertModalConfig({
+                                  isOpen: true,
+                                  type: 'confirm',
+                                  title: 'Classer ce signalement sans suite ?',
+                                  message: `Confirmez-vous le classement sans suite du signalement concernant "${report.adTitle || report.adId}" ?`,
+                                  confirmLabel: 'Classer sans suite',
+                                  cancelLabel: 'Annuler',
+                                  onConfirm: () => handleDismissReportWithBusy(report.id),
+                                })
+                              }
                               className="px-3 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-600 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                             >
                               Classer sans suite
@@ -3042,27 +3204,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           <span className="text-[11px] text-slate-500">Invocations & Calcul</span>
                         </div>
                       </div>
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
-                        CONFORME
+                      <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
+                        BLAZE · GCP
                       </span>
                     </div>
 
                     <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1">
                       <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                        Quota Invocations (Spark Gratuit)
+                        Quota Inclus (Plan Blaze / GCP)
                       </span>
                       <div className="flex items-baseline gap-2">
-                        <p className="text-3xl font-black text-sky-600">
-                          0
+                        <p className="text-lg font-black text-sky-700">
+                          Console GCP requise
                         </p>
-                        <span className="text-xs text-slate-500 font-semibold">
-                          / {(quotaComparison.functionsInvocationsFreeTier ?? 2000000).toLocaleString('fr-FR')} appels/mois
-                        </span>
                       </div>
-                      <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
-                        <span>Mémoire de calcul incluse :</span>
-                        <span className="font-extrabold text-slate-900">{(quotaComparison.functionsComputeFreeTierGBs ?? 400000).toLocaleString('fr-FR')} Go-s</span>
-                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Quota mensuel inclus : {(quotaComparison.functionsInvocationsFreeTier ?? 2000000).toLocaleString('fr-FR')} appels/mois · {(quotaComparison.functionsComputeFreeTierGBs ?? 400000).toLocaleString('fr-FR')} Go-s.
+                      </p>
                     </div>
 
                     <div className="space-y-1.5 text-xs">
@@ -3075,9 +3233,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <span className="font-bold text-slate-800">${(quotaComparison.functionsUnitPricePerMillion ?? 0.40).toFixed(2)} USD / 1M appels</span>
                       </div>
                       <div className="flex items-center justify-between pt-1 border-t border-slate-200/80 font-black text-slate-900">
-                        <span>Frais supplémentaires fonctions :</span>
-                        <span className="text-emerald-700">
-                          $0.00 USD (0 FCFA)
+                        <span>Suivi consommation réel :</span>
+                        <span className="text-sky-700">
+                          Google Cloud Billing / Monitoring
                         </span>
                       </div>
                     </div>
@@ -3250,20 +3408,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <span className="text-[10px] text-slate-400">Modération, KYC, Signalements, Vues, Expirations</span>
                           </td>
                           <td className="py-3 px-3 font-bold text-slate-800">2 000 000 appels / mois & 400 000 Go-s</td>
-                          <td className="py-3 px-3 font-extrabold text-slate-900">Moins de 50 000 appels / mois</td>
+                          <td className="py-3 px-3 font-bold text-slate-700">Suivi via Console GCP</td>
                           <td className="py-3 px-3">
-                            <span className="text-emerald-700 font-bold">Aucun dépassement</span>
+                            <span className="text-slate-600 font-medium">Non mesuré en local</span>
                           </td>
                           <td className="py-3 px-3 font-bold text-slate-800">${(quotaComparison.functionsUnitPricePerMillion ?? 0.40).toFixed(2)} USD / 1M appels</td>
-                          <td className="py-3 px-3 text-right font-black text-emerald-700">
-                            $0.00 USD
-                            <span className="block text-[10px] text-slate-500 font-normal">
-                              (0 FCFA)
-                            </span>
+                          <td className="py-3 px-3 text-right font-bold text-slate-700">
+                            Voir Console GCP
                           </td>
                           <td className="py-3 px-3 text-center">
-                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
-                              CONFORME
+                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
+                              BLAZE
                             </span>
                           </td>
                         </tr>
@@ -3396,13 +3551,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     Passerelle Officielle Gabon
                   </span>
                   {gatewayConfig.clientId && gatewayConfig.hasClientSecret && gatewayConfig.walletId && (gatewayConfig.hasDisbursementId || gatewayConfig.disbursementId) ? (
-                    <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
-                      Airtel Actif (Moov en standby)
-                    </span>
+                    gatewayConfig.isLive ? (
+                      <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
+                        Passerelle Active (Airtel & Moov)
+                      </span>
+                    ) : (
+                      <span className="bg-slate-200 text-slate-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300 flex items-center gap-1">
+                        Passerelle en pause
+                      </span>
+                    )
                   ) : (
                     <span className="bg-slate-100 text-slate-600 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300 flex items-center gap-1">
-                      Reversement Inactif
+                      Configuration requise
                     </span>
                   )}
                 </div>
@@ -3410,7 +3571,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Passerelle de Paiement SingPay Gabon
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                  Intégration directe de l'API SingPay pour le prélèvement USSD Push sur mobile. Airtel Money (route 74) actif — Moov Money (route 62) temporairement en standby.
+                  Intégration directe de l'API SingPay pour le prélèvement USSD Push sur mobile (Airtel Money et Moov Money selon l'activation ci-dessous).
                 </p>
               </div>
 
@@ -3754,6 +3915,65 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </div>
           )}
 
+          {/* P8 : Paiements à vérifier manuellement (NEEDS_REVIEW) */}
+          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600" />
+                  <span>Paiements nécessitant une vérification manuelle ({needsReviewPayments.length})</span>
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Transactions arrivées en fin de tentatives automatiques SingPay sans confirmation définitive.
+                </p>
+              </div>
+              <span className="text-[11px] font-bold text-slate-500">
+                Total récent suivi : {payments.length} transaction(s)
+              </span>
+            </div>
+
+            {needsReviewPayments.length > 0 ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 text-[10px] uppercase">
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Transaction ID</th>
+                      <th className="py-2 px-3">Montant</th>
+                      <th className="py-2 px-3">Téléphone</th>
+                      <th className="py-2 px-3">Objet</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {needsReviewPayments.map((p) => (
+                      <tr key={p.id} className="hover:bg-amber-50/40">
+                        <td className="py-2.5 px-3 font-mono text-slate-600">
+                          {p.createdAt ? new Date(p.createdAt).toLocaleString('fr-FR') : '—'}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
+                          {p.transactionId || p.id}
+                        </td>
+                        <td className="py-2.5 px-3 font-black text-amber-800">
+                          {formatFCFA(Number(p.amount) || 0)}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-slate-700">
+                          {p.phoneNumber || '—'}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {p.purpose || (p.adId ? `Annonce ${p.adId}` : '—')}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="text-xs text-emerald-700 font-semibold bg-emerald-50 border border-emerald-200 rounded-xl p-3">
+                Aucun paiement en statut NEEDS_REVIEW actuellement.
+              </p>
+            )}
+          </div>
+
           {/* Modal de Reconnexion récente exigée */}
           {reauthModal.isOpen && (
             <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
@@ -3805,17 +4025,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         <TwilioAdminPanel isSuper={isSuper} onShowAlert={showAlert} />
       )}
 
-      {/* MODAL 1: REJECTION REASON FOR AD */}
+      {/* MODAL 1: REJECTION / SUSPENSION REASON FOR AD */}
       {rejectingAd && (
         <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl border border-slate-200 overflow-hidden">
-            <div className="bg-red-600 text-white p-5 flex items-center justify-between">
+            <div className={`${adActionMode === 'SUSPEND' ? 'bg-amber-600' : 'bg-red-600'} text-white p-5 flex items-center justify-between`}>
               <div className="flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5 text-amber-300" />
-                <h3 className="font-extrabold text-base">Rejeter l'annonce</h3>
+                <AlertTriangle className="w-5 h-5 text-amber-200" />
+                <h3 className="font-extrabold text-base">
+                  {adActionMode === 'SUSPEND' ? "Suspendre l'annonce (retrait catalogue)" : "Rejeter l'annonce"}
+                </h3>
               </div>
               <button
-                onClick={() => setRejectingAd(null)}
+                onClick={() => {
+                  setRejectingAd(null);
+                  setAdActionMode('REJECT');
+                }}
                 className="text-white/80 hover:text-white"
               >
                 <X className="w-5 h-5" />
@@ -3833,7 +4058,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
-                  Sélectionner un motif de rejet prédéfini :
+                  {adActionMode === 'SUSPEND' ? 'Sélectionner un motif de suspension prédéfini :' : 'Sélectionner un motif de rejet prédéfini :'}
                 </label>
                 <select
                   value={rejectReason}
@@ -3855,6 +4080,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <textarea
                   value={customRejectText}
                   onChange={(e) => setCustomRejectText(e.target.value)}
+                  maxLength={500}
                   rows={3}
                   placeholder="Ex: Photos non conformes, prix erroné, contenu contraire aux CGU..."
                   className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-800 focus:bg-white focus:ring-2 focus:ring-red-500 focus:outline-hidden"
@@ -3864,7 +4090,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setRejectingAd(null)}
+                  onClick={() => {
+                    setRejectingAd(null);
+                    setAdActionMode('REJECT');
+                  }}
                   className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800"
                 >
                   Annuler
@@ -3872,9 +4101,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleConfirmRejectAd}
-                  className="px-5 py-2.5 bg-red-600 hover:bg-red-700 text-white text-xs font-extrabold rounded-xl shadow-md transition-all"
+                  className={`px-5 py-2.5 ${adActionMode === 'SUSPEND' ? 'bg-amber-600 hover:bg-amber-700' : 'bg-red-600 hover:bg-red-700'} text-white text-xs font-extrabold rounded-xl shadow-md transition-all`}
                 >
-                  Confirmer le rejet et notifier
+                  {adActionMode === 'SUSPEND' ? 'Confirmer la suspension' : 'Confirmer le rejet et notifier'}
                 </button>
               </div>
             </div>
