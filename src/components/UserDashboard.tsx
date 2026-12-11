@@ -51,7 +51,7 @@ import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import { trackDownloadRequest } from '../services/platformMetrics';
 import { Ad, UserProfile, SubscriptionTier, BoosterPackType, AdPackType, PaymentOperator, isUserAdmin, isUserSuperAdmin } from '../types';
-import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, getAdTransactionBadge, calculateBill } from '../utils/formatters';
+import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, isBuildingSectorJobAd, getAdTransactionBadge, calculateBill } from '../utils/formatters';
 import { isAdBoostFeatured } from '../utils/personalization';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { KycUploadModal } from './KycUploadModal';
@@ -63,6 +63,7 @@ import { getVisibleFavoriteIds } from '../utils/ads';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { normalizeGabonPhone, toSyntheticEmail, getAuthErrorMessage } from '../utils/phone';
+import { withGlobalLoading } from '../utils/loadingManager';
 import { pollSingPayStatus, attachAdPayment } from '../services/singpay';
 
 interface UserDashboardProps {
@@ -553,11 +554,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
     setPwdLoading(true);
     try {
-      const cred = EmailAuthProvider.credential(syntheticEmail, currentPassword);
-      // Réauthentification avec le mot de passe actuel
-      await reauthenticateWithCredential(auth.currentUser, cred);
-      // Mise à jour de Firebase Auth en premier (l'ordre compte, Section 3.7)
-      await updatePassword(auth.currentUser, newPassword);
+      await withGlobalLoading(async () => {
+        const cred = EmailAuthProvider.credential(syntheticEmail, currentPassword);
+        // Réauthentification avec le mot de passe actuel
+        await reauthenticateWithCredential(auth.currentUser!, cred);
+        // Mise à jour de Firebase Auth en premier (l'ordre compte, Section 3.7)
+        await updatePassword(auth.currentUser!, newPassword);
+      }, 'Mise à jour du mot de passe...');
 
       setPwdSuccess('Votre mot de passe a été modifié avec succès.');
       setCurrentPassword('');
@@ -597,7 +600,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     if (isExempt) {
       try {
         const activateCallable = httpsCallable<{ type: string; tier?: string }, { success: boolean }>(functions, 'activateExemptSubscription');
-        await activateCallable({ type: 'SUBSCRIPTION', tier: tier.tier });
+        await withGlobalLoading(
+          activateCallable({ type: 'SUBSCRIPTION', tier: tier.tier }),
+          `Activation du forfait ${tier.name}...`
+        );
         setUpgradedTierModal(tier.tier);
       } catch (err: any) {
         console.error('Error activating plan for VIP:', err);
@@ -654,7 +660,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       try {
         setIsActivatingBoosterPack(true);
         const activateCallable = httpsCallable<{ type: string; packCount?: number }, { success: boolean }>(functions, 'activateExemptSubscription');
-        await activateCallable({ type: 'BOOSTER_PACK', packCount: pack.boostsCount });
+        await withGlobalLoading(
+          activateCallable({ type: 'BOOSTER_PACK', packCount: pack.boostsCount }),
+          `Activation ${pack.name}...`
+        );
         showAlert(`${pack.name} activé avec succès pour votre compte partenaire VIP (max 20) !`, 'success', "Pack Boosters Activé !");
       } catch (err: any) {
         console.error('Error adding booster pack for VIP:', err);
@@ -1323,12 +1332,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                             {ad.title}
                           </h3>
 
-                          <div className="text-emerald-700 font-black text-sm">
-                            {formatAdPrice(ad)}
-                            {formatPriceUnit(ad.priceUnit, isJobAd(ad)) && (
-                              <span className="text-xs text-slate-500 font-medium"> {formatPriceUnit(ad.priceUnit, isJobAd(ad))}</span>
-                            )}
-                          </div>
+                          {!isBuildingSectorJobAd(ad) && (
+                            <div className="text-emerald-700 font-black text-sm">
+                              {formatAdPrice(ad)}
+                              {formatPriceUnit(ad.priceUnit, isJobAd(ad)) && (
+                                <span className="text-xs text-slate-500 font-medium"> {formatPriceUnit(ad.priceUnit, isJobAd(ad))}</span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       </div>
 

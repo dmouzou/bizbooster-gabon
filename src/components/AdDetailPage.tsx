@@ -30,6 +30,7 @@ import {
   formatEventDate,
   getPriceOrSalaryLabel,
   isJobAd,
+  isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { isValidStorageUrl, isTrustedMediaUrl } from '../utils/ads';
@@ -83,6 +84,7 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
   const isVip = isAdVipCornerEligible(ad);
   const isNecrologie = ad.mainCategory === 'NECROLOGIE';
   const isAvisRecherche = ad.mainCategory === 'AVIS_DE_RECHERCHE';
+  const isBuildingJob = isBuildingSectorJobAd(ad);
   const isEvenement = ad.mainCategory === 'EVENEMENTS' && !!ad.eventData;
 
   const handleGalleryScroll = () => {
@@ -230,6 +232,10 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
             ) : isAvisRecherche ? (
               <span className="text-sm font-black uppercase text-rose-700 tracking-wider">
                 Avis de Recherche & Vigilance
+              </span>
+            ) : isBuildingJob ? (
+              <span className="text-sm font-black uppercase text-slate-700 tracking-wider">
+                {ad.domesticJobType || 'Secteur du bâtiment'}
               </span>
             ) : (
               <div className="flex items-baseline gap-1.5">

@@ -76,10 +76,19 @@ jobs:
           args: deploy --only firestore:rules,firestore:indexes,storage,functions
         env:
           GCP_SA_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BIZBOOSTER_GABON }}
-      - name: Deploy Hosting
+      - name: Deploy Hosting (Production Frontend)
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: ${{ secrets.GITHUB_TOKEN }}
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BIZBOOSTER_GABON }}
           channelId: live
           projectId: bizbooster-gabon
+          target: frontend
+      - name: Deploy Hosting (Production Admin)
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: ${{ secrets.GITHUB_TOKEN }}
+          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_BIZBOOSTER_GABON }}
+          channelId: live
+          projectId: bizbooster-gabon
+          target: admin

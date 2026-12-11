@@ -8,4 +8,5 @@ export * from './Price';
 export * from './Sheet';
 export * from './Toast';
 export * from './ResponsiveImage';
+export * from './GlobalLoadingBar';
 

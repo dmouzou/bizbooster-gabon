@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { X, MapPin, Phone, MessageSquare, Clock, Calendar, CheckCircle2, RefreshCw, Shield, Share2, Video, Flag, ShieldAlert, Eye, Edit3, ShieldCheck, Heart, Download, FileText, ChevronLeft, ChevronRight, Maximize2 } from 'lucide-react';
 import { Ad, UserProfile } from '../types';
-import { formatFCFA, formatRemainingTime, getWhatsAppUrl, isAdOwner, formatPriceDisplay, formatAdPrice, formatEventDate, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, getAdTransactionBadge } from '../utils/formatters';
+import { formatFCFA, formatRemainingTime, getWhatsAppUrl, isAdOwner, formatPriceDisplay, formatAdPrice, formatEventDate, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, isBuildingSectorJobAd, getAdTransactionBadge } from '../utils/formatters';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
 import { isValidStorageUrl, isTrustedMediaUrl } from '../utils/ads';
 import { getAdIllustration, getAdIllustrationBackground } from '../utils/adIllustrations';
@@ -394,6 +394,15 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
                     💰 Récompense promise : {ad.avisRechercheData.rewardAmount.toLocaleString('fr-FR')} FCFA
                   </span>
                 ) : null}
+              </div>
+            ) : isBuildingSectorJobAd(ad) ? (
+              <div>
+                <span className="text-xs font-bold uppercase text-slate-500 tracking-wider">
+                  Secteur du bâtiment
+                </span>
+                <div className="text-lg sm:text-xl font-black text-slate-900">
+                  {ad.domesticJobType || 'Métiers du bâtiment'}
+                </div>
               </div>
             ) : (
               <div>

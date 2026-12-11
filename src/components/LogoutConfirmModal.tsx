@@ -1,10 +1,10 @@
-import React from 'react';
-import { LogOut, X, AlertTriangle } from 'lucide-react';
+import React, { useState } from 'react';
+import { LogOut, X, Loader2 } from 'lucide-react';
 
 interface LogoutConfirmModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   title?: string;
   message?: string;
   confirmText?: string;
@@ -20,18 +20,31 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
   confirmText = 'Oui, me déconnecter',
   cancelText = 'Annuler',
 }) => {
+  const [isProcessing, setIsProcessing] = useState(false);
+
   React.useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isProcessing) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, onClose, isProcessing]);
 
   if (!isOpen) return null;
+
+  const handleConfirmClick = async () => {
+    if (isProcessing) return;
+    setIsProcessing(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setIsProcessing(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-60 bg-slate-950/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150">
@@ -48,7 +61,8 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
+            disabled={isProcessing}
+            className="p-1 rounded-xl text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer disabled:opacity-40"
             aria-label="Fermer"
           >
             <X className="w-5 h-5" />
@@ -64,20 +78,28 @@ export const LogoutConfirmModal: React.FC<LogoutConfirmModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold py-2.5 rounded-xl transition-colors cursor-pointer"
+            disabled={isProcessing}
+            className="flex-1 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold py-2.5 rounded-xl transition-colors cursor-pointer"
           >
             {cancelText}
           </button>
           <button
             type="button"
-            onClick={() => {
-              onClose();
-              onConfirm();
-            }}
-            className="flex-1 bg-red-600 hover:bg-red-700 active:bg-red-800 text-white text-xs font-black py-2.5 rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-1.5"
+            onClick={handleConfirmClick}
+            disabled={isProcessing}
+            className="flex-1 bg-red-600 hover:bg-red-700 active:bg-red-800 disabled:opacity-60 text-white text-xs font-black py-2.5 rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-1.5"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>{confirmText}</span>
+            {isProcessing ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Déconnexion...</span>
+              </>
+            ) : (
+              <>
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{confirmText}</span>
+              </>
+            )}
           </button>
         </div>
       </div>

@@ -3945,14 +3945,16 @@ export const syncAdCounters = onSchedule("every 60 minutes", async () => {
   await syncAdViewCounters(db);
 });
 
-// Phase Twilio Verify : Authentification OTP Gabon (SMS & WhatsApp)
+// Phase Infobip 2FA : Authentification OTP SMS (Gabon +241 et pays autorisés)
 export {
-  getTwilioAdminConfig,
-  saveTwilioAdminConfig,
-  testTwilioOtpSend,
-  sendTwilioOtp,
-  verifyTwilioOtp,
-  getTwilioConfig,
-} from "./twilio";
+  getInfobipAdminConfig,
+  saveInfobipAdminConfig,
+  setupInfobip2faResources,
+  testInfobipOtpSend,
+  sendInfobipOtp,
+  resendInfobipOtp,
+  verifyInfobipOtp,
+  getInfobipConfig,
+} from "./infobip";
 
 

@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { MainCategory, PriceUnit, TransactionType, UserProfile } from '../../../types';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from '../../../utils/vipCorner';
-import { formatFCFA } from '../../../utils/formatters';
+import { formatFCFA, isBuildingSectorJobAd } from '../../../utils/formatters';
 import { PRICING_CONFIG } from '../../../data/categoriesData';
 import { PreviewQuoteResult } from '../../../services/singpay';
 
@@ -19,6 +19,7 @@ interface Step4PricingProps {
   transactionType: TransactionType;
   propertyType?: string;
   vehicleCategory?: string;
+  domesticJobType?: string;
   isJobSeeker?: boolean;
   price: number | '';
   onPriceChange: (val: number | '') => void;
@@ -46,6 +47,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
   transactionType,
   propertyType,
   vehicleCategory,
+  domesticJobType,
   isJobSeeker = false,
   price,
   onPriceChange,
@@ -71,6 +73,8 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
     mainCategory === 'NECROLOGIE' ||
     mainCategory === 'AVIS_DE_RECHERCHE' ||
     mainCategory === 'EVENEMENTS';
+
+  const isBuildingJob = isBuildingSectorJobAd({ mainCategory, domesticJobType });
 
   const isEmploiCategory =
     mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS';
@@ -107,7 +111,14 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           </h3>
         </div>
 
-        {isFreeCategory ? (
+        {isBuildingJob ? (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              Pour les métiers du secteur du bâtiment ({domesticJobType}), aucun prix ni salaire n'est affiché sur l'annonce.
+            </span>
+          </div>
+        ) : isFreeCategory ? (
           <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>
@@ -156,7 +167,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
           </div>
         )}
 
-        {isEmploiCategory && !isJobSeeker && (
+        {isEmploiCategory && !isJobSeeker && !isBuildingJob && (
           <div>
             <label className="block text-xs font-bold text-slate-600 mb-1">
               Fourchette haute / Salaire max (facultatif)
@@ -233,16 +244,16 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
         </div>
       </div>
 
-      {/* 4. Option Boost "En tête de liste" */}
-      <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-amber-400 rounded-2xl p-4 space-y-2 shadow-2xs">
+      {/* 4. Option Boost "En tête de liste" (Arrière-plan doré) */}
+      <div className="bg-gradient-to-r from-amber-50 via-yellow-50 to-amber-100 border-2 border-amber-400 rounded-2xl p-4 space-y-2 shadow-xs">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-emerald-600 shrink-0" />
+            <Sparkles className="w-5 h-5 text-amber-600 shrink-0" />
             <div>
-              <span className="text-xs font-bold uppercase tracking-wider text-emerald-950 block">
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-950 block">
                 Option Boost : En tête de liste (7 jours)
               </span>
-              <span className="text-[11px] text-emerald-800">
+              <span className="text-[11px] text-amber-800 font-semibold">
                 {hasFreeBoost
                   ? `Inclus dans votre formule (${currentUser?.freeBoostsRemaining} restant(s))`
                   : '+ 5 000 FCFA'}
@@ -256,7 +267,7 @@ export const Step4Pricing: React.FC<Step4PricingProps> = ({
               onChange={(e) => onIsBoostFeaturedChange(e.target.checked)}
               className="sr-only peer"
             />
-            <div className="w-9 h-5 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-600"></div>
+            <div className="w-9 h-5 bg-amber-200/90 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-amber-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-amber-500"></div>
           </label>
         </div>
       </div>

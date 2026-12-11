@@ -243,6 +243,14 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /phone_otp_challenges/{id} {
+      allow read, write: if false;
+    }
+
+    match /otp_rate_limits/{id} {
+      allow read, write: if false;
+    }
+
     match /gateway_audit/{id} {
       allow read: if isSuperAdmin();
       allow write: if false;

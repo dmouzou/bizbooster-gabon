@@ -11,7 +11,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { Ad, MainCategory, PriceUnit, TransactionType } from '../../../types';
-import { formatFCFA, formatPriceUnit } from '../../../utils/formatters';
+import { formatFCFA, formatPriceUnit, isBuildingSectorJobAd } from '../../../utils/formatters';
 
 interface Step5PreviewProps {
   title: string;
@@ -30,6 +30,7 @@ interface Step5PreviewProps {
   isBoostFeatured: boolean;
   isVipEligible: boolean;
   isJobSeeker?: boolean;
+  domesticJobType?: string;
   /** Illustration affichée si l'annonce n'a pas de photo. */
   illustrationUrl: string;
   onOpenCgu: () => void;
@@ -52,10 +53,12 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
   isBoostFeatured,
   isVipEligible,
   isJobSeeker = false,
+  domesticJobType,
   illustrationUrl,
   onOpenCgu,
 }) => {
   const displayPrice = Number(price) || 0;
+  const isBuildingJob = isBuildingSectorJobAd({ mainCategory, domesticJobType });
   const isFreeCategory =
     mainCategory === 'NECROLOGIE' ||
     mainCategory === 'AVIS_DE_RECHERCHE' ||
@@ -116,16 +119,18 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
         {/* Card Body */}
         <div className="p-4 space-y-2">
           {/* Price */}
-          <div className="flex items-baseline gap-1">
-            <span className="text-xl font-extrabold text-emerald-700">
-              {isFreeCategory ? 'Gratuit / Entrée libre' : `${isJobSeeker ? 'Min. ' : ''}${formatFCFA(displayPrice)}`}
-            </span>
-            {!isFreeCategory && formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && (
-              <span className="text-xs text-slate-500 font-semibold">
-                {formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS')}
+          {!isBuildingJob && (
+            <div className="flex items-baseline gap-1">
+              <span className="text-xl font-extrabold text-emerald-700">
+                {isFreeCategory ? 'Gratuit / Entrée libre' : `${isJobSeeker ? 'Min. ' : ''}${formatFCFA(displayPrice)}`}
               </span>
-            )}
-          </div>
+              {!isFreeCategory && formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && (
+                <span className="text-xs text-slate-500 font-semibold">
+                  {formatPriceUnit(priceUnit, mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS')}
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Title */}
           <h4 className="font-bold text-sm text-slate-900 line-clamp-2 leading-snug">

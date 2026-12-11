@@ -47,6 +47,9 @@ import { LogoutConfirmModal } from './components/LogoutConfirmModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastContainer } from './components/ui/Toast';
+import { GlobalLoadingBar, ModalLoadingOverlay } from './components/ui/GlobalLoadingBar';
+import { Skeleton } from './components/ui/Skeleton';
+import { withGlobalLoading } from './utils/loadingManager';
 import { BizboosterLogo } from './components/BizboosterLogo';
 import { CatalogVipSwitch } from './components/CatalogVipSwitch';
 
@@ -318,6 +321,7 @@ function PublicApp({
   const [postLoginIntent, setPostLoginIntent] = useState<'PUBLISH' | 'DASHBOARD' | null>(null);
 
   const [publicAds, setPublicAds] = useState<Ad[]>([]);
+  const [isCatalogLoading, setIsCatalogLoading] = useState<boolean>(true);
   const [myAds, setMyAds] = useState<Ad[]>([]);
 
   // Everyone: ACTIVE ads only (with exponential backoff recovery on listener error)
@@ -335,9 +339,11 @@ function PublicApp({
         (snap) => {
           delay = 1000;
           setPublicAds(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as Ad));
+          setIsCatalogLoading(false);
         },
         (err) => {
           console.warn('Public ads listener error, retrying with backoff:', err);
+          setIsCatalogLoading(false);
           if (unsub) {
             unsub();
             unsub = null;
@@ -866,7 +872,10 @@ function PublicApp({
 
         // Repli direct Firestore (pour liens partagés avant chargement complet ou hors liste initiale)
         try {
-          const snap = await getDoc(doc(db, 'ads', targetAdId));
+          const snap = await withGlobalLoading(
+            getDoc(doc(db, 'ads', targetAdId)),
+            "Chargement de l'annonce..."
+          );
           if (cancelled) return;
           if (snap.exists()) {
             const loadedAd = { id: snap.id, ...(snap.data() as any) } as Ad;
@@ -1601,34 +1610,36 @@ function PublicApp({
   };
 
   const handleConfirmLogout = async () => {
-    try {
-      await signOut(auth);
-    } catch (e) {
-      console.warn('Sign out error:', e);
-    }
-    setCurrentUser(null);
-    setIsLogoutConfirmOpen(false);
-    sessionStorage.clear();
-    // S20 : Purger les données utilisateur sensibles stockées dans localStorage lors de la déconnexion
-    try {
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (
-          k &&
-          (k.startsWith('bizbooster_publish_draft') ||
-            k.startsWith('bizbooster_user_') ||
-            k.startsWith('bizbooster_seen_notifications') ||
-            k === 'bizbooster_guest_favorites' ||
-            k === 'bizbooster_interactions_today')
-        ) {
-          keysToRemove.push(k);
-        }
+    await withGlobalLoading(async () => {
+      try {
+        await signOut(auth);
+      } catch (e) {
+        console.warn('Sign out error:', e);
       }
-      keysToRemove.forEach((k) => localStorage.removeItem(k));
-    } catch {}
-    // Requirement 5: Reload page on logout to completely reset session and reCAPTCHA state
-    window.location.reload();
+      setCurrentUser(null);
+      setIsLogoutConfirmOpen(false);
+      sessionStorage.clear();
+      // S20 : Purger les données utilisateur sensibles stockées dans localStorage lors de la déconnexion
+      try {
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (
+            k &&
+            (k.startsWith('bizbooster_publish_draft') ||
+              k.startsWith('bizbooster_user_') ||
+              k.startsWith('bizbooster_seen_notifications') ||
+              k === 'bizbooster_guest_favorites' ||
+              k === 'bizbooster_interactions_today')
+          ) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => localStorage.removeItem(k));
+      } catch {}
+      // Requirement 5: Reload page on logout to completely reset session and state
+      window.location.reload();
+    }, 'Déconnexion...');
   };
 
   // Handle adding new ad (received from PublishAdModal). Errors propagate to the modal. (P4)
@@ -1650,12 +1661,15 @@ function PublicApp({
 
     const safeAdData = sanitizeAdForCreation(newAd);
 
-    await setDoc(doc(db, 'ads', newAd.id), {
-      ...safeAdData,
-      userId: auth.currentUser.uid,
-      status: 'PENDING_REVIEW',
-      createdAt: safeAdData.createdAt || new Date().toISOString(),
-    });
+    await withGlobalLoading(
+      setDoc(doc(db, 'ads', newAd.id), {
+        ...safeAdData,
+        userId: auth.currentUser.uid,
+        status: 'PENDING_REVIEW',
+        createdAt: safeAdData.createdAt || new Date().toISOString(),
+      }),
+      "Publication de l'annonce..."
+    );
     showToast(`Annonce "${newAd.title}" transmise à la modération administrative !`);
   };
 
@@ -1677,7 +1691,7 @@ function PublicApp({
     const adId = adPendingDelete.id;
     setAdPendingDelete(null);
     try {
-      await deleteDoc(doc(db, 'ads', adId));
+      await withGlobalLoading(deleteDoc(doc(db, 'ads', adId)), "Suppression de l'annonce...");
       setMyAds((prev) => prev.filter((a) => a.id !== adId));
       setPublicAds((prev) => prev.filter((a) => a.id !== adId));
       showToast('Annonce supprimée avec succès.');
@@ -1851,38 +1865,40 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     ];
 
     try {
-      if (needsModeration) {
-        // Étape 3.4 (B-02) : Transition sécurisée ACTIVE/REJECTED -> PENDING_REVIEW via callable
-        const resubmitAdCallable = httpsCallable<
-          { adId: string; updates: Record<string, any>; deletedKeys?: string[] },
-          { success: boolean; adId: string }
-        >(functions, 'resubmitAd');
+      await withGlobalLoading(async () => {
+        if (needsModeration) {
+          // Étape 3.4 (B-02) : Transition sécurisée ACTIVE/REJECTED -> PENDING_REVIEW via callable
+          const resubmitAdCallable = httpsCallable<
+            { adId: string; updates: Record<string, any>; deletedKeys?: string[] },
+            { success: boolean; adId: string }
+          >(functions, 'resubmitAd');
 
-        await resubmitAdCallable({
-          adId,
-          updates: cleanedFields,
-          deletedKeys,
-        });
-      } else {
-        const adDocRef = doc(db, 'ads', adId);
-        const payload: Record<string, any> = {
-          ...cleanedFields,
-          ...deletes,
-          updatedAt: nowIso,
-        };
+          await resubmitAdCallable({
+            adId,
+            updates: cleanedFields,
+            deletedKeys,
+          });
+        } else {
+          const adDocRef = doc(db, 'ads', adId);
+          const payload: Record<string, any> = {
+            ...cleanedFields,
+            ...deletes,
+            updatedAt: nowIso,
+          };
 
-        if (deletedKeys) {
-          for (const k of deletedKeys) {
-            payload[k] = deleteField();
+          if (deletedKeys) {
+            for (const k of deletedKeys) {
+              payload[k] = deleteField();
+            }
           }
-        }
 
-        for (const rk of RANKING_KEYS) {
-          delete payload[rk];
-        }
+          for (const rk of RANKING_KEYS) {
+            delete payload[rk];
+          }
 
-        await updateDoc(adDocRef, payload);
-      }
+          await updateDoc(adDocRef, payload);
+        }
+      }, 'Enregistrement des modifications...');
 
       // Mise à jour optimiste immédiate dans myAds et publicAds (retrait temporaire du catalogue public si renvoi en modération)
       setMyAds((prev) => {
@@ -1986,7 +2002,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
           functions,
           'extendAdVip'
         );
-        await extendVipCallable({ adId, days: effectiveDays });
+        await withGlobalLoading(
+          extendVipCallable({ adId, days: effectiveDays }),
+          'Prolongation VIP en cours...'
+        );
         showToast(`Prolongation de +${effectiveDays} jours appliquée avec succès !`);
       } else {
         // Prolongation payante : déjà prolongée automatiquement par settlePayment lors de la confirmation du paiement (Correction 1)
@@ -2075,43 +2094,45 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     }
 
     try {
-      if (Object.keys(filteredUpdate).length > 0) {
-        await updateDoc(doc(db, 'users', uid), filteredUpdate);
-        setCurrentUser((prev) => (prev ? { ...prev, ...filteredUpdate, id: uid } : null));
-      }
+      await withGlobalLoading(async () => {
+        if (Object.keys(filteredUpdate).length > 0) {
+          await updateDoc(doc(db, 'users', uid), filteredUpdate);
+          setCurrentUser((prev) => (prev ? { ...prev, ...filteredUpdate, id: uid } : null));
+        }
 
-      // U4 : Synchroniser uniquement les annonces non actives (les annonces ACTIVE ne contournent pas la modération)
-      if (updated.name && updated.name.trim() && (!currentUser || updated.name.trim() !== currentUser.name)) {
-        const newName = updated.name.trim();
-        const userAdsToUpdate = ads.filter(
-          (ad) => (isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)) && ad.status !== 'ACTIVE'
-        );
-        if (userAdsToUpdate.length > 0) {
-          try {
-            const batch = writeBatch(db);
-            userAdsToUpdate.forEach((ad) => {
-              batch.update(doc(db, 'ads', ad.id), { contactName: newName });
-            });
-            await batch.commit();
-            setMyAds((prev) =>
-              prev.map((ad) =>
-                isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)
-                  ? { ...ad, contactName: newName }
-                  : ad
-              )
-            );
-            setPublicAds((prev) =>
-              prev.map((ad) =>
-                isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)
-                  ? { ...ad, contactName: newName }
-                  : ad
-              )
-            );
-          } catch (batchErr) {
-            console.error('Error synchronizing advertiser name on ads:', batchErr);
+        // U4 : Synchroniser uniquement les annonces non actives (les annonces ACTIVE ne contournent pas la modération)
+        if (updated.name && updated.name.trim() && (!currentUser || updated.name.trim() !== currentUser.name)) {
+          const newName = updated.name.trim();
+          const userAdsToUpdate = ads.filter(
+            (ad) => (isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)) && ad.status !== 'ACTIVE'
+          );
+          if (userAdsToUpdate.length > 0) {
+            try {
+              const batch = writeBatch(db);
+              userAdsToUpdate.forEach((ad) => {
+                batch.update(doc(db, 'ads', ad.id), { contactName: newName });
+              });
+              await batch.commit();
+              setMyAds((prev) =>
+                prev.map((ad) =>
+                  isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)
+                    ? { ...ad, contactName: newName }
+                    : ad
+                )
+              );
+              setPublicAds((prev) =>
+                prev.map((ad) =>
+                  isAdOwner(ad, currentUser) || (ad.userId && ad.userId === uid)
+                    ? { ...ad, contactName: newName }
+                    : ad
+                )
+              );
+            } catch (batchErr) {
+              console.error('Error synchronizing advertiser name on ads:', batchErr);
+            }
           }
         }
-      }
+      }, 'Mise à jour du profil...');
     } catch (e: any) {
       console.error('Failed to update user profile in Firestore:', e);
       showToast("Erreur lors de la mise à jour du profil.");
@@ -2132,7 +2153,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         functions,
         'boostAd'
       );
-      const res = await boostCallable({ adId });
+      const res = await withGlobalLoading(boostCallable({ adId }), "Activation du Boost...");
       if (res.data?.success) {
         if (typeof res.data.freeBoostsRemaining === 'number') {
           setCurrentUser((prev) => (prev ? { ...prev, freeBoostsRemaining: res.data.freeBoostsRemaining } : null));
@@ -2149,6 +2170,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
 
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 flex flex-col font-sans selection:bg-emerald-500 selection:text-white">
+      <GlobalLoadingBar />
       {/* Toast Notification */}
       {notificationMsg && (
         <div className="fixed bottom-5 right-5 z-60 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-emerald-500/50 flex items-center gap-2.5 animate-in slide-in-from-bottom-5">
@@ -2179,14 +2201,6 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         onLogout={handleLogout}
         totalActiveAdsCount={activeAdsCount}
         onSwitchToAdmin={onSwitchToAdmin}
-        searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
-        showTopSearchBar={showTopSearchBar}
-        onOpenFilterSheet={() => setIsFilterSheetOpen(true)}
-        hasActiveFilters={activeFilterChips.length > 0}
-        topSearchInputRef={topSearchInputRef}
-        isSearchFocused={isSearchFocused}
-        setIsSearchFocused={setIsSearchFocused}
       />
 
       <main className="flex-1 max-w-7xl mx-auto px-3.5 sm:px-6 py-4 sm:py-6 w-full space-y-5 sm:space-y-6 pb-28 lg:pb-8">
@@ -2211,15 +2225,6 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         )}
         {/* TAB 1: PUBLIC CATALOGUE (100% LIBRE, GRATUIT, VÉRIFIÉ) */}
         <div className={`space-y-5 sm:space-y-6 ${frontendTab === 'catalog' ? 'block animate-in fade-in duration-150' : 'hidden'}`}>
-          {/* Sélecteur Coin VIP : visible dès l'accueil, juste sous la barre de recherche */}
-          {!isFavoritesOnly && (
-            <CatalogVipSwitch
-              isVipActive={isVipCornerActive}
-              vipCount={vipAdsCount}
-              onChange={handleSetVipCorner}
-            />
-          )}
-
           {/* Hero Banner for Public Visitors (Optimized for mobile & desktop) */}
             <div className="relative rounded-3xl overflow-hidden bg-gradient-to-r from-emerald-900 via-teal-950 to-slate-900 text-white p-5 sm:p-8 lg:p-10 shadow-xl border border-emerald-700/30">
               <div className="relative z-10 max-w-2xl space-y-2 sm:space-y-3">
@@ -2250,32 +2255,29 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               <div className="absolute right-0 top-0 bottom-0 w-1/3 opacity-10 bg-[radial-gradient(#10b981_1px,transparent_1px)] [background-size:16px_16px] pointer-events-none" />
             </div>
 
-            {/* Mobile Active Filter Chips & Category Chips Row (Section 5.1 & 5.5) */}
-            <div className="md:hidden space-y-2 -mx-4 pb-1">
+            {/* Mobile Active Filter Chips */}
+            <div className="md:hidden -mx-1">
               <ActiveFilterChips
                 chips={activeFilterChips}
                 onResetAll={handleResetAllCategoryFilters}
               />
-              <CategoryChipsRow
-                selectedCategory={activeCategory}
-                onSelectCategory={handleSelectCategory}
-                categoryCounts={categoryCounts}
-              />
             </div>
 
-            {/* Global Transaction Mode Toggle & VIP Corner (Desktop) */}
-            <div className="hidden md:block bg-white rounded-2xl p-4 sm:p-5 shadow-xs border border-slate-200 space-y-4">
-              <div className="flex items-center justify-between gap-3">
+            {/* Type d'opération -> Sélecteur Coin VIP -> Barre de recherche -> Catégories (Desktop & Mobile) */}
+            <div className="bg-white rounded-2xl p-3.5 sm:p-5 shadow-xs border border-slate-200 space-y-4">
+              {/* 1. Onglet Type d'opération */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2 text-slate-700 text-xs font-bold">
                   <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
                   <span>Type d'opération :</span>
                 </div>
 
                 {/* Global Transaction Quick Toggle */}
-                <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
+                <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
                   <button
+                    type="button"
                     onClick={() => setGlobalTransaction('ALL')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       globalTransaction === 'ALL'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -2284,8 +2286,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     Tout
                   </button>
                   <button
+                    type="button"
                     onClick={() => setGlobalTransaction('VENTE')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       globalTransaction === 'VENTE'
                         ? 'bg-emerald-600 text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -2294,8 +2297,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     À Vendre
                   </button>
                   <button
+                    type="button"
                     onClick={() => setGlobalTransaction('LOCATION')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       globalTransaction === 'LOCATION'
                         ? 'bg-blue-600 text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -2304,8 +2308,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     À Louer
                   </button>
                   <button
+                    type="button"
                     onClick={() => setGlobalTransaction('EMPLOYER')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                       globalTransaction === 'EMPLOYER'
                         ? 'bg-purple-600 text-white shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -2316,14 +2321,50 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 </div>
               </div>
 
-              {/* Main Categories Bar (Desktop) */}
-              <CategoryBar
-                activeCategory={activeCategory}
-                onSelectCategory={handleSelectCategory}
-                setActiveCategory={handleSelectCategory}
-                categoryCounts={categoryCounts}
-                onOpenMobileCategoryMenu={() => setIsMobileArcMenuOpen(true)}
-              />
+              {/* 2. Sélecteur « Toutes les annonces / Coin VIP » (entre Type d'opération et la barre de recherche) */}
+              {!isFavoritesOnly && (
+                <div className="pt-1">
+                  <CatalogVipSwitch
+                    isVipActive={isVipCornerActive}
+                    vipCount={vipAdsCount}
+                    onChange={handleSetVipCorner}
+                  />
+                </div>
+              )}
+
+              {/* 3. Barre de recherche (sous le sélecteur Coin VIP, au-dessus des catégories) */}
+              <div id="catalog-search-bar" className="pt-0.5">
+                <SearchRow
+                  value={searchQuery}
+                  onChange={setSearchQuery}
+                  onOpenFilterSheet={() => setIsFilterSheetOpen(true)}
+                  hasActiveFilters={activeFilterChips.length > 0}
+                  placeholder="Rechercher une annonce (ex: Toyota, Studio, Terrain...)"
+                  inputRef={topSearchInputRef}
+                  onFocus={() => setIsSearchFocused(true)}
+                  onBlur={() => setIsSearchFocused(false)}
+                  className="px-0 sm:px-0"
+                />
+              </div>
+
+              {/* 4. Catégories (Mobile chips & Desktop bar) */}
+              <div className="md:hidden -mx-1 pt-1">
+                <CategoryChipsRow
+                  selectedCategory={activeCategory}
+                  onSelectCategory={handleSelectCategory}
+                  categoryCounts={categoryCounts}
+                />
+              </div>
+
+              <div className="hidden md:block">
+                <CategoryBar
+                  activeCategory={activeCategory}
+                  onSelectCategory={handleSelectCategory}
+                  setActiveCategory={handleSelectCategory}
+                  categoryCounts={categoryCounts}
+                  onOpenMobileCategoryMenu={() => setIsMobileArcMenuOpen(true)}
+                />
+              </div>
             </div>
 
             {/* Explanatory Banner when user enters the VIP Coin (Point 4) */}
@@ -2807,7 +2848,39 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             )}
 
             {/* Listings Grid or Compact List */}
-            {filteredAds.length > 0 ? (
+            {isCatalogLoading && filteredAds.length === 0 ? (
+              viewMode === 'compact' ? (
+                <div className="space-y-3 max-w-3xl mx-auto" aria-label="Chargement des annonces">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <div key={i} className="bg-white rounded-2xl border border-slate-200 p-3 flex gap-3.5">
+                      <Skeleton className="w-[104px] h-[104px] shrink-0" />
+                      <div className="flex-1 space-y-2 py-1">
+                        <Skeleton className="h-5 w-1/3" />
+                        <Skeleton className="h-4 w-4/5" />
+                        <Skeleton className="h-3.5 w-1/2" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6" aria-label="Chargement des annonces">
+                  {Array.from({ length: 8 }).map((_, i) => (
+                    <div key={i} className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                      <Skeleton aspectRatio="16/10" variant="rectangular" className="w-full" />
+                      <div className="p-3.5 space-y-2.5">
+                        <Skeleton className="h-6 w-1/2" />
+                        <Skeleton className="h-4 w-full" />
+                        <Skeleton className="h-3.5 w-2/3" />
+                        <div className="pt-2 flex gap-2">
+                          <Skeleton className="h-11 flex-1" />
+                          <Skeleton className="h-11 w-11" />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : filteredAds.length > 0 ? (
               viewMode === 'compact' ? (
                 <div className="space-y-3 max-w-3xl mx-auto">
                   {filteredAds.map((ad) => (
@@ -3065,7 +3138,18 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       </footer>
 
       {/* MODALS */}
-      <React.Suspense fallback={null}>
+      <React.Suspense
+        fallback={
+          isPhoneAuthOpen ||
+          Boolean(activeSelectedAd) ||
+          isPublishModalOpen ||
+          Boolean(selectedAdForExtend) ||
+          Boolean(adToEdit) ||
+          isFilterSheetOpen ? (
+            <ModalLoadingOverlay label="Chargement de l'interface..." />
+          ) : null
+        }
+      >
         {/* 1. Phone SMS Login & Terms Acceptance Modal */}
         <PhoneAuthModal
           isOpen={isPhoneAuthOpen}
@@ -3293,8 +3377,8 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             setFrontendTab('catalog');
             setShowTopSearchBar(true);
             setIsSearchFocused(true);
-            scrollToTopInstant();
             setTimeout(() => {
+              topSearchInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
               topSearchInputRef.current?.focus();
             }, 60);
           } else if (tab === 'favorites') {

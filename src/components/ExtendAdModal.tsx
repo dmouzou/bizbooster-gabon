@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, RefreshCw, Clock, ShieldCheck, CheckCircle2, Crown, AlertTriangle } from 'lucide-react';
+import { X, RefreshCw, Clock, ShieldCheck, CheckCircle2, Crown, AlertTriangle, Loader2 } from 'lucide-react';
 import { Ad, PaymentOperator, UserProfile } from '../types';
 import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
@@ -14,7 +14,7 @@ interface ExtendAdModalProps {
     adId: string,
     additionalDays: number,
     paymentInfo: { operator: PaymentOperator; transactionRef: string; isFreeVip?: boolean }
-  ) => void;
+  ) => void | Promise<void>;
 }
 
 export const ExtendAdModal: React.FC<ExtendAdModalProps> = (props) => {
@@ -72,6 +72,7 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
   const [showPayment, setShowPayment] = useState(false);
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
+  const [isExtendingVip, setIsExtendingVip] = useState(false);
 
   useEffect(() => {
     const valid = extensions.find((ext) => ext.days <= maxExtendableDays);
@@ -117,16 +118,21 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
     onClose();
   };
 
-  const handleVipFreeExtend = () => {
-    if (isAtMaxLimit) return;
-    onExtendSuccess(ad.id, selectedExtension.days, {
-      operator: 'AIRTEL_MONEY',
-      transactionRef: isVip
-        ? `VIP-EXT-${Date.now().toString(36).toUpperCase()}`
-        : `BIZ-EXT-${Date.now().toString(36).toUpperCase()}`,
-      isFreeVip: true,
-    });
-    onClose();
+  const handleVipFreeExtend = async () => {
+    if (isAtMaxLimit || isExtendingVip) return;
+    setIsExtendingVip(true);
+    try {
+      await onExtendSuccess(ad.id, selectedExtension.days, {
+        operator: 'AIRTEL_MONEY',
+        transactionRef: isVip
+          ? `VIP-EXT-${Date.now().toString(36).toUpperCase()}`
+          : `BIZ-EXT-${Date.now().toString(36).toUpperCase()}`,
+        isFreeVip: true,
+      });
+      onClose();
+    } finally {
+      setIsExtendingVip(false);
+    }
   };
 
   return (
@@ -311,12 +317,17 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
                 )}
                 <div className="flex justify-between items-center pt-2 border-t border-slate-700/80">
                   <span className="text-xs font-bold uppercase text-amber-400">Total à régler :</span>
-                  <span className="text-lg font-black text-amber-400">
-                    {isFreeExtension
-                      ? `0 FCFA (Exonéré ${isVip ? 'VIP' : 'Business'})`
-                      : quoteLoading
-                      ? formatFCFA(getExtensionPrice(selectedExtension.price))
-                      : formatFCFA(serverQuote?.amount ?? getExtensionPrice(selectedExtension.price))}
+                  <span className="text-lg font-black text-amber-400 inline-flex items-center gap-2">
+                    {isFreeExtension ? (
+                      `0 FCFA (Exonéré ${isVip ? 'VIP' : 'Business'})`
+                    ) : quoteLoading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
+                        <span>{formatFCFA(getExtensionPrice(selectedExtension.price))}</span>
+                      </>
+                    ) : (
+                      formatFCFA(serverQuote?.amount ?? getExtensionPrice(selectedExtension.price))
+                    )}
                   </span>
                 </div>
               </div>
@@ -336,11 +347,21 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
                 isFreeExtension ? (
                   <button
                     type="button"
+                    disabled={isExtendingVip}
                     onClick={handleVipFreeExtend}
-                    className="flex-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs py-3 rounded-xl shadow-lg shadow-amber-500/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    className="flex-2 bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 font-black text-xs py-3 rounded-xl shadow-lg shadow-amber-500/20 transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <Crown className="w-4 h-4 text-slate-950" />
-                    <span>Valider la prolongation gratuite ({isVip ? 'VIP' : 'Business'})</span>
+                    {isExtendingVip ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin text-slate-950" />
+                        <span>Prolongation en cours...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Crown className="w-4 h-4 text-slate-950" />
+                        <span>Valider la prolongation gratuite ({isVip ? 'VIP' : 'Business'})</span>
+                      </>
+                    )}
                   </button>
                 ) : (
                   <button

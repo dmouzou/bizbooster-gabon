@@ -1,4 +1,4 @@
-import { PRICING_CONFIG } from '../data/categoriesData';
+import { BUILDING_JOB_TYPES, PRICING_CONFIG } from '../data/categoriesData';
 import { SubscriptionTier } from '../types';
 
 export function formatFCFA(amount: number): string {
@@ -206,6 +206,18 @@ export function isJobAd(ad: { mainCategory: string }): boolean {
   return ad.mainCategory === 'EMPLOI' || ad.mainCategory === 'AUTRES_EMPLOIS';
 }
 
+/** Indique si l'annonce appartient aux métiers du secteur du bâtiment (sans affichage de prix). */
+export function isBuildingSectorJobAd(ad: {
+  mainCategory?: string;
+  domesticJobType?: string;
+  jobType?: string;
+}): boolean {
+  if (ad.mainCategory !== 'EMPLOI') return false;
+  const jobType = ad.domesticJobType || ad.jobType;
+  if (!jobType) return false;
+  return (BUILDING_JOB_TYPES as readonly string[]).includes(jobType);
+}
+
 export function isJobSeekerAd(ad: {
   mainCategory?: string;
   jobKind?: string;
@@ -252,8 +264,15 @@ export function getPriceOrSalaryLabel(ad: {
 
 /** Prix affiché d'une annonce : un événement à 0 FCFA est une « Entrée libre ». */
 export function formatAdPrice(
-  ad: Parameters<typeof isJobSeekerAd>[0] & { mainCategory: string; price: number; priceMax?: number }
+  ad: Parameters<typeof isJobSeekerAd>[0] & {
+    mainCategory: string;
+    price: number;
+    priceMax?: number;
+    domesticJobType?: string;
+    jobType?: string;
+  }
 ): string {
+  if (isBuildingSectorJobAd(ad)) return '';
   if (ad.mainCategory === 'EVENEMENTS' && !(ad.price > 0)) return 'Entrée libre';
   if (isJobAd(ad) && isJobSeekerAd(ad)) return `Min. ${formatFCFA(normalizeJobSeekerSalary(ad).price)}`;
   return formatPriceDisplay(ad.price, ad.priceMax);

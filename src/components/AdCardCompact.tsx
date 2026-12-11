@@ -7,6 +7,7 @@ import {
   getWhatsAppUrl,
   isAdOwner,
   isJobAd,
+  isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
@@ -31,6 +32,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
   const isVerified = Boolean(ad.isOwnerVerified || ad.isOwnerVip);
   const isNecrologie = ad.mainCategory === 'NECROLOGIE';
   const isAvisRecherche = ad.mainCategory === 'AVIS_DE_RECHERCHE';
+  const isBuildingJob = isBuildingSectorJobAd(ad);
   const isEvenement = ad.mainCategory === 'EVENEMENTS';
 
   const handleClick = () => {
@@ -111,6 +113,10 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
               ) : isAvisRecherche ? (
                 <span className="text-xs font-black uppercase tracking-wider text-rose-600">
                   Avis de Recherche
+                </span>
+              ) : isBuildingJob ? (
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                  Secteur du bâtiment
                 </span>
               ) : (
                 <div className="flex items-baseline gap-1">

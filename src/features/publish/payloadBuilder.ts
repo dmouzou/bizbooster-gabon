@@ -16,6 +16,7 @@ import {
   TutoringSubject,
 } from '../../types';
 import { toE164 } from '../../utils/phone';
+import { isBuildingSectorJobAd } from '../../utils/formatters';
 
 export interface BuildAdPayloadParams {
   id: string;
@@ -100,11 +101,16 @@ export function buildAdPayload(params: BuildAdPayloadParams): Ad {
         : 'EMPLOYER'
       : 'VENTE';
 
-  const numPrice = Number(params.price) || 0;
+  const isBuildingJob = isBuildingSectorJobAd({
+    mainCategory: params.mainCategory,
+    domesticJobType: params.domesticJobType,
+  });
+  const numPrice = isBuildingJob ? 0 : (Number(params.price) || 0);
   // Un demandeur d'emploi ne fixe qu'un salaire minimum : jamais de maximum
   const isJobSeeker = finalTransactionType === 'CHERCHE_EMPLOI';
 
   const numPriceMax =
+    !isBuildingJob &&
     !isJobSeeker &&
     (params.mainCategory === 'EMPLOI' || params.mainCategory === 'AUTRES_EMPLOIS') &&
     params.priceMax !== '' &&
@@ -204,7 +210,7 @@ export function buildAdPayload(params: BuildAdPayloadParams): Ad {
     jobDocFileName: !isDemandeurEmploi ? params.cvFileName : undefined,
     jobDocFileType: !isDemandeurEmploi ? params.cvFileType : undefined,
     jobDocFileSize: !isDemandeurEmploi ? params.cvFileSize : undefined,
-    price: params.mainCategory === 'NECROLOGIE' || params.mainCategory === 'AVIS_DE_RECHERCHE' ? 0 : numPrice,
+    price: params.mainCategory === 'NECROLOGIE' || params.mainCategory === 'AVIS_DE_RECHERCHE' || isBuildingJob ? 0 : numPrice,
     priceMax: numPriceMax,
     priceUnit: params.priceUnit,
     description: params.description || 'Annonce vérifiée et publiée sur BIZBOOSTER Gabon.',

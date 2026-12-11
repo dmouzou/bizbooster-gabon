@@ -49,15 +49,16 @@ import { doc, setDoc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import { Ad, AdReport, MainCategory, ModerationLog, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
-import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
 import { getFirebaseQuotaComparison, DEFAULT_QUOTA_COMPARISON, getTodayString, trackSmsSent, trackDownloadRequest, resetSmsCounters, resetDownloadCounters } from '../services/platformMetrics';
 import { RealTimeAnalytics } from './RealTimeAnalytics';
 import { LogoutConfirmModal } from './LogoutConfirmModal';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
-import { TwilioAdminPanel } from './TwilioAdminPanel';
+import { InfobipAdminPanel } from './InfobipAdminPanel';
 import { BizboosterLogo } from './BizboosterLogo';
+import { withGlobalLoading } from '../utils/loadingManager';
 
 interface AdminPanelProps {
   currentUser?: UserProfile | null;
@@ -194,8 +195,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  // Active Admin Tab: 'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'TWILIO'
-  const [activeTab, setActiveTab] = useState<'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'TWILIO'>('MODERATION');
+  // Active Admin Tab: 'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'
+  const [activeTab, setActiveTab] = useState<'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'>('MODERATION');
 
   // Point 4: Métriques temps réel de scalabilité et comparaison quota Firebase Spark/Blaze
   const [metricsTick, setMetricsTick] = useState(0);
@@ -299,9 +300,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }, [isSuper, loadGatewayConfig]);
 
-  // Si un non-super admin se retrouve sur l'onglet PAYMENTS ou TWILIO, redirection automatique vers MODERATION
+  // Si un non-super admin se retrouve sur l'onglet PAYMENTS ou INFOBIP, redirection automatique vers MODERATION
   useEffect(() => {
-    if (!isSuper && (activeTab === 'PAYMENTS' || activeTab === 'TWILIO')) {
+    if (!isSuper && (activeTab === 'PAYMENTS' || activeTab === 'INFOBIP')) {
       setActiveTab('MODERATION');
     }
   }, [isSuper, activeTab]);
@@ -325,7 +326,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         payload.disbursementId = trimmedDisbursement;
       }
 
-      await saveCfg(payload);
+      await withGlobalLoading(saveCfg(payload), 'Enregistrement SingPay...');
       setGatewaySaveSuccess(true);
       setTimeout(() => setGatewaySaveSuccess(false), 4000);
       await loadGatewayConfig();
@@ -1380,18 +1381,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             </button>
           )}
 
-          {/* TAB 7: AUTHENTIFICATION TWILIO VERIFY (SUPER ADMIN UNIQUEMENT) */}
+          {/* TAB 7: AUTHENTIFICATION SMS INFOBIP (SUPER ADMIN UNIQUEMENT) */}
           {isSuper && (
             <button
-              onClick={() => setActiveTab('TWILIO')}
+              onClick={() => setActiveTab('INFOBIP')}
               className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 border cursor-pointer ${
-                activeTab === 'TWILIO'
-                  ? 'bg-rose-600 text-white border-rose-500 shadow-md'
+                activeTab === 'INFOBIP'
+                  ? 'bg-indigo-600 text-white border-indigo-500 shadow-md'
                   : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border-slate-800'
               }`}
             >
               <MessageSquare className="w-4 h-4" />
-              <span>Twilio Verify (+241)</span>
+              <span>Infobip SMS (+241)</span>
             </button>
           )}
         </div>
@@ -1844,12 +1845,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {ad.title}
                         </h3>
 
-                        <div className="text-emerald-700 font-black text-sm">
-                          {formatAdPrice(ad)}
-                          {ad.priceUnit && ad.priceUnit !== 'total' && (
-                            <span className="text-xs text-slate-500 font-medium">/{ad.priceUnit}</span>
-                          )}
-                        </div>
+                        {!isBuildingSectorJobAd(ad) && (
+                          <div className="text-emerald-700 font-black text-sm">
+                            {formatAdPrice(ad)}
+                            {ad.priceUnit && ad.priceUnit !== 'total' && (
+                              <span className="text-xs text-slate-500 font-medium">/{ad.priceUnit}</span>
+                            )}
+                          </div>
+                        )}
 
                         {/* Meta info: Location + Advertiser contact + Views */}
                         <div className="flex flex-wrap items-center gap-y-1 gap-x-3 text-xs text-slate-500">
@@ -3525,7 +3528,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="bg-white p-3 rounded-xl border border-slate-200">
                       <span className="text-[10px] font-bold text-slate-400 uppercase">Envois SMS OTP</span>
                       <p className="text-2xl font-black text-amber-600">500 à 1 000 SMS / sec</p>
-                      <span className="text-[11px] text-slate-500">via Twilio / Infobip / Africa's Talking</span>
+                      <span className="text-[11px] text-slate-500">via Infobip 2FA SMS</span>
                     </div>
 
                     <p className="text-xs text-slate-600 leading-relaxed">
@@ -4020,9 +4023,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* VIEW 7: AUTHENTIFICATION TWILIO VERIFY (SUPER ADMIN UNIQUEMENT) */}
-      {activeTab === 'TWILIO' && isSuper && (
-        <TwilioAdminPanel isSuper={isSuper} onShowAlert={showAlert} />
+      {/* VIEW 7: AUTHENTIFICATION SMS INFOBIP (SUPER ADMIN UNIQUEMENT) */}
+      {activeTab === 'INFOBIP' && isSuper && (
+        <InfobipAdminPanel isSuper={isSuper} onShowAlert={showAlert} />
       )}
 
       {/* MODAL 1: REJECTION / SUSPENSION REASON FOR AD */}

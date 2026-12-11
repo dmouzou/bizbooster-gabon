@@ -26,7 +26,7 @@ export const CGU_SECTIONS: CguSection[] = [
     id: 'acces-compte',
     title: 'Article 1 : Accès au Service, Inscription & Sécurité du Compte',
     content: [
-      "L'inscription sur BIZBOOSTER s'effectue au moyen d'un numéro de téléphone mobile actif et valide (principalement gabonais +241 sous Airtel Gabon ou Moov Africa Gabon Telecom, ou tout indicatif pris en charge), validé par code de confirmation SMS/WhatsApp (OTP).",
+      "L'inscription sur BIZBOOSTER s'effectue au moyen d'un numéro de téléphone mobile actif et valide (principalement gabonais +241 sous Airtel Gabon ou Moov Africa Gabon Telecom, ou tout indicatif pris en charge), validé par code de confirmation SMS (OTP).",
       "Chaque utilisateur est personnellement et exclusivement responsable du maintien de la confidentialité de ses identifiants de connexion et de son mot de passe. Toute action réalisée depuis un compte authentifié est réputée avoir été effectuée par le titulaire du compte.",
       "L'utilisateur s'engage à fournir des informations véridiques, exactes et tenues à jour au moment de son inscription et de la publication de ses annonces."
     ]
@@ -75,7 +75,7 @@ export const CGU_SECTIONS: CguSection[] = [
       "- La validité juridique des titres fonciers, droits coutumiers, litiges successoraux ou autorisations de construire relatifs aux biens immobiliers ;",
       "- La solvabilité financière, la bonne foi, la compétence ou l'honnêteté des acheteurs, vendeurs, locataires, bailleurs, candidats ou employeurs ;",
       "- Les vols, dégradations, escroqueries, litiges financiers ou défauts de livraison survenant dans le cadre de transactions de particulier à particulier ou avec des professionnels.",
-      "5.4. Recommandations impératives de sécurité pour les utilisateurs gabonais :",
+      "5.4. Recommandations impératives de sécurité pour tous les utilisateurs :",
       "Il est expressément recommandé à tout utilisateur :",
       "a) De toujours organiser les rencontres physiques en plein jour, dans des lieux publics sécurisés, très fréquentés et surveillés (gares routières principales, centres commerciaux, carrefours centraux, à proximité d'établissements administratifs ou commissariats) ;",
       "b) De ne JAMAIS verser d'argent d'avance (acompte, frais de transport, arrhes de réservation, frais de visite de logement ou de terrain) via Mobile Money avant d'avoir vu et inspecté en personne le bien, le logement ou le véhicule et vérifié l'identité du propriétaire ;",

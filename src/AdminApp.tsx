@@ -23,6 +23,8 @@ import { mergeAdViewCounts } from './utils/viewCounters';
 import { AppAlertModal, AlertModalConfig } from './components/AppAlertModal';
 import { BizboosterLogo } from './components/BizboosterLogo';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { GlobalLoadingBar } from './components/ui/GlobalLoadingBar';
+import { withGlobalLoading } from './utils/loadingManager';
 
 type AdminStatus = 'loading' | 'signedOut' | 'denied' | 'admin';
 
@@ -213,7 +215,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'approveAd'
       );
-      await approveAdCallable({ adId });
+      await withGlobalLoading(approveAdCallable({ adId }), "Approbation de l'annonce...");
       showAlert("Annonce approuvée avec succès !", 'success');
     } catch (e: any) {
       console.error(e);
@@ -227,7 +229,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'rejectAd'
       );
-      await rejectAdCallable({ adId, reason });
+      await withGlobalLoading(rejectAdCallable({ adId, reason }), "Rejet de l'annonce...");
       showAlert("Annonce rejetée avec succès.", 'success');
     } catch (e: any) {
       console.error(e);
@@ -242,7 +244,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'suspendAd'
       );
-      await suspendAdCallable({ adId, reason });
+      await withGlobalLoading(suspendAdCallable({ adId, reason }), "Suspension de l'annonce...");
       showAlert("Annonce suspendue (remise en modération).", 'success');
     } catch (e: any) {
       console.error(e);
@@ -257,7 +259,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'rejectExtension'
       );
-      await rejectExtCallable({ adId, reason });
+      await withGlobalLoading(rejectExtCallable({ adId, reason }), "Refus de la prolongation...");
       showAlert("Demande de prolongation refusée.", 'success');
     } catch (e: any) {
       console.error(e);
@@ -286,10 +288,13 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'deleteAd'
       );
-      await deleteAdCallable({
-        adId,
-        reason: reportId ? 'Annonce frauduleuse' : 'Suppression modération',
-      });
+      await withGlobalLoading(
+        deleteAdCallable({
+          adId,
+          reason: reportId ? 'Annonce frauduleuse' : 'Suppression modération',
+        }),
+        "Suppression de l'annonce..."
+      );
       showAlert('Annonce supprimée avec succès.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -308,7 +313,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'setExemption'
       );
-      await setExemptionCallable({ userId, isExempt });
+      await withGlobalLoading(setExemptionCallable({ userId, isExempt }), "Mise à jour du statut VIP...");
       showAlert(isExempt ? 'Exonération accordée avec succès.' : 'Exonération révoquée avec succès.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -323,7 +328,10 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'approveKyc'
       );
-      await approveKycCallable({ uid: userId, idDocumentUrl: targetUser?.idDocumentUrl });
+      await withGlobalLoading(
+        approveKycCallable({ uid: userId, idDocumentUrl: targetUser?.idDocumentUrl }),
+        "Validation KYC en cours..."
+      );
       showAlert("Pièce d'identité validée avec succès.", 'success');
     } catch (e: any) {
       console.error(e);
@@ -337,7 +345,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'rejectKyc'
       );
-      await rejectKycCallable({ uid: userId, reason });
+      await withGlobalLoading(rejectKycCallable({ uid: userId, reason }), "Rejet KYC en cours...");
       showAlert("Pièce d'identité rejetée.", 'success');
     } catch (e: any) {
       console.error(e);
@@ -368,7 +376,10 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         { userId: string; subscriptionTier: string; durationDays: number },
         { success: boolean }
       >(functions, 'setSubscription');
-      await setSubscriptionCallable({ userId, subscriptionTier: tier, durationDays: 30 });
+      await withGlobalLoading(
+        setSubscriptionCallable({ userId, subscriptionTier: tier, durationDays: 30 }),
+        "Application de l'abonnement..."
+      );
       showAlert(`Forfait ${tier} appliqué avec succès.`, 'success');
     } catch (e: any) {
       console.error(e);
@@ -391,7 +402,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'adjustBoosters'
       );
-      await adjustBoostersCallable({ userId, delta });
+      await withGlobalLoading(adjustBoostersCallable({ userId, delta }), "Ajustement des boosters...");
       showAlert('Solde de boosters ajusté.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -430,7 +441,10 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'setRole'
       );
-      await setRoleCallable({ targetUid: userId, role: 'SUPER_ADMIN' });
+      await withGlobalLoading(
+        setRoleCallable({ targetUid: userId, role: 'SUPER_ADMIN' }),
+        "Mise à jour du rôle..."
+      );
       showAlert(`Le modérateur "${targetUser.name || targetUser.contactPhone}" a été promu Super Administrateur avec succès.`, 'success', 'Promotion Réussie');
     } catch (e: any) {
       console.error(e);
@@ -445,7 +459,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'resolveReport'
       );
-      await resolveReportCallable({ reportId, note: notes });
+      await withGlobalLoading(resolveReportCallable({ reportId, note: notes }), "Résolution du signalement...");
       showAlert('Signalement résolu avec succès.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -459,7 +473,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'dismissReport'
       );
-      await dismissReportCallable({ reportId, note: notes });
+      await withGlobalLoading(dismissReportCallable({ reportId, note: notes }), "Classement du signalement...");
       showAlert('Signalement classé sans suite.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -485,7 +499,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         functions,
         'banUser'
       );
-      await banCallable({ targetUserId, reason });
+      await withGlobalLoading(banCallable({ targetUserId, reason }), "Blocage de l'utilisateur...");
       showAlert('Utilisateur bloqué définitivement et annonces suspendues.', 'success');
     } catch (e: any) {
       console.error(e);
@@ -624,6 +638,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       onReset={handleSwitchToFrontend}
     >
       <div className="min-h-screen bg-slate-100">
+        <GlobalLoadingBar />
         {adminListenerError && (
           <div className="bg-red-600 text-white px-4 py-2.5 text-xs font-bold flex items-center justify-between gap-3">
             <span>{adminListenerError}</span>

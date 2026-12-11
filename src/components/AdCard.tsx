@@ -20,6 +20,7 @@ import {
   getAdTransactionBadge,
   formatEventDate,
   isJobAd,
+  isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
@@ -50,6 +51,7 @@ const AdCardComponent: React.FC<AdCardProps> = ({
 
   const isNecrologie = ad.mainCategory === 'NECROLOGIE';
   const isAvisRecherche = ad.mainCategory === 'AVIS_DE_RECHERCHE';
+  const isBuildingJob = isBuildingSectorJobAd(ad);
   const isEvenement = ad.mainCategory === 'EVENEMENTS' && !!ad.eventData;
 
   const hasPhotos = Boolean(ad.images?.length);
@@ -191,6 +193,10 @@ const AdCardComponent: React.FC<AdCardProps> = ({
             ) : isAvisRecherche ? (
               <span className="text-sm font-black text-rose-700 uppercase tracking-wide">
                 Personne / Bien recherché
+              </span>
+            ) : isBuildingJob ? (
+              <span className="text-xs font-extrabold text-slate-600 uppercase tracking-wide">
+                Secteur du bâtiment
               </span>
             ) : (
               <div className="flex items-baseline gap-1">

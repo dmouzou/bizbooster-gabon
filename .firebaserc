@@ -8,6 +8,9 @@
         "frontend": [
           "bizbooster-gabon"
         ],
+        "dev": [
+          "bizbooster-gabon-e08ff"
+        ],
         "admin": [
           "bizbooster-admin"
         ]

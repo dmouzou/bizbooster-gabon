@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Copy, Check, Share2, Smartphone } from 'lucide-react';
 import { Ad } from '../types';
-import { formatAdPrice } from '../utils/formatters';
+import { formatAdPrice, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { getCategoryLabel } from '../data/categoriesData';
 
@@ -22,8 +22,9 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/?ad=${ad.id}` : '';
-  const shareTitle = `${ad.title} • ${formatAdPrice(ad)}`;
-  const shareText = `Découvrez cette annonce sur BIZBOOSTER GABON : "${ad.title}" (${formatAdPrice(ad)})${ad.location?.city ? ' à ' + ad.location.city : ''}.`;
+  const formattedPrice = isBuildingSectorJobAd(ad) ? '' : formatAdPrice(ad);
+  const shareTitle = formattedPrice ? `${ad.title} • ${formattedPrice}` : ad.title;
+  const shareText = `Découvrez cette annonce sur BIZBOOSTER GABON : "${ad.title}"${formattedPrice ? ` (${formattedPrice})` : ''}${ad.location?.city ? ' à ' + ad.location.city : ''}.`;
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -148,7 +149,9 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
                 {getCategoryLabel(ad.mainCategory)}
               </span>
               <h4 className="font-extrabold text-xs text-slate-900 truncate mt-1">{ad.title}</h4>
-              <p className="text-sm font-black text-slate-900">{formatAdPrice(ad)}</p>
+              {!isBuildingSectorJobAd(ad) && (
+                <p className="text-sm font-black text-slate-900">{formatAdPrice(ad)}</p>
+              )}
             </div>
           </div>
 

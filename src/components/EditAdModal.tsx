@@ -62,6 +62,8 @@ import { trackDownloadRequest } from '../services/platformMetrics';
 import { toE164 } from '../utils/phone';
 import { EventDateTimePicker } from './EventDateTimePicker';
 import { validateEventSchedule } from '../utils/eventValidation';
+import { isBuildingSectorJobAd } from '../utils/formatters';
+import { withGlobalLoading } from '../utils/loadingManager';
 
 interface EditAdModalProps {
   isOpen: boolean;
@@ -299,17 +301,19 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     try {
       setUploadingImage(true);
       setErrorMsg(null);
-      const { blob, mimeType } = await compressImageForUpload(file);
-      const cleanName = file.name.replace(/\.[^/.]+$/, '');
-      const ext = mimeType === 'image/webp' ? 'webp' : 'jpg';
-      const storagePath = `ads/${auth.currentUser.uid}/${Date.now()}_${cleanName}.${ext}`;
-      const storageRef = ref(storage, storagePath);
-      await uploadBytes(storageRef, blob, {
-        contentType: mimeType,
-        cacheControl: 'public,max-age=31536000,immutable',
-      });
-      const downloadUrl = await getDownloadURL(storageRef);
-      setImages((prev) => [...prev, downloadUrl]);
+      await withGlobalLoading(async () => {
+        const { blob, mimeType } = await compressImageForUpload(file);
+        const cleanName = file.name.replace(/\.[^/.]+$/, '');
+        const ext = mimeType === 'image/webp' ? 'webp' : 'jpg';
+        const storagePath = `ads/${auth.currentUser!.uid}/${Date.now()}_${cleanName}.${ext}`;
+        const storageRef = ref(storage, storagePath);
+        await uploadBytes(storageRef, blob, {
+          contentType: mimeType,
+          cacheControl: 'public,max-age=31536000,immutable',
+        });
+        const downloadUrl = await getDownloadURL(storageRef);
+        setImages((prev) => [...prev, downloadUrl]);
+      }, 'Téléversement de la photo...');
     } catch (err: any) {
       console.error('Image upload failed:', err);
       setErrorMsg('Échec du téléversement de l\'image. Veuillez réessayer.');
@@ -337,18 +341,20 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     }
     try {
       setErrorMsg(null);
-      const sanitizedFilename = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storagePath = `cvs/${auth.currentUser.uid}/${Date.now()}_${sanitizedFilename}`;
-      const storageRef = ref(storage, storagePath);
-      await uploadBytes(storageRef, file, {
-        contentType: file.type || 'application/pdf',
-        cacheControl: 'private,max-age=3600',
-      });
-      const downloadUrl = await getDownloadURL(storageRef);
-      setCvUrl(downloadUrl);
-      setCvFileName(sanitizedFilename);
-      setCvFileType(ext);
-      setCvFileSize(file.size);
+      await withGlobalLoading(async () => {
+        const sanitizedFilename = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const storagePath = `cvs/${auth.currentUser!.uid}/${Date.now()}_${sanitizedFilename}`;
+        const storageRef = ref(storage, storagePath);
+        await uploadBytes(storageRef, file, {
+          contentType: file.type || 'application/pdf',
+          cacheControl: 'private,max-age=3600',
+        });
+        const downloadUrl = await getDownloadURL(storageRef);
+        setCvUrl(downloadUrl);
+        setCvFileName(sanitizedFilename);
+        setCvFileType(ext);
+        setCvFileSize(file.size);
+      }, 'Téléversement du document...');
     } catch (err) {
       console.error('CV upload error:', err);
       setErrorMsg('Échec du téléversement du document CV. Veuillez vérifier votre connexion et réessayer.');
@@ -381,7 +387,8 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     const isSalarySeeker =
       isDemandeurEmploi || (mainCategory === 'EMPLOI' && jobKind === 'DEMANDE_EMPLOI');
 
-    if (mainCategory === 'NECROLOGIE' || mainCategory === 'AVIS_DE_RECHERCHE') {
+    const isBuildingJob = isBuildingSectorJobAd({ mainCategory, domesticJobType });
+    if (mainCategory === 'NECROLOGIE' || mainCategory === 'AVIS_DE_RECHERCHE' || isBuildingJob) {
       numPrice = 0;
     } else if (mainCategory === 'EVENEMENTS') {
       // Prix d'entrée facultatif : 0 = entrée libre
@@ -440,7 +447,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       title: title.trim(),
       description: description.trim(),
       price: numPrice,
-      priceMax: !isSalarySeeker && (mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && priceMax && Number(priceMax) > numPrice ? Number(priceMax) : undefined,
+      priceMax: !isBuildingJob && !isSalarySeeker && (mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS') && priceMax && Number(priceMax) > numPrice ? Number(priceMax) : undefined,
       priceUnit,
       mainCategory,
       transactionType:
@@ -1524,6 +1531,14 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
             {mainCategory !== 'NECROLOGIE' && mainCategory !== 'AVIS_DE_RECHERCHE' && (
               <div className="space-y-2">
                 {(() => {
+                  const isBuildingJob = isBuildingSectorJobAd({ mainCategory, domesticJobType });
+                  if (isBuildingJob) {
+                    return (
+                      <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
+                        Pour les métiers du secteur du bâtiment ({domesticJobType}), aucun prix ni salaire n'est affiché sur l'annonce.
+                      </div>
+                    );
+                  }
                   const isJob = mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS';
                   const isSeeker = (mainCategory === 'EMPLOI' && jobKind === 'DEMANDE_EMPLOI') ||
                     (mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory === "Demandeur d'emploi");

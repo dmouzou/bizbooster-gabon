@@ -1,7 +1,7 @@
 import React from 'react';
 import { RefreshCw, Clock, Eye, AlertCircle, PlusCircle, Calendar, ShieldCheck, Edit3 } from 'lucide-react';
 import { Ad } from '../types';
-import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
+import { formatFCFA, formatRemainingTime, getAdTransactionBadge, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { getCategoryLabel } from '../data/categoriesData';
 import { showToast } from './ui/Toast';
@@ -106,9 +106,11 @@ export const MyAdsManager: React.FC<MyAdsManagerProps> = ({
                     >
                       {ad.title}
                     </h4>
-                    <p className="text-sm font-black text-emerald-700 mt-0.5">
-                      {formatFCFA(ad.price)}
-                    </p>
+                    {!isBuildingSectorJobAd(ad) && (
+                      <p className="text-sm font-black text-emerald-700 mt-0.5">
+                        {formatFCFA(ad.price)}
+                      </p>
+                    )}
                     <p className="text-[10px] text-slate-500 truncate mt-0.5">
                       {ad.location ? `${ad.location.city} (${ad.location.neighborhood})` : 'Gabon'} • {ad.viewsCount || 0} vue{(ad.viewsCount || 0) > 1 ? 's' : ''}
                     </p>

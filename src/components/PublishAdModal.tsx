@@ -32,6 +32,8 @@ import {
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { compressImageForUpload } from '../utils/imageCompressor';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
+import { isBuildingSectorJobAd } from '../utils/formatters';
+import { withGlobalLoading } from '../utils/loadingManager';
 import { validateEventSchedule } from '../utils/eventValidation';
 import { getAdIllustration } from '../utils/adIllustrations';
 import { CguModal } from './CguModal';
@@ -777,13 +779,17 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
     // Étape 4 -> Étape 5
     if (step === 4) {
-      if (mainCategory === 'EVENEMENTS') {
+      const isBuildingJob = isBuildingSectorJobAd({ mainCategory, domesticJobType });
+      if (isBuildingJob) {
+        setPrice(0);
+        setPriceMax('');
+      } else if (mainCategory === 'EVENEMENTS') {
         if (price === '' || Number.isNaN(Number(price)) || Number(price) < 0) {
           setPrice(0);
         }
       }
 
-      if (mainCategory !== 'NECROLOGIE' && mainCategory !== 'AVIS_DE_RECHERCHE' && mainCategory !== 'EVENEMENTS') {
+      if (!isBuildingJob && mainCategory !== 'NECROLOGIE' && mainCategory !== 'AVIS_DE_RECHERCHE' && mainCategory !== 'EVENEMENTS') {
         if (price === '' || price === null || price === undefined || String(price).trim() === '') {
           setMediaError(
             mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS'
@@ -826,32 +832,34 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
       if (hasPendingMedia) {
         setIsSubmitting(true);
         try {
-          const uploadedPhotos: PhotoMediaItem[] = [];
-          for (let i = 0; i < photos.length; i++) {
-            const item = photos[i];
-            if (item.file) {
-              setUploadProgressText(`Téléversement sécurisé de la photo ${i + 1}/${photos.length}...`);
-              const uploadedUrl = await uploadAdImage(item.file);
-              uploadedPhotos.push({ id: item.id, url: uploadedUrl, name: item.name, size: item.size });
-            } else {
-              uploadedPhotos.push(item);
+          await withGlobalLoading(async () => {
+            const uploadedPhotos: PhotoMediaItem[] = [];
+            for (let i = 0; i < photos.length; i++) {
+              const item = photos[i];
+              if (item.file) {
+                setUploadProgressText(`Téléversement sécurisé de la photo ${i + 1}/${photos.length}...`);
+                const uploadedUrl = await uploadAdImage(item.file);
+                uploadedPhotos.push({ id: item.id, url: uploadedUrl, name: item.name, size: item.size });
+              } else {
+                uploadedPhotos.push(item);
+              }
             }
-          }
-          setPhotos(uploadedPhotos);
+            setPhotos(uploadedPhotos);
 
-          if (hasVideo && videoFile) {
-            setUploadProgressText('Téléversement de la vidéo descriptive...');
-            const uploadedVideoUrl = await uploadRawFile(videoFile, 'videos');
-            setVideoPreviewUrl(uploadedVideoUrl);
-            setVideoFile(null);
-          }
+            if (hasVideo && videoFile) {
+              setUploadProgressText('Téléversement de la vidéo descriptive...');
+              const uploadedVideoUrl = await uploadRawFile(videoFile, 'videos');
+              setVideoPreviewUrl(uploadedVideoUrl);
+              setVideoFile(null);
+            }
 
-          if (cvFile) {
-            setUploadProgressText('Téléversement sécurisé de votre CV...');
-            const uploadedCvUrl = await uploadRawFile(cvFile, 'cvs');
-            setCvDataUrl(uploadedCvUrl);
-            setCvFile(null);
-          }
+            if (cvFile) {
+              setUploadProgressText('Téléversement sécurisé de votre CV...');
+              const uploadedCvUrl = await uploadRawFile(cvFile, 'cvs');
+              setCvDataUrl(uploadedCvUrl);
+              setCvFile(null);
+            }
+          }, 'Téléversement des médias...');
         } catch (uploadErr: any) {
           console.error('Erreur pré-téléversement médias:', uploadErr);
           setMediaError(
@@ -1248,6 +1256,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               transactionType={transactionType}
               propertyType={propertyType}
               vehicleCategory={vehicleCategory}
+              domesticJobType={domesticJobType}
               price={price}
               onPriceChange={setPrice}
               isJobSeeker={isJobSeeker}
@@ -1290,6 +1299,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               isBoostFeatured={isBoostFeatured}
               isVipEligible={isVipEligible}
               isJobSeeker={isJobSeeker}
+              domesticJobType={domesticJobType}
               illustrationUrl={getAdIllustration({
                 mainCategory,
                 propertyType,

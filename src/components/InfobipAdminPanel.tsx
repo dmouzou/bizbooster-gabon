@@ -1,0 +1,743 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  ShieldAlert,
+  ShieldCheck,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
+  Lock,
+  Save,
+  FlaskConical,
+  Send,
+  Eye,
+  EyeOff,
+  Wand2,
+  Loader2,
+  X,
+} from 'lucide-react';
+import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
+import { auth } from '../services/firebase';
+import {
+  getInfobipAdminConfig,
+  saveInfobipAdminConfig,
+  setupInfobip2faResources,
+  testInfobipOtpSend,
+  InfobipAdminConfig,
+  SaveInfobipAdminConfigParams,
+  TestInfobipOtpResponse,
+} from '../services/infobipAuth';
+import { COUNTRIES, SupportedCountry } from '../utils/phone';
+import { showToast } from './ui/Toast';
+
+interface InfobipAdminPanelProps {
+  isSuper: boolean;
+  onShowAlert?: (message: string, type?: 'success' | 'error' | 'info', title?: string) => void;
+}
+
+export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, onShowAlert }) => {
+  const [config, setConfig] = useState<InfobipAdminConfig>({
+    baseUrl: '',
+    maskedApiKey: '',
+    hasApiKey: false,
+    applicationId: '',
+    messageId: '',
+    senderId: '',
+    ncNeeded: false,
+    pinLength: 6,
+    isLive: true,
+    updatedAt: null,
+    updatedBy: null,
+    version: 1,
+  });
+
+  const [inputBaseUrl, setInputBaseUrl] = useState('');
+  const [inputApiKey, setInputApiKey] = useState('');
+  const [inputApplicationId, setInputApplicationId] = useState('');
+  const [inputMessageId, setInputMessageId] = useState('');
+  const [inputSenderId, setInputSenderId] = useState('');
+  const [ncNeeded, setNcNeeded] = useState(false);
+  const [pinLength, setPinLength] = useState<number>(6);
+  const [isLive, setIsLive] = useState(true);
+
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isSettingUp, setIsSettingUp] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [showApiKey, setShowApiKey] = useState(false);
+
+  // Tests en direct (SMS uniquement)
+  const [testCountry, setTestCountry] = useState<SupportedCountry>('GA');
+  const [testPhone, setTestPhone] = useState('');
+  const [isTesting, setIsTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    success: boolean;
+    message: string;
+    details?: TestInfobipOtpResponse;
+  } | null>(null);
+
+  const [reauthModal, setReauthModal] = useState<{
+    isOpen: boolean;
+    password: string;
+    error: string | null;
+    loading: boolean;
+    pendingPayload: SaveInfobipAdminConfigParams | null;
+  }>({
+    isOpen: false,
+    password: '',
+    error: null,
+    loading: false,
+    pendingPayload: null,
+  });
+
+  const loadConfig = useCallback(async () => {
+    if (!isSuper) return;
+    setIsLoading(true);
+    try {
+      const data = await getInfobipAdminConfig();
+      setConfig(data);
+      setInputBaseUrl(data.baseUrl || '');
+      setInputApplicationId(data.applicationId || '');
+      setInputMessageId(data.messageId || '');
+      setInputSenderId(data.senderId || '');
+      setNcNeeded(Boolean(data.ncNeeded));
+      setPinLength(data.pinLength === 4 ? 4 : 6);
+      setIsLive(data.isLive ?? true);
+      setInputApiKey('');
+    } catch (err: any) {
+      console.warn('Erreur chargement configuration Infobip:', err);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [isSuper]);
+
+  useEffect(() => {
+    loadConfig();
+  }, [loadConfig]);
+
+  const executeSaveConfig = async (payload: SaveInfobipAdminConfigParams) => {
+    setIsSaving(true);
+    setSaveSuccess(null);
+
+    try {
+      await saveInfobipAdminConfig(payload);
+      setSaveSuccess('Configuration Infobip 2FA enregistrée avec succès.');
+      setTimeout(() => setSaveSuccess(null), 5000);
+      await loadConfig();
+    } catch (err: any) {
+      const msg = err?.message || "Erreur inconnue lors de l'enregistrement.";
+      if (msg.includes('reauth-required') || err?.code === 'failed-precondition') {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: null,
+          loading: false,
+          pendingPayload: payload,
+        });
+        return;
+      }
+      if (onShowAlert) {
+        onShowAlert(`Erreur: ${msg}`, 'error', 'Configuration Infobip');
+      } else {
+        showToast(`Erreur: ${msg}`, 'error');
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuper) {
+      if (onShowAlert) {
+        onShowAlert('Accès réservé exclusivement au Super Administrateur.', 'error', 'Accès Refusé');
+      }
+      return;
+    }
+
+    const payload: SaveInfobipAdminConfigParams = {
+      senderId: inputSenderId.trim(),
+      ncNeeded,
+      pinLength,
+      isLive,
+    };
+
+    if (inputBaseUrl.trim()) payload.baseUrl = inputBaseUrl.trim();
+    if (inputApiKey.trim() && !inputApiKey.includes('••')) payload.apiKey = inputApiKey.trim();
+    if (inputApplicationId.trim()) payload.applicationId = inputApplicationId.trim();
+    if (inputMessageId.trim()) payload.messageId = inputMessageId.trim();
+
+    await executeSaveConfig(payload);
+  };
+
+  const handleReauthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!auth.currentUser) {
+      setReauthModal((prev) => ({
+        ...prev,
+        error: 'Session expirée. Veuillez vous reconnecter.',
+      }));
+      return;
+    }
+    const email = auth.currentUser.email;
+    if (!email) {
+      setReauthModal((prev) => ({
+        ...prev,
+        error: 'Compte email introuvable pour la ré-authentification.',
+      }));
+      return;
+    }
+    setReauthModal((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const cred = EmailAuthProvider.credential(email, reauthModal.password);
+      await reauthenticateWithCredential(auth.currentUser, cred);
+      await auth.currentUser.getIdToken(true);
+      const pending = reauthModal.pendingPayload;
+      setReauthModal({
+        isOpen: false,
+        password: '',
+        error: null,
+        loading: false,
+        pendingPayload: null,
+      });
+      if (pending) {
+        await executeSaveConfig(pending);
+      }
+    } catch (err: any) {
+      setReauthModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message?.includes('wrong-password') || err?.code === 'auth/invalid-credential'
+          ? 'Mot de passe incorrect.'
+          : err?.message || 'Échec de la ré-authentification.',
+      }));
+    }
+  };
+
+  const handleAutoSetup2fa = async () => {
+    if (!isSuper) return;
+    setIsSettingUp(true);
+    setSaveSuccess(null);
+
+    try {
+      const res = await setupInfobip2faResources({ pinLength });
+      setInputApplicationId(res.applicationId);
+      setInputMessageId(res.messageId);
+      setSaveSuccess(res.message);
+      await loadConfig();
+    } catch (err: any) {
+      const msg = err?.message || "Impossible d'initialiser l'application 2FA Infobip.";
+      if (onShowAlert) {
+        onShowAlert(msg, 'error', 'Initialisation Infobip 2FA');
+      } else {
+        showToast(msg, 'error');
+      }
+    } finally {
+      setIsSettingUp(false);
+    }
+  };
+
+  const handleTestOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!testPhone.trim()) return;
+
+    setIsTesting(true);
+    setTestResult(null);
+
+    try {
+      const res = await testInfobipOtpSend({
+        testPhone: testPhone.trim(),
+        country: testCountry,
+      });
+      setTestResult({
+        success: Boolean(res.success),
+        message: res.message || (res.success ? 'SMS OTP de test envoyé !' : 'Échec de l’envoi du SMS.'),
+        details: res,
+      });
+    } catch (err: any) {
+      setTestResult({
+        success: false,
+        message: err?.message || "Échec de l'envoi du SMS de test.",
+      });
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const isConfigured = Boolean(
+    config.baseUrl && (config.hasApiKey || inputApiKey) && config.applicationId && config.messageId
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* 1. Header & Statut Général */}
+      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-4">
+        <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-sm">
+                Vérification OTP SMS (7 pays)
+              </span>
+              {isConfigured ? (
+                <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
+                  Infobip 2FA Actif (SMS uniquement)
+                </span>
+              ) : (
+                <span className="bg-amber-100 text-amber-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-amber-300 flex items-center gap-1">
+                  À configurer
+                </span>
+              )}
+              <span className="bg-slate-100 text-slate-700 text-[10px] font-black px-2 py-0.5 rounded-full">
+                {isLive ? 'Mode Production' : 'Mode Maintenance'}
+              </span>
+              <span className="bg-indigo-50 text-indigo-700 text-[10px] font-extrabold px-2 py-0.5 rounded-full border border-indigo-200">
+                Super Admin Uniquement
+              </span>
+            </div>
+            <h2 className="text-xl sm:text-2xl font-black text-slate-900 mt-2">
+              Passerelle SMS Infobip 2FA
+            </h2>
+            <p className="text-xs text-slate-500 mt-1">
+              Authentification par SMS uniquement (WhatsApp désactivé) pour le Gabon (+241 : Airtel Gabon & Moov Africa Gabon) et les 6 autres pays autorisés.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 self-stretch sm:self-auto">
+            <button
+              type="button"
+              onClick={loadConfig}
+              disabled={isLoading}
+              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+              <span>{isLoading ? 'Chargement...' : 'Actualiser'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Alerte Livraison Opérateurs Gabon */}
+        <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 text-xs text-amber-900 space-y-1.5">
+          <div className="flex items-center gap-2 font-black text-amber-950">
+            <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>Vérification Opérateurs Gabon (Airtel Gabon & Moov Africa Gabon)</span>
+          </div>
+          <p className="text-[11px] text-amber-800 leading-relaxed">
+            La couverture générale ou un test en mode essai (numéro pré-validé) ne garantit pas la livraison en production. Testez impérativement la réception réelle d'un SMS sur une ligne <strong>Airtel Gabon (+241 74/76/77)</strong> ET une ligne <strong>Moov Africa Gabon (+241 60/62/65/66)</strong> avant validation finale.
+          </p>
+        </div>
+      </div>
+
+      {/* 2. Formulaire des clés secrètes Infobip */}
+      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
+        <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+          <div className="flex items-center gap-2">
+            <Lock className="w-5 h-5 text-indigo-600" />
+            <h3 className="font-extrabold text-slate-900 text-base">Identifiants API Infobip 2FA (Serveur uniquement)</h3>
+          </div>
+          {config.updatedAt && (
+            <span className="text-[10px] text-slate-400 font-medium">
+              Dernière mise à jour : {new Date(config.updatedAt).toLocaleString('fr-FR')} (v{config.version})
+            </span>
+          )}
+        </div>
+
+        {saveSuccess && (
+          <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs p-3.5 rounded-xl flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{saveSuccess}</span>
+          </div>
+        )}
+
+        <form onSubmit={handleSave} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Base URL */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Infobip Base URL (assignée au compte)
+              </label>
+              <input
+                type="url"
+                value={inputBaseUrl}
+                onChange={(e) => setInputBaseUrl(e.target.value)}
+                placeholder="https://xxxx.api.infobip.com"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              />
+              <span className="text-[10px] text-slate-400">
+                Copiez exactement la Base URL affichée dans votre portail Infobip (HTTPS, sans slash final).
+              </span>
+            </div>
+
+            {/* API Key */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  Infobip API Key (Privée)
+                </label>
+                {config.hasApiKey && (
+                  <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                    Clé enregistrée ({config.maskedApiKey})
+                  </span>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  type={showApiKey ? 'text' : 'password'}
+                  value={inputApiKey}
+                  onChange={(e) => setInputApiKey(e.target.value)}
+                  placeholder={
+                    config.hasApiKey
+                      ? '•••••••••••••••••••••••••••••••• (Laisser vide pour conserver)'
+                      : 'Entrez votre clé API Infobip'
+                  }
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-3.5 pr-10 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey(!showApiKey)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                Jamais renvoyée en clair au navigateur ni exposée dans le bundle client.
+              </span>
+            </div>
+
+            {/* 2FA Application ID */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                2FA Application ID
+              </label>
+              <input
+                type="text"
+                value={inputApplicationId}
+                onChange={(e) => setInputApplicationId(e.target.value)}
+                placeholder="Ex: 0933F3BC087D2A617AC6DCB2EF5B8A61"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              />
+              <span className="text-[10px] text-slate-400">
+                Créée une seule fois via le portail Infobip ou le bouton ci-dessous.
+              </span>
+            </div>
+
+            {/* 2FA Message ID */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                2FA Message Template ID
+              </label>
+              <input
+                type="text"
+                value={inputMessageId}
+                onChange={(e) => setInputMessageId(e.target.value)}
+                placeholder="Ex: 16A8B5FE2BCD6CA716A2D780CB3F3390"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              />
+              <span className="text-[10px] text-slate-400">
+                Modèle SMS contenant le placeholder <code>{'{{pin}}'}</code>.
+              </span>
+            </div>
+          </div>
+
+          {/* Sender ID optionnel, Longueur PIN, Number Lookup & Mode Live */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Sender ID / Expéditeur (Optionnel)
+              </label>
+              <input
+                type="text"
+                value={inputSenderId}
+                onChange={(e) => setInputSenderId(e.target.value)}
+                placeholder="Laisser vide sauf exigence opérateur (ex: ServiceSMS)"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              />
+              <span className="text-[10px] text-slate-400">
+                Envoyé comme champ <code>from</code> uniquement si renseigné et approuvé dans Infobip.
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Longueur du code PIN configuré dans le modèle
+              </label>
+              <select
+                value={pinLength}
+                onChange={(e) => setPinLength(Number(e.target.value) === 4 ? 4 : 6)}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              >
+                <option value={6}>6 chiffres (Recommandé)</option>
+                <option value={4}>4 chiffres</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+              <div className="space-y-0.5 pr-3">
+                <span className="text-xs font-bold text-slate-800">Number Lookup préalable (ncNeeded)</span>
+                <p className="text-[11px] text-slate-500">
+                  Laisser désactivé si le produit Number Lookup n'est pas actif sur votre compte Infobip (évite <code>MESSAGE_NOT_SENT</code>).
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={ncNeeded}
+                  onChange={(e) => setNcNeeded(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200">
+              <div className="space-y-0.5 pr-3">
+                <span className="text-xs font-bold text-slate-800">Service SMS actif (Production)</span>
+                <p className="text-[11px] text-slate-500">
+                  Désactiver pour suspendre temporairement l'envoi de codes OTP SMS.
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={isLive}
+                  onChange={(e) => setIsLive(e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+          </div>
+
+          <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={handleAutoSetup2fa}
+              disabled={isSettingUp || isSaving || (!config.baseUrl && !inputBaseUrl) || (!config.hasApiKey && !inputApiKey)}
+              className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 font-bold text-xs rounded-xl border border-slate-300 transition-all flex items-center gap-2 cursor-pointer"
+            >
+              {isSettingUp ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4 text-indigo-600" />}
+              <span>{isSettingUp ? 'Création en cours...' : 'Générer Application & Modèle SMS via API'}</span>
+            </button>
+
+            <button
+              type="submit"
+              disabled={isSaving || isSettingUp}
+              className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-extrabold text-xs rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
+            >
+              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              <span>{isSaving ? 'Enregistrement...' : 'Enregistrer la configuration Infobip'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* 3. Section Test en direct (SMS uniquement) */}
+      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-4">
+        <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
+          <FlaskConical className="w-5 h-5 text-indigo-600" />
+          <div>
+            <h3 className="font-extrabold text-slate-900 text-base">Test en Direct de l'Acheminement SMS Infobip</h3>
+            <p className="text-xs text-slate-500">
+              Testez l'envoi d'un SMS OTP réel vers Airtel Gabon, Moov Africa Gabon ou l'un des pays autorisés.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleTestOtp} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Pays cible
+              </label>
+              <select
+                value={testCountry}
+                onChange={(e) => {
+                  setTestCountry(e.target.value as SupportedCountry);
+                  setTestPhone('');
+                }}
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+              >
+                {(Object.keys(COUNTRIES) as SupportedCountry[]).map((c) => (
+                  <option key={c} value={c}>
+                    {COUNTRIES[c].flag} {COUNTRIES[c].name} ({COUNTRIES[c].dialCode})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="sm:col-span-2 space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Numéro {COUNTRIES[testCountry].name} de test (SMS uniquement)
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                  <span className="text-[11px] font-bold text-slate-500">
+                    {COUNTRIES[testCountry].dialCode}
+                  </span>
+                </div>
+                <input
+                  type="tel"
+                  value={testPhone}
+                  onChange={(e) => setTestPhone(e.target.value)}
+                  placeholder={COUNTRIES[testCountry].placeholder}
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-16 pr-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={isTesting || !testPhone.trim()}
+              className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
+            >
+              {isTesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+              <span>{isTesting ? 'Envoi SMS en cours...' : 'Envoyer un SMS OTP de test'}</span>
+            </button>
+          </div>
+
+          {testResult && (
+            <div
+              className={`p-4 rounded-xl border text-xs space-y-1 ${
+                testResult.success
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-red-50 border-red-300 text-red-900'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-black">
+                {testResult.success ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                )}
+                <span>{testResult.message}</span>
+              </div>
+              {testResult.details && (
+                <div className="text-[11px] text-slate-700 pt-1 font-mono flex flex-wrap gap-x-2">
+                  <span>Destinataire masqué : {testResult.details.maskedTo}</span> |
+                  <span>Opérateur : {testResult.details.operator}</span> |
+                  <span>Statut SMS : {testResult.details.status}</span>
+                  {testResult.details.ncStatus && (
+                    <>| <span>ncStatus : {testResult.details.ncStatus}</span></>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </form>
+      </div>
+
+      {/* 4. Rappel d'architecture & Sécurité */}
+      <div className="bg-slate-900 text-white rounded-3xl p-6 sm:p-8 space-y-4">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="w-5 h-5 text-emerald-400" />
+          <h3 className="font-extrabold text-sm uppercase tracking-wider text-slate-200">
+            Architecture de Sécurité Infobip 2FA
+          </h3>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-300 leading-relaxed">
+          <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/80 space-y-1.5">
+            <span className="font-black text-white text-xs block">1. Secret Manager</span>
+            <p className="text-[11px] text-slate-400">
+              Les secrets <code>INFOBIP_BASE_URL</code>, <code>INFOBIP_API_KEY</code>, <code>INFOBIP_2FA_APPLICATION_ID</code> et <code>INFOBIP_2FA_MESSAGE_ID</code> restent strictement côté serveur.
+            </p>
+          </div>
+          <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/80 space-y-1.5">
+            <span className="font-black text-white text-xs block">2. Challenge Opaque</span>
+            <p className="text-[11px] text-slate-400">
+              Le navigateur ne reçoit qu'un <code>challengeId</code> aléatoire stocké dans <code>phone_otp_challenges</code>, jamais le <code>pinId</code> fournisseur ni le code OTP.
+            </p>
+          </div>
+          <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/80 space-y-1.5">
+            <span className="font-black text-white text-xs block">3. Firebase Custom Token</span>
+            <p className="text-[11px] text-slate-400">
+              Après vérification atomique côté serveur via Infobip, Firebase Admin génère un Custom Token garantissant l'accès sécurisé à Firestore.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Modal de ré-authentification Super Admin (session > 10 min) */}
+      {reauthModal.isOpen && (
+        <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="bg-indigo-700 text-white p-5 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Lock className="w-5 h-5" />
+                <h3 className="font-extrabold text-base">Confirmation de sécurité requise</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  setReauthModal({
+                    isOpen: false,
+                    password: '',
+                    error: null,
+                    loading: false,
+                    pendingPayload: null,
+                  })
+                }
+                className="p-1 rounded-lg hover:bg-white/10 text-white cursor-pointer"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleReauthSubmit} className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Votre connexion Super Administrateur date de plus de 10 minutes. Saisissez votre mot de passe pour confirmer la modification de la configuration Infobip.
+              </p>
+              {reauthModal.error && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 font-semibold">
+                  {reauthModal.error}
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
+                  Mot de passe Super Admin
+                </label>
+                <input
+                  type="password"
+                  value={reauthModal.password}
+                  onChange={(e) =>
+                    setReauthModal((prev) => ({ ...prev, password: e.target.value }))
+                  }
+                  placeholder="••••••••"
+                  required
+                  autoFocus
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReauthModal({
+                      isOpen: false,
+                      password: '',
+                      error: null,
+                      loading: false,
+                      pendingPayload: null,
+                    })
+                  }
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={reauthModal.loading || !reauthModal.password}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-md cursor-pointer flex items-center gap-1.5"
+                >
+                  {reauthModal.loading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{reauthModal.loading ? 'Vérification...' : 'Valider et enregistrer'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

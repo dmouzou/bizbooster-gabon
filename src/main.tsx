@@ -1,13 +1,16 @@
+import {redirectFromDefaultFirebaseDomains} from './utils/domainRedirect.ts';
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import {initWebVitals} from './services/vitals.ts';
 
-initWebVitals();
+if (!redirectFromDefaultFirebaseDomains()) {
+  initWebVitals();
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+}

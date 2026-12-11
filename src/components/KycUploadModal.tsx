@@ -14,6 +14,7 @@ import { doc, updateDoc } from 'firebase/firestore';
 import { storage, db } from '../services/firebase';
 import { UserProfile } from '../types';
 import { compressImageForUpload } from '../utils/imageCompressor';
+import { withGlobalLoading } from '../utils/loadingManager';
 
 interface KycUploadModalProps {
   isOpen: boolean;
@@ -89,37 +90,39 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
     setErrorMsg(null);
 
     try {
-      let finalUrl = currentUser.idDocumentUrl;
+      await withGlobalLoading(async () => {
+        let finalUrl = currentUser.idDocumentUrl;
 
-      if (selectedFile) {
-        const { blob, mimeType } = await compressImageForUpload(selectedFile, 1600, 0.88);
-        const ext =
-          mimeType === 'image/webp'
-            ? 'webp'
-            : mimeType === 'application/pdf'
-            ? 'pdf'
-            : 'jpg';
-        const randomId =
-          typeof crypto !== 'undefined' && crypto.randomUUID
-            ? crypto.randomUUID()
-            : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-        const storagePath = `kyc/${currentUser.id}/${randomId}.${ext}`;
-        const storageRef = ref(storage, storagePath);
-        await uploadBytes(storageRef, blob, {
-          contentType: mimeType,
-          cacheControl: 'private, max-age=3600',
+        if (selectedFile) {
+          const { blob, mimeType } = await compressImageForUpload(selectedFile, 1600, 0.88);
+          const ext =
+            mimeType === 'image/webp'
+              ? 'webp'
+              : mimeType === 'image/pdf'
+              ? 'pdf'
+              : 'jpg';
+          const randomId =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          const storagePath = `kyc/${currentUser.id}/${randomId}.${ext}`;
+          const storageRef = ref(storage, storagePath);
+          await uploadBytes(storageRef, blob, {
+            contentType: mimeType,
+            cacheControl: 'private, max-age=3600',
+          });
+          finalUrl = await getDownloadURL(storageRef);
+        }
+
+        const nowIso = new Date().toISOString();
+        await updateDoc(doc(db, 'users', currentUser.id), {
+          idDocumentUrl: finalUrl,
+          idDocumentType: docType,
+          idVerificationStatus: 'PENDING',
+          idSubmittedAt: nowIso,
+          idRejectionReason: null,
         });
-        finalUrl = await getDownloadURL(storageRef);
-      }
-
-      const nowIso = new Date().toISOString();
-      await updateDoc(doc(db, 'users', currentUser.id), {
-        idDocumentUrl: finalUrl,
-        idDocumentType: docType,
-        idVerificationStatus: 'PENDING',
-        idSubmittedAt: nowIso,
-        idRejectionReason: null,
-      });
+      }, 'Envoi de votre justificatif...');
 
       setSuccessMsg('Votre pièce d’identité a bien été transmise ! Elle sera examinée par notre équipe.');
       if (onSuccess) onSuccess();

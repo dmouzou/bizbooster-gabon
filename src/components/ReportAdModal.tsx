@@ -3,6 +3,7 @@ import { X, AlertTriangle, ShieldAlert, CheckCircle2, RefreshCw } from 'lucide-r
 import { httpsCallable } from 'firebase/functions';
 import { auth, functions } from '../services/firebase';
 import { Ad } from '../types';
+import { withGlobalLoading } from '../utils/loadingManager';
 
 interface ReportAdModalProps {
   isOpen: boolean;
@@ -68,12 +69,15 @@ export const ReportAdModal: React.FC<ReportAdModalProps> = ({
         { success: boolean; reportId: string }
       >(functions, 'reportAd');
 
-      await reportAdCallable({
-        adId: ad.id,
-        reason,
-        details: details.trim(),
-        reporterPhone: reporterPhone.trim() || auth.currentUser.phoneNumber || '',
-      });
+      await withGlobalLoading(
+        reportAdCallable({
+          adId: ad.id,
+          reason,
+          details: details.trim(),
+          reporterPhone: reporterPhone.trim() || auth.currentUser.phoneNumber || '',
+        }),
+        'Envoi du signalement...'
+      );
 
       setSubmitted(true);
       if (onReportSubmitted) onReportSubmitted();

@@ -1,6 +1,7 @@
 import { httpsCallable } from 'firebase/functions';
 import { functions } from './firebase';
 import { PaymentOperator } from '../types';
+import { withGlobalLoading } from '../utils/loadingManager';
 
 export interface QuoteLine {
   label: string;
@@ -59,7 +60,7 @@ export async function previewQuote(params: PreviewQuoteParams): Promise<PreviewQ
     functions,
     'previewQuote'
   );
-  const response = await callable(params);
+  const response = await withGlobalLoading(callable(params), 'Calcul du tarif...');
   return response.data;
 }
 
@@ -71,7 +72,7 @@ export async function initiateSingPay(params: SingPayInitiateParams): Promise<Si
     functions,
     'initiateSingPayPayment'
   );
-  const response = await callable(params);
+  const response = await withGlobalLoading(callable(params), 'Initialisation du paiement...');
   return response.data;
 }
 
@@ -101,6 +102,6 @@ export async function attachAdPayment(params: {
     { adId: string; paymentReference: string },
     { success: boolean; adId: string; status: string }
   >(functions, 'attachAdPayment');
-  const response = await callable(params);
+  const response = await withGlobalLoading(callable(params), 'Validation du paiement...');
   return response.data;
 }
