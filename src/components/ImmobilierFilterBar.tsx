@@ -102,6 +102,7 @@ export const ImmobilierFilterBar: React.FC<ImmobilierFilterBarProps> = (props) =
         {/* Transaction Type Segmented Toggle: VENTE vs LOCATION (Crucial prompt requirement) */}
         <div className="flex items-center bg-emerald-900/90 p-1 rounded-xl border border-emerald-700/80 self-stretch sm:self-auto">
           <button
+            type="button"
             onClick={() => onChangeTransaction('ALL')}
             className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'ALL'
@@ -113,6 +114,7 @@ export const ImmobilierFilterBar: React.FC<ImmobilierFilterBarProps> = (props) =
             Tous
           </button>
           <button
+            type="button"
             onClick={() => onChangeTransaction('VENTE')}
             className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'VENTE'
@@ -125,6 +127,7 @@ export const ImmobilierFilterBar: React.FC<ImmobilierFilterBarProps> = (props) =
             À VENDRE (Achat)
           </button>
           <button
+            type="button"
             onClick={() => onChangeTransaction('LOCATION')}
             className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'LOCATION'
@@ -268,6 +271,7 @@ export const ImmobilierFilterBar: React.FC<ImmobilierFilterBarProps> = (props) =
 
             {hasActiveFilters && (
               <button
+                type="button"
                 onClick={onResetFilters}
                 className="bg-emerald-800 hover:bg-emerald-700 text-emerald-200 hover:text-white px-2.5 py-2 rounded-xl text-xs flex items-center gap-1 transition-colors shrink-0"
                 title="Réinitialiser les filtres"

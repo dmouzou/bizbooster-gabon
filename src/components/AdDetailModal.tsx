@@ -654,6 +654,8 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
                     ? 'Airtel Money'
                     : ad.paymentMethod === 'MOOV_MONEY'
                     ? 'Moov Money'
+                    : ad.paymentMethod === 'VISA_MASTERCARD'
+                    ? 'Visa / Mastercard'
                     : 'Mobile Money';
                   return (
                     <p className="text-slate-700 text-xs sm:text-sm flex items-center gap-1.5">

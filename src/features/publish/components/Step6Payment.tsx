@@ -3,8 +3,11 @@ import {
   ShieldCheck,
   CreditCard,
   CheckCircle2,
-  AlertTriangle,
   Lock,
+  Sparkles,
+  Camera,
+  Video,
+  Clock,
 } from 'lucide-react';
 import { MobilePaymentSimulator } from '../../../components/MobilePaymentSimulator';
 import { PaymentOperator } from '../../../types';
@@ -94,41 +97,88 @@ export const Step6Payment: React.FC<Step6PaymentProps> = ({
     );
   }
 
-  // Cas 2: Paiement Mobile (Airtel Money / Moov Money)
+  // Cas 2: Paiement unifié (Airtel Money / Moov Money / Carte Visa & Mastercard)
   return (
     <div className="space-y-4 animate-in fade-in">
-      {/* Notice explicative USSD PIN */}
-      <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 flex items-start gap-3">
-        <Lock className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
-        <div className="text-xs">
-          <p className="font-extrabold text-blue-950">
-            Paiement sécurisé par notification Push USSD
+      {/* Récapitulatif de la commande intégré pleine largeur */}
+      <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full">
+              <CreditCard className="w-3 h-3" />
+              Étape finale • Règlement
+            </span>
+            {requiresSubscription && (
+              <span className="inline-flex items-center gap-1 bg-amber-100 text-amber-900 text-[10px] font-black uppercase px-2 py-0.5 rounded-full">
+                <Sparkles className="w-3 h-3" />
+                Forfait {selectedTierToBuy}
+              </span>
+            )}
+          </div>
+          <p className="text-xs font-extrabold text-slate-900 truncate">
+            {itemDescription}
           </p>
-          <p className="text-blue-800 mt-0.5 leading-relaxed">
-            Vous pouvez payer avec n'importe quel numéro Mobile Money du Gabon (Airtel ou Moov), même différent de votre compte. Vous recevrez une demande push sur votre téléphone pour confirmer avec votre code secret PIN.
-          </p>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+            <span className="inline-flex items-center gap-1 bg-white border border-slate-200 px-2 py-0.5 rounded-lg font-semibold">
+              <Clock className="w-3 h-3 text-slate-400" />
+              {durationDays} jours
+            </span>
+            <span className="inline-flex items-center gap-1 bg-white border border-slate-200 px-2 py-0.5 rounded-lg font-semibold">
+              <Camera className="w-3 h-3 text-slate-400" />
+              {photoCount} photo{photoCount > 1 ? 's' : ''}
+            </span>
+            {hasVideo && (
+              <span className="inline-flex items-center gap-1 bg-white border border-slate-200 px-2 py-0.5 rounded-lg font-semibold">
+                <Video className="w-3 h-3 text-slate-400" />
+                Vidéo incluse
+              </span>
+            )}
+            {isBoostFeatured && (
+              <span className="inline-flex items-center gap-1 bg-amber-50 border border-amber-200 text-amber-800 px-2 py-0.5 rounded-lg font-bold">
+                <Sparkles className="w-3 h-3 text-amber-600" />
+                Boost en tête de liste
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="sm:text-right shrink-0 border-t sm:border-t-0 pt-2.5 sm:pt-0 border-slate-200">
+          <span className="block text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            Montant total
+          </span>
+          <span className="text-lg sm:text-xl font-black text-emerald-700">
+            {formatFCFA(totalBillCalculated)}
+          </span>
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl border border-slate-200 p-2 sm:p-4 shadow-xs">
-        <MobilePaymentSimulator
-          productId="AD_PUBLISH"
-          metadata={{
-            adId: preGeneratedAdId,
-            durationDays,
-            photoCount,
-            hasVideo,
-            withBoost: isBoostFeatured,
-            requiresSubscription,
-            selectedTierToBuy,
-          }}
-          amount={totalBillCalculated}
-          itemDescription={itemDescription}
-          onSuccess={onPaymentSuccess}
-          onCancel={onCancel}
-          onPaymentPendingChange={onPaymentPendingChange}
-          initialPhone={initialPhone || ''}
-        />
+      {/* Conteneur de paiement pleine largeur sans double-bordure */}
+      <MobilePaymentSimulator
+        embedded
+        productId="AD_PUBLISH"
+        metadata={{
+          adId: preGeneratedAdId,
+          durationDays,
+          photoCount,
+          hasVideo,
+          withBoost: isBoostFeatured,
+          requiresSubscription,
+          selectedTierToBuy,
+        }}
+        amount={totalBillCalculated}
+        itemDescription={itemDescription}
+        onSuccess={onPaymentSuccess}
+        onCancel={onCancel}
+        onPaymentPendingChange={onPaymentPendingChange}
+        initialPhone={initialPhone || ''}
+      />
+
+      {/* Note de sécurité multi-opérateurs */}
+      <div className="flex items-center justify-center gap-2 text-[11px] text-slate-500 px-2 text-center">
+        <Lock className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+        <span>
+          Paiement chiffré : Airtel Money, Moov Money (Push USSD) et Carte Visa / Mastercard (3D-Secure).
+        </span>
       </div>
     </div>
   );

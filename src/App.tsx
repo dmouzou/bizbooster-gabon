@@ -81,12 +81,14 @@ const EditAdModal = lazyWithRetry(() => import('./components/EditAdModal').then(
 const UserDashboard = lazyWithRetry(() => import('./components/UserDashboard').then((m) => ({ default: m.UserDashboard })));
 const PhoneAuthModal = lazyWithRetry(() => import('./components/PhoneAuthModal').then((m) => ({ default: m.PhoneAuthModal })));
 const UiKitchenSink = lazyWithRetry(() => import('./components/ui/UiKitchenSink').then((m) => ({ default: m.UiKitchenSink })));
+const ComingSoonPage = lazyWithRetry(() => import('./components/ComingSoonPage').then((m) => ({ default: m.ComingSoonPage })));
 import { isAdOwner } from './utils/formatters';
 import { normalizeJobSeekerSalary } from './utils/formatters';
 import { sortAdsPersonalized, sortAdsRecent, sortAdsByPriceAsc, sortAdsByPriceDesc, recordCategoryInterest } from './utils/personalization';
 import { GABON_PROVINCES } from './data/gabonLocations';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from './utils/vipCorner';
-import { AVIS_RECHERCHE_CATEGORIES, AUTRES_EMPLOIS_SUBCATEGORIES, EVENT_TYPES } from './data/categoriesData';
+import { AVIS_RECHERCHE_CATEGORIES, AUTRES_EMPLOIS_SUBCATEGORIES, BRIC_A_BRAC_CATEGORIES, EVENT_TYPES, MAIN_CATEGORY_LABELS } from './data/categoriesData';
+import { filterCatalogAds, getSearchSuggestions, getZeroResultsFallbackSuggestions } from './utils/catalogSearchAndFilters';
 import {
   Ad,
   JobAdKind,
@@ -108,79 +110,11 @@ import { collection, query, where, onSnapshot, doc, getDoc, setDoc, updateDoc, d
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
 import { isTestAd, isPublicCatalogAd, isEventPast, sanitizeAdForCreation, validateEventSchedule, getVisibleFavoriteIds } from './utils/ads';
+import { isTestingBypassHost, resolveComingSoonFlag, shouldShowComingSoonPage } from './utils/comingSoon';
 import { resolveAdViewsCount } from './utils/viewCounters';
 import { markNotificationAsSeenLocally, rejectionNotifId } from './services/notificationService';
   // S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
 const AdminApp = lazyWithRetry(() => import('./AdminApp'));
-
-function normalizeSearchText(str: string): string {
-  return (str || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
-}
-
-const CATEGORY_NAMES_MAP: Record<string, string> = {
-  IMMOBILIER: 'immobilier logement habitat villa maison appartement studio terrain parcelle bureau entrepot vente location',
-  MATERIEL_ROULANT: 'materiel roulant vehicule voiture moto camion engin btp bateau pirogue automobile vente location',
-  BRIC_A_BRAC: 'bric a brac equipement occasion electronique smartphone electromenager informatique meubles decoration mode vetement bricolage',
-  EMPLOI: 'emploi emplois domestiques metiers de maison batiment macon plombier carreleur peintre electricien menuisier soudeur charpentier couvreur platrier chantier nounou garde bebe cuisinier gardien jardinier femme de menage repassage chauffeur particulier travail',
-  COURS_A_DOMICILE: 'cours a domicile soutien scolaire repetiteur tuteur enseignant mathematiques physique chimie francais anglais philosophie informatique',
-  NECROLOGIE: 'necrologie avis d obseques deces hommage disparition veillee mortuaire enterrement inhumation funerailles eglise cimetiere',
-  AVIS_DE_RECHERCHE: 'avis de recherche alerte disparition personne disparue objet egare animal perdu document officiel titre foncier temoin recherche recompense signalement urgence',
-  AUTRES_EMPLOIS: 'autres emplois offre d emploi demandeur d emploi stage alternance freelance prestations interim travail recrutement cv curriculum vitae',
-  EVENEMENTS: 'evenements evenement mariage soiree anniversaire gala ceremonie concert spectacle bapteme communion conference seminaire fete reception salle billet entree'
-};
-
-function doesAdMatchSearchQuery(ad: Ad, rawQuery: string): boolean {
-  const query = normalizeSearchText(rawQuery.trim());
-  if (!query) return true;
-
-  const tokens = query.split(/\s+/).filter(Boolean);
-  const categoryKeywords = CATEGORY_NAMES_MAP[ad.mainCategory] || '';
-  const fields: string[] = [
-    ad.title,
-    ad.description,
-    ad.mainCategory,
-    categoryKeywords,
-    ad.contactName,
-    ad.location?.province || '',
-    ad.location?.city || '',
-    ad.location?.neighborhood || '',
-    ad.transactionType || '',
-    ad.propertyType || '',
-    ad.vehicleData?.category || '',
-    ad.vehicleData?.brand || '',
-    ad.vehicleData?.model || '',
-    ad.domesticJobType || '',
-    ad.bricCategory || '',
-    ad.tutoringData?.subject || '',
-    ad.tutoringData?.level || '',
-    ad.tutoringData?.kind || '',
-    ad.necrologieData?.ministry || '',
-    ad.necrologieData?.deceasedName || '',
-    ad.necrologieData?.ceremonyLocation || '',
-    ad.necrologieData?.ceremonyDate || '',
-    ad.necrologieData?.funeralProgram || '',
-    ad.avisRechercheData?.category || '',
-    ad.avisRechercheData?.targetName || '',
-    ad.avisRechercheData?.lastSeenLocation || '',
-    ad.avisRechercheData?.lastSeenDate || '',
-    ad.avisRechercheData?.contactEmergency || '',
-    ad.autresEmploisData?.subCategory || '',
-    ad.autresEmploisData?.profession || '',
-    ad.autresEmploisData?.contractType || '',
-    ad.eventData?.eventType || '',
-    ad.eventData?.venue || '',
-    ad.eventData?.organizer || '',
-    ad.eventData?.eventDate || '',
-    ad.cvFileName || '',
-    ad.cvFileType || ''
-  ];
-
-  const fullText = normalizeSearchText(fields.join(' '));
-  return tokens.every((token) => fullText.includes(token));
-}
 
 interface PublicAppProps {
   currentUser: UserProfile | null;
@@ -188,6 +122,7 @@ interface PublicAppProps {
   authReady: boolean;
   profileError: string | null;
   setProfileError: React.Dispatch<React.SetStateAction<string | null>>;
+  showTestAds: boolean;
   onSwitchToAdmin?: () => void;
 }
 
@@ -316,6 +251,7 @@ function PublicApp({
   authReady,
   profileError,
   setProfileError,
+  showTestAds,
   onSwitchToAdmin,
 }: PublicAppProps) {
   const [postLoginIntent, setPostLoginIntent] = useState<'PUBLISH' | 'DASHBOARD' | null>(null);
@@ -412,41 +348,7 @@ function PublicApp({
     };
   }, [currentUser?.id]);
 
-  // Point 3: Test ads visibility state (synced with Firestore public_config and localStorage, defaults to OFF/false)
-  const [showTestAds, setShowTestAds] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('bizbooster_show_test_ads');
-      if (saved !== null) return saved === 'true';
-    } catch {}
-    return false;
-  });
-
-  useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'settings', 'public_config'),
-      (snap) => {
-        // Document ou champ absent = OFF (même règle que le panneau admin), jamais de repli sur un localStorage périmé.
-        const value = snap.exists() && snap.data()?.showTestAds === true;
-        setShowTestAds(value);
-        try {
-          localStorage.setItem('bizbooster_show_test_ads', String(value));
-        } catch {}
-      },
-      (err) => console.warn('public_config listener error:', err)
-    );
-
-    const handleLocalToggle = (e: any) => {
-      if (typeof e?.detail?.showTestAds === 'boolean') {
-        setShowTestAds(e.detail.showTestAds);
-      }
-    };
-    window.addEventListener('bizbooster_test_ads_toggled', handleLocalToggle);
-
-    return () => {
-      unsub();
-      window.removeEventListener('bizbooster_test_ads_toggled', handleLocalToggle);
-    };
-  }, []);
+  // showTestAds is managed in App() via settings/public_config so Coming Soon and public_config share one listener.
 
   // Local views overrides for instant UI updates & non-duplicated views tracking
   const [localViewOverrides, setLocalViewOverrides] = useState<Record<string, number>>({});
@@ -561,6 +463,8 @@ function PublicApp({
   const [showTopSearchBar, setShowTopSearchBar] = useState(true);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const topSearchInputRef = useRef<HTMLInputElement>(null);
+  const searchResultsHeaderRef = useRef<HTMLDivElement>(null);
+  const prevSearchWasEmptyRef = useRef(true);
   const [isFavoritesOnly, setIsFavoritesOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
 
@@ -579,12 +483,17 @@ function PublicApp({
   const [vehicleProvince, setVehicleProvince] = useState('');
   const [vehicleCity, setVehicleCity] = useState('');
 
-  // Localisation générique pour Bric-à-Brac / Avis / Autres Emplois / Événements (U9)
+  // Bric-à-Brac & Localisation générique (Bric-à-Brac / Avis / Autres Emplois / Événements)
+  const [bricCategory, setBricCategory] = useState<string>('ALL');
   const [extraProvince, setExtraProvince] = useState('');
   const [extraCity, setExtraCity] = useState('');
 
-  // Global transaction filter when in 'ALL'
+  // Global transaction, location & price range filters
   const [globalTransaction, setGlobalTransaction] = useState<TransactionType | 'ALL'>('ALL');
+  const [globalProvince, setGlobalProvince] = useState('');
+  const [globalCity, setGlobalCity] = useState('');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
 
   // Cours à domicile specific filters (Point 9)
   const [tutoringKind, setTutoringKind] = useState<TutoringAdKind | 'ALL'>('ALL');
@@ -1057,214 +966,77 @@ function PublicApp({
   type CatalogSortOption = 'RECOMMENDED' | 'RECENT' | 'PRICE_ASC' | 'PRICE_DESC' | 'POPULAR';
   const [feedSortMode, setFeedSortMode] = useState<CatalogSortOption>('RECOMMENDED');
 
+  // Suggestions rapides de la barre de recherche (toutes rubriques confondues)
+  const searchSuggestions = useMemo(
+    () =>
+      getSearchSuggestions(ads, searchQuery, {
+        showTestAds,
+        maxAds: 5,
+        maxCategories: 4,
+      }),
+    [ads, searchQuery, showTestAds, personalizationTick]
+  );
+
+  // Suggestions « Voir plutôt » (annonces boostées et comptes VIP à égalité) si 0 résultat
+  const zeroResultsSuggestions = useMemo(
+    () =>
+      getZeroResultsFallbackSuggestions(ads, {
+        activeCategory,
+        showTestAds,
+        limit: 8,
+      }),
+    [ads, activeCategory, showTestAds, personalizationTick]
+  );
+
   // Public Catalog Filtering engine (ONLY ACTIVE AND NON-EXPIRED APPROVED ADS)
   const filteredAds = useMemo(() => {
     const now = Date.now();
-    const list = ads.filter((ad) => {
-      if (!isPublicCatalogAd(ad, showTestAds, now)) {
-        return false;
+    const list = filterCatalogAds(
+      ads,
+      {
+        activeCategory,
+        searchQuery,
+        isVipCornerActive,
+        isFavoritesOnly,
+        globalTransaction,
+        globalProvince,
+        globalCity,
+        priceMin,
+        priceMax,
+        immoTransaction,
+        immoPropertyType,
+        immoProvince,
+        immoCity,
+        immoNeighborhood,
+        vehicleSubcategory,
+        vehicleBrand,
+        vehicleModel,
+        vehicleTransaction,
+        vehicleProvince,
+        vehicleCity,
+        bricCategory,
+        extraProvince,
+        extraCity,
+        emploiJobKind,
+        emploiJobType,
+        emploiProvince,
+        emploiCity,
+        tutoringKind,
+        tutoringSubject,
+        tutoringLevel,
+        tutoringProvince,
+        tutoringCity,
+        necroMinistry,
+        avisFilterCategory,
+        autresEmploisFilterSub,
+        eventFilterType,
+      },
+      {
+        showTestAds,
+        favoriteIds: activeFavoriteIds,
+        now,
       }
-
-      // Point 4: Coin VIP filter (strictly Immobilier & Matériel Roulant)
-      if (isVipCornerActive) {
-        const isEligible = isAdVipCornerEligible(ad) && (ad.mainCategory === 'IMMOBILIER' || ad.mainCategory === 'MATERIEL_ROULANT');
-        if (!isEligible) {
-          return false;
-        }
-      }
-
-      // Filtre Annonces Favorites
-      if (isFavoritesOnly && !activeFavoriteIds.includes(ad.id)) {
-        return false;
-      }
-
-      // 1. Main Category filter
-      if (activeCategory !== 'ALL' && ad.mainCategory !== activeCategory) {
-        return false;
-      }
-
-      // 2. Global search query (includes category and subcategory names - Point 1)
-      if (searchQuery.trim()) {
-        if (!doesAdMatchSearchQuery(ad, searchQuery)) {
-          return false;
-        }
-      }
-
-      // 3. Global transaction filter (if applied in 'ALL')
-      if (activeCategory === 'ALL' && globalTransaction !== 'ALL') {
-        if (globalTransaction === 'EMPLOYER') {
-          if (ad.mainCategory !== 'EMPLOI' && ad.transactionType !== 'EMPLOYER' && ad.transactionType !== 'A_EMPLOYER') {
-            return false;
-          }
-        } else {
-          if (ad.transactionType !== globalTransaction) {
-            return false;
-          }
-        }
-      }
-
-      // 4. Specific Immobilier filters (Section B-1)
-      if (activeCategory === 'IMMOBILIER') {
-        if (immoTransaction !== 'ALL' && ad.transactionType !== immoTransaction) {
-          return false;
-        }
-        if (immoProvince && ad.location?.province?.toLowerCase() !== immoProvince.toLowerCase()) {
-          return false;
-        }
-        if (immoCity && ad.location?.city?.toLowerCase() !== immoCity.toLowerCase()) {
-          return false;
-        }
-        if (immoNeighborhood && ad.location?.neighborhood?.toLowerCase() !== immoNeighborhood.toLowerCase()) {
-          return false;
-        }
-        if (immoPropertyType !== 'ALL' && ad.propertyType?.toLowerCase() !== immoPropertyType.toLowerCase()) {
-          return false;
-        }
-      }
-
-      // 5. Specific Matériel Roulant filters (Section B-2 + U9)
-      if (activeCategory === 'MATERIEL_ROULANT') {
-        if (vehicleTransaction !== 'ALL' && ad.transactionType !== vehicleTransaction) {
-          return false;
-        }
-        if (vehicleSubcategory !== 'ALL' && ad.vehicleData?.category?.toLowerCase() !== vehicleSubcategory.toLowerCase()) {
-          return false;
-        }
-        if (vehicleBrand && ad.vehicleData?.brand?.toLowerCase() !== vehicleBrand.toLowerCase()) {
-          return false;
-        }
-        if (vehicleModel && ad.vehicleData?.model?.toLowerCase() !== vehicleModel.toLowerCase()) {
-          return false;
-        }
-        if (vehicleProvince && ad.location?.province?.toLowerCase() !== vehicleProvince.toLowerCase()) {
-          return false;
-        }
-        if (vehicleCity && ad.location?.city?.toLowerCase() !== vehicleCity.toLowerCase()) {
-          return false;
-        }
-      }
-
-      // 6. Specific Cours à Domicile filters (Point 9)
-      if (activeCategory === 'COURS_A_DOMICILE') {
-        const adKind = ad.tutoringData?.kind || (ad as any).tutoringKind;
-        if (tutoringKind !== 'ALL') {
-          if (!adKind || adKind !== tutoringKind) {
-            return false;
-          }
-        }
-        const adSubject = ad.tutoringData?.subject || (ad as any).tutoringSubject;
-        if (tutoringSubject !== 'ALL') {
-          if (!adSubject) return false;
-          const normAdSub = adSubject.toLowerCase();
-          const normFilterSub = tutoringSubject.toLowerCase();
-          if (normAdSub !== normFilterSub && !normAdSub.includes(normFilterSub) && !normFilterSub.includes(normAdSub)) {
-            return false;
-          }
-        }
-        const adLevel = ad.tutoringData?.level || (ad as any).tutoringLevel;
-        if (tutoringLevel !== 'ALL' && tutoringLevel !== 'Tous niveaux') {
-          if (!adLevel) return false;
-          const normAdLevel = adLevel.toLowerCase();
-          const normFilterLevel = tutoringLevel.toLowerCase();
-          if (normAdLevel !== normFilterLevel && !normAdLevel.includes(normFilterLevel) && !normFilterLevel.includes(normAdLevel)) {
-            return false;
-          }
-        }
-        if (tutoringProvince && ad.location?.province?.toLowerCase() !== tutoringProvince.toLowerCase()) {
-          return false;
-        }
-        if (tutoringCity && ad.location?.city?.toLowerCase() !== tutoringCity.toLowerCase()) {
-          return false;
-        }
-      }
-
-      // 7. Specific Nécrologie filters (Point 1: Diffusion nationale sur tout le Gabon, pas de filtre province)
-      if (activeCategory === 'NECROLOGIE') {
-        const adMinistry = ad.necrologieData?.ministry || (ad as any).necroMinistry;
-        if (necroMinistry !== 'ALL') {
-          if (!adMinistry) return false;
-          const normAdMin = adMinistry.toLowerCase();
-          const normFilterMin = necroMinistry.toLowerCase();
-          if (normAdMin !== normFilterMin && !normAdMin.includes(normFilterMin) && !normFilterMin.includes(normAdMin)) {
-            return false;
-          }
-        }
-      }
-
-      // 8. Specific Emploi filters (Point 8: Offres vs Demandes)
-      if (activeCategory === 'EMPLOI') {
-        const isDemand = ad.jobKind === 'DEMANDE_EMPLOI' || ad.transactionType === 'CHERCHE_EMPLOI';
-        if (emploiJobKind !== 'ALL') {
-          if (emploiJobKind === 'OFFRE_EMPLOI' && isDemand) {
-            return false;
-          }
-          if (emploiJobKind === 'DEMANDE_EMPLOI' && !isDemand) {
-            return false;
-          }
-        }
-        const adJobType = ad.domesticJobType || (ad as any).jobType;
-        if (emploiJobType !== 'ALL') {
-          if (!adJobType) return false;
-          const normAdJob = adJobType.toLowerCase();
-          const normFilterJob = emploiJobType.toLowerCase();
-          if (normAdJob !== normFilterJob && !normAdJob.includes(normFilterJob) && !normFilterJob.includes(normAdJob)) {
-            return false;
-          }
-        }
-        if (emploiProvince && ad.location?.province?.toLowerCase() !== emploiProvince.toLowerCase()) {
-          return false;
-        }
-        if (emploiCity && ad.location?.city?.toLowerCase() !== emploiCity.toLowerCase()) {
-          return false;
-        }
-      }
-
-      // 9. Specific Avis de Recherche, Autres Emplois, Événements & Bric-à-Brac location filters (U9)
-      if (
-        activeCategory === 'BRIC_A_BRAC' ||
-        activeCategory === 'AVIS_DE_RECHERCHE' ||
-        activeCategory === 'AUTRES_EMPLOIS' ||
-        activeCategory === 'EVENEMENTS'
-      ) {
-        if (extraProvince && ad.location?.province?.toLowerCase() !== extraProvince.toLowerCase()) {
-          return false;
-        }
-        if (extraCity && ad.location?.city?.toLowerCase() !== extraCity.toLowerCase()) {
-          return false;
-        }
-      }
-
-      if (activeCategory === 'AVIS_DE_RECHERCHE') {
-        if (avisFilterCategory !== 'ALL') {
-          const adCat = ad.avisRechercheData?.category;
-          if (!adCat || adCat !== avisFilterCategory) {
-            return false;
-          }
-        }
-      }
-
-      // 10. Specific Autres Emplois filters (Point 2)
-      if (activeCategory === 'AUTRES_EMPLOIS') {
-        if (autresEmploisFilterSub !== 'ALL') {
-          const adSub = ad.autresEmploisData?.subCategory;
-          if (!adSub || adSub !== autresEmploisFilterSub) {
-            return false;
-          }
-        }
-      }
-
-      // 11. Specific Événements filters
-      if (activeCategory === 'EVENEMENTS') {
-        if (eventFilterType !== 'ALL') {
-          const adEventType = ad.eventData?.eventType;
-          if (!adEventType || adEventType !== eventFilterType) {
-            return false;
-          }
-        }
-      }
-
-      return true;
-    });
+    );
 
     // Requirement 5 & Point 2: Personalization, recency and dynamic sort options
     if (feedSortMode === 'RECOMMENDED') {
@@ -1289,6 +1061,10 @@ function PublicApp({
     eventFilterType,
     searchQuery,
     globalTransaction,
+    globalProvince,
+    globalCity,
+    priceMin,
+    priceMax,
     immoTransaction,
     immoProvince,
     immoCity,
@@ -1300,6 +1076,7 @@ function PublicApp({
     vehicleTransaction,
     vehicleProvince,
     vehicleCity,
+    bricCategory,
     extraProvince,
     extraCity,
     tutoringKind,
@@ -1341,8 +1118,48 @@ function PublicApp({
     if (globalTransaction !== 'ALL' && activeCategory === 'ALL') {
       chips.push({
         id: 'global-trans',
-        label: globalTransaction === 'LOCATION' ? 'À Louer' : 'À Vendre',
+        label:
+          globalTransaction === 'LOCATION'
+            ? 'À Louer'
+            : globalTransaction === 'EMPLOYER'
+            ? 'À Employer'
+            : 'À Vendre',
         onRemove: () => setGlobalTransaction('ALL'),
+      });
+    }
+
+    if (activeCategory === 'ALL') {
+      if (globalProvince) {
+        chips.push({
+          id: 'global-prov',
+          label: globalProvince,
+          onRemove: () => {
+            setGlobalProvince('');
+            setGlobalCity('');
+          },
+        });
+      }
+      if (globalCity) {
+        chips.push({
+          id: 'global-city',
+          label: globalCity,
+          onRemove: () => setGlobalCity(''),
+        });
+      }
+    }
+
+    if (priceMin.trim()) {
+      chips.push({
+        id: 'price-min',
+        label: `Min ${Number(priceMin).toLocaleString('fr-FR')} F`,
+        onRemove: () => setPriceMin(''),
+      });
+    }
+    if (priceMax.trim()) {
+      chips.push({
+        id: 'price-max',
+        label: `Max ${Number(priceMax).toLocaleString('fr-FR')} F`,
+        onRemove: () => setPriceMax(''),
       });
     }
 
@@ -1423,6 +1240,31 @@ function PublicApp({
           onRemove: () => setVehicleModel(''),
         });
       }
+      if (vehicleProvince) {
+        chips.push({
+          id: 'veh-prov',
+          label: vehicleProvince,
+          onRemove: () => {
+            setVehicleProvince('');
+            setVehicleCity('');
+          },
+        });
+      }
+      if (vehicleCity) {
+        chips.push({
+          id: 'veh-city',
+          label: vehicleCity,
+          onRemove: () => setVehicleCity(''),
+        });
+      }
+    }
+
+    if (activeCategory === 'BRIC_A_BRAC' && bricCategory !== 'ALL') {
+      chips.push({
+        id: 'bric-cat',
+        label: bricCategory,
+        onRemove: () => setBricCategory('ALL'),
+      });
     }
 
     if (activeCategory === 'EMPLOI') {
@@ -1430,7 +1272,7 @@ function PublicApp({
         chips.push({
           id: 'emp-kind',
           label: emploiJobKind === 'OFFRE_EMPLOI' ? 'Offres d\'emploi' : 'Demandeurs',
-          onRemove: () => setEmploiJobKind('ALL'),
+          onRemove: () => handleChangeEmploiJobKind('ALL'),
         });
       }
       if (emploiJobType !== 'ALL') {
@@ -1438,6 +1280,23 @@ function PublicApp({
           id: 'emp-type',
           label: emploiJobType,
           onRemove: () => setEmploiJobType('ALL'),
+        });
+      }
+      if (emploiProvince) {
+        chips.push({
+          id: 'emp-prov',
+          label: emploiProvince,
+          onRemove: () => {
+            setEmploiProvince('');
+            setEmploiCity('');
+          },
+        });
+      }
+      if (emploiCity) {
+        chips.push({
+          id: 'emp-city',
+          label: emploiCity,
+          onRemove: () => setEmploiCity(''),
         });
       }
     }
@@ -1462,6 +1321,23 @@ function PublicApp({
           id: 'tut-lvl',
           label: tutoringLevel,
           onRemove: () => setTutoringLevel('ALL'),
+        });
+      }
+      if (tutoringProvince) {
+        chips.push({
+          id: 'tut-prov',
+          label: tutoringProvince,
+          onRemove: () => {
+            setTutoringProvince('');
+            setTutoringCity('');
+          },
+        });
+      }
+      if (tutoringCity) {
+        chips.push({
+          id: 'tut-city',
+          label: tutoringCity,
+          onRemove: () => setTutoringCity(''),
         });
       }
     }
@@ -1498,11 +1374,40 @@ function PublicApp({
       });
     }
 
+    if (
+      activeCategory === 'BRIC_A_BRAC' ||
+      activeCategory === 'AVIS_DE_RECHERCHE' ||
+      activeCategory === 'AUTRES_EMPLOIS' ||
+      activeCategory === 'EVENEMENTS'
+    ) {
+      if (extraProvince) {
+        chips.push({
+          id: 'extra-prov',
+          label: extraProvince,
+          onRemove: () => {
+            setExtraProvince('');
+            setExtraCity('');
+          },
+        });
+      }
+      if (extraCity) {
+        chips.push({
+          id: 'extra-city',
+          label: extraCity,
+          onRemove: () => setExtraCity(''),
+        });
+      }
+    }
+
     return chips;
   }, [
     searchQuery,
     isVipCornerActive,
     globalTransaction,
+    globalProvince,
+    globalCity,
+    priceMin,
+    priceMax,
     activeCategory,
     immoTransaction,
     immoPropertyType,
@@ -1513,11 +1418,20 @@ function PublicApp({
     vehicleTransaction,
     vehicleBrand,
     vehicleModel,
+    vehicleProvince,
+    vehicleCity,
+    bricCategory,
+    extraProvince,
+    extraCity,
     emploiJobKind,
     emploiJobType,
+    emploiProvince,
+    emploiCity,
     tutoringKind,
     tutoringSubject,
     tutoringLevel,
+    tutoringProvince,
+    tutoringCity,
     necroMinistry,
     avisFilterCategory,
     autresEmploisFilterSub,
@@ -1526,8 +1440,13 @@ function PublicApp({
 
   const handleResetAllCategoryFilters = () => {
     setSearchQuery('');
+    prevSearchWasEmptyRef.current = true;
     setIsVipCornerActive(false);
     setGlobalTransaction('ALL');
+    setGlobalProvince('');
+    setGlobalCity('');
+    setPriceMin('');
+    setPriceMax('');
     setImmoTransaction('ALL');
     setImmoPropertyType('ALL');
     setImmoProvince('');
@@ -1539,6 +1458,7 @@ function PublicApp({
     setVehicleTransaction('ALL');
     setVehicleProvince('');
     setVehicleCity('');
+    setBricCategory('ALL');
     setExtraProvince('');
     setExtraCity('');
     setEmploiJobKind('ALL');
@@ -2033,6 +1953,8 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     setVehicleBrand('');
     setVehicleModel('');
     setVehicleTransaction('ALL');
+    setVehicleProvince('');
+    setVehicleCity('');
   };
 
   const handleResetEmploiFilters = () => {
@@ -2057,6 +1979,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
   };
 
   const handleSelectCategory = (category: MainCategory | 'ALL') => {
+    const prevGlobalTrans = globalTransaction;
     setActiveCategory(category);
     if (category !== 'ALL') {
       recordCategoryInterest(category);
@@ -2066,9 +1989,97 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     handleResetEmploiFilters();
     handleResetTutoringFilters();
     handleResetNecroFilters();
+    setBricCategory('ALL');
+    setExtraProvince('');
+    setExtraCity('');
+    setGlobalProvince('');
+    setGlobalCity('');
     setAvisFilterCategory('ALL');
     setAutresEmploisFilterSub('ALL');
     setEventFilterType('ALL');
+
+    // Synchronisation cohérente du type d'opération lors du changement de rubrique
+    if (category === 'IMMOBILIER') {
+      if (prevGlobalTrans === 'VENTE' || prevGlobalTrans === 'LOCATION') {
+        setImmoTransaction(prevGlobalTrans);
+      } else {
+        setGlobalTransaction('ALL');
+      }
+    } else if (category === 'MATERIEL_ROULANT') {
+      if (prevGlobalTrans === 'VENTE' || prevGlobalTrans === 'LOCATION') {
+        setVehicleTransaction(prevGlobalTrans);
+      } else {
+        setGlobalTransaction('ALL');
+      }
+    } else if (category === 'EMPLOI') {
+      if (prevGlobalTrans === 'EMPLOYER') {
+        setEmploiJobKind('OFFRE_EMPLOI');
+      } else {
+        setGlobalTransaction('ALL');
+      }
+    } else if (category === 'AUTRES_EMPLOIS') {
+      if (prevGlobalTrans !== 'EMPLOYER') {
+        setGlobalTransaction('ALL');
+      }
+    } else if (category !== 'ALL') {
+      setGlobalTransaction('ALL');
+    }
+  };
+
+  const handleChangeGlobalTransaction = (next: TransactionType | 'ALL') => {
+    setGlobalTransaction(next);
+    if (activeCategory === 'IMMOBILIER') {
+      setImmoTransaction(next === 'VENTE' || next === 'LOCATION' ? next : 'ALL');
+    } else if (activeCategory === 'MATERIEL_ROULANT') {
+      setVehicleTransaction(next === 'VENTE' || next === 'LOCATION' ? next : 'ALL');
+    } else if (activeCategory === 'EMPLOI') {
+      setEmploiJobKind(next === 'EMPLOYER' ? 'OFFRE_EMPLOI' : 'ALL');
+    }
+  };
+
+  const handleChangeImmoTransaction = (next: TransactionType | 'ALL') => {
+    setImmoTransaction(next);
+    setGlobalTransaction(next);
+  };
+
+  const handleChangeVehicleTransaction = (next: TransactionType | 'ALL') => {
+    setVehicleTransaction(next);
+    setGlobalTransaction(next);
+  };
+
+  const handleChangeEmploiJobKind = (next: JobAdKind | 'ALL') => {
+    setEmploiJobKind(next);
+    setGlobalTransaction(next === 'OFFRE_EMPLOI' ? 'EMPLOYER' : 'ALL');
+  };
+
+  const handleSearchQueryChange = (nextVal: string) => {
+    const isNowNonEmpty = nextVal.trim().length > 0;
+    if (prevSearchWasEmptyRef.current && isNowNonEmpty && activeCategory !== 'ALL') {
+      handleSelectCategory('ALL');
+    }
+    prevSearchWasEmptyRef.current = !isNowNonEmpty;
+    setSearchQuery(nextVal);
+  };
+
+  const scrollToCatalogResults = () => {
+    setTimeout(() => {
+      searchResultsHeaderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  const handleSubmitSearch = (submittedQuery: string) => {
+    const trimmed = submittedQuery.trim();
+    prevSearchWasEmptyRef.current = trimmed.length === 0;
+    if (trimmed.length > 0 && activeCategory !== 'ALL') {
+      handleSelectCategory('ALL');
+    }
+    setSearchQuery(submittedQuery);
+    scrollToCatalogResults();
+  };
+
+  const handleSelectSuggestionCategory = (cat: MainCategory) => {
+    handleSelectCategory(cat);
+    scrollToCatalogResults();
   };
 
   // Update user profile in Firestore (for subscriptions, ad packs, free boosts)
@@ -2186,7 +2197,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         currentTab={frontendTab}
         setCurrentTab={setFrontendTab}
         activeCategory={activeCategory}
-        setActiveCategory={setActiveCategory}
+        setActiveCategory={handleSelectCategory}
         onOpenPublishModal={handleTriggerPublish}
         onOpenPhoneAuth={() => {
           if (!authReady) {
@@ -2265,61 +2276,69 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
 
             {/* Type d'opération -> Sélecteur Coin VIP -> Barre de recherche -> Catégories (Desktop & Mobile) */}
             <div className="bg-white rounded-2xl p-3.5 sm:p-5 shadow-xs border border-slate-200 space-y-4">
-              {/* 1. Onglet Type d'opération */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div className="flex items-center gap-2 text-slate-700 text-xs font-bold">
-                  <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
-                  <span>Type d'opération :</span>
-                </div>
+              {/* 1. Onglet Type d'opération (masqué si non pertinent dans la rubrique sélectionnée) */}
+              {['ALL', 'IMMOBILIER', 'MATERIEL_ROULANT', 'EMPLOI', 'AUTRES_EMPLOIS'].includes(activeCategory) && (
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 text-slate-700 text-xs font-bold">
+                    <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
+                    <span>Type d'opération :</span>
+                  </div>
 
-                {/* Global Transaction Quick Toggle */}
-                <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setGlobalTransaction('ALL')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      globalTransaction === 'ALL'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Tout
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGlobalTransaction('VENTE')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      globalTransaction === 'VENTE'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    À Vendre
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGlobalTransaction('LOCATION')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      globalTransaction === 'LOCATION'
-                        ? 'bg-blue-600 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    À Louer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setGlobalTransaction('EMPLOYER')}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                      globalTransaction === 'EMPLOYER'
-                        ? 'bg-purple-600 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    À Employer
-                  </button>
+                  {/* Global Transaction Quick Toggle */}
+                  <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleChangeGlobalTransaction('ALL')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        globalTransaction === 'ALL'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Tout
+                    </button>
+                    {(activeCategory === 'ALL' || activeCategory === 'IMMOBILIER' || activeCategory === 'MATERIEL_ROULANT') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleChangeGlobalTransaction('VENTE')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                            globalTransaction === 'VENTE'
+                              ? 'bg-emerald-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          À Vendre
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleChangeGlobalTransaction('LOCATION')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                            globalTransaction === 'LOCATION'
+                              ? 'bg-blue-600 text-white shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          À Louer
+                        </button>
+                      </>
+                    )}
+                    {(activeCategory === 'ALL' || activeCategory === 'EMPLOI' || activeCategory === 'AUTRES_EMPLOIS') && (
+                      <button
+                        type="button"
+                        onClick={() => handleChangeGlobalTransaction('EMPLOYER')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          globalTransaction === 'EMPLOYER'
+                            ? 'bg-purple-600 text-white shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        À Employer
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* 2. Sélecteur « Toutes les annonces / Coin VIP » (entre Type d'opération et la barre de recherche) */}
               {!isFavoritesOnly && (
@@ -2336,13 +2355,17 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               <div id="catalog-search-bar" className="pt-0.5">
                 <SearchRow
                   value={searchQuery}
-                  onChange={setSearchQuery}
+                  onChange={handleSearchQueryChange}
                   onOpenFilterSheet={() => setIsFilterSheetOpen(true)}
                   hasActiveFilters={activeFilterChips.length > 0}
-                  placeholder="Rechercher une annonce (ex: Toyota, Studio, Terrain...)"
+                  placeholder="Rechercher dans tout le catalogue (ex: Toyota, Villa, Maçon...)"
                   inputRef={topSearchInputRef}
                   onFocus={() => setIsSearchFocused(true)}
                   onBlur={() => setIsSearchFocused(false)}
+                  suggestions={searchSuggestions}
+                  onSelectSuggestionAd={(ad) => handleSelectAdDetail(ad)}
+                  onSelectSuggestionCategory={handleSelectSuggestionCategory}
+                  onSubmitSearch={handleSubmitSearch}
                   className="px-0 sm:px-0"
                 />
               </div>
@@ -2413,10 +2436,13 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     selectedNeighborhood={immoNeighborhood}
                     onChangeNeighborhood={setImmoNeighborhood}
                     selectedTransaction={immoTransaction}
-                    onChangeTransaction={setImmoTransaction}
+                    onChangeTransaction={handleChangeImmoTransaction}
                     selectedPropertyType={immoPropertyType}
                     onChangePropertyType={setImmoPropertyType}
-                    onResetFilters={handleResetImmoFilters}
+                    onResetFilters={() => {
+                      handleResetImmoFilters();
+                      setGlobalTransaction('ALL');
+                    }}
                   />
                 )}
 
@@ -2430,17 +2456,73 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     selectedModel={vehicleModel}
                     onChangeModel={setVehicleModel}
                     selectedTransaction={vehicleTransaction}
-                    onChangeTransaction={setVehicleTransaction}
+                    onChangeTransaction={handleChangeVehicleTransaction}
                     selectedProvince={vehicleProvince}
                     onChangeProvince={setVehicleProvince}
                     selectedCity={vehicleCity}
                     onChangeCity={setVehicleCity}
                     onResetFilters={() => {
                       handleResetVehiclesFilters();
-                      setVehicleProvince('');
-                      setVehicleCity('');
+                      setGlobalTransaction('ALL');
                     }}
                   />
+                )}
+
+                {/* Specialized Filters: BRIC A BRAC (Sous-catégories) */}
+                {activeCategory === 'BRIC_A_BRAC' && (
+                  <div className="bg-amber-950/90 text-white rounded-2xl p-4 border border-amber-800 shadow-md space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-800/80 pb-2.5">
+                      <div className="flex items-center gap-2">
+                        <span className="p-1.5 bg-amber-600 rounded-lg text-white">
+                          <Package className="w-4 h-4" />
+                        </span>
+                        <div>
+                          <h4 className="font-black text-sm text-white">
+                            Bric-à-Brac & Équipements d'occasion
+                          </h4>
+                          <p className="text-[11px] text-amber-200">
+                            Filtrez par rayon (Électronique, Électroménager, Informatique, Meubles...)
+                          </p>
+                        </div>
+                      </div>
+                      {bricCategory !== 'ALL' && (
+                        <button
+                          type="button"
+                          onClick={() => setBricCategory('ALL')}
+                          className="text-xs font-bold text-amber-300 hover:text-white cursor-pointer"
+                        >
+                          Réinitialiser le filtre ✕
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setBricCategory('ALL')}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                          bricCategory === 'ALL'
+                            ? 'bg-amber-500 text-slate-950 shadow-xs'
+                            : 'bg-amber-900/50 hover:bg-amber-900 text-amber-100 border border-amber-800'
+                        }`}
+                      >
+                        Tous les articles
+                      </button>
+                      {BRIC_A_BRAC_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setBricCategory(cat)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                            bricCategory === cat
+                              ? 'bg-amber-500 text-slate-950 shadow-xs'
+                              : 'bg-amber-900/50 hover:bg-amber-900 text-amber-100 border border-amber-800'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
 
                 {/* Specialized Filters: COURS A DOMICILE (Point 9) */}
@@ -2481,16 +2563,19 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 {activeCategory === 'EMPLOI' && (
                   <EmploiFilterBar
                     selectedJobKind={emploiJobKind}
-                    onChangeJobKind={setEmploiJobKind}
+                    onChangeJobKind={handleChangeEmploiJobKind}
                     selectedKind={emploiJobKind}
-                    onChangeKind={setEmploiJobKind}
+                    onChangeKind={handleChangeEmploiJobKind}
                     selectedJobType={emploiJobType}
                     onChangeJobType={setEmploiJobType}
                     selectedProvince={emploiProvince}
                     onChangeProvince={setEmploiProvince}
                     selectedCity={emploiCity}
                     onChangeCity={setEmploiCity}
-                    onResetFilters={handleResetEmploiFilters}
+                    onResetFilters={() => {
+                      handleResetEmploiFilters();
+                      setGlobalTransaction('ALL');
+                    }}
                   />
                 )}
 
@@ -2715,15 +2800,106 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     )}
                   </div>
                 )}
+
+                {/* Global Location ('ALL') + Budget / Prix Min-Max (toutes catégories tarifées) */}
+                {activeCategory !== 'NECROLOGIE' && activeCategory !== 'AVIS_DE_RECHERCHE' && (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-xs flex flex-wrap items-center gap-3">
+                    {activeCategory === 'ALL' && (
+                      <>
+                        <span className="text-xs font-black text-slate-800 uppercase tracking-wider shrink-0 flex items-center gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Localisation :</span>
+                        </span>
+                        <select
+                          value={globalProvince}
+                          onChange={(e) => {
+                            setGlobalProvince(e.target.value);
+                            setGlobalCity('');
+                          }}
+                          className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+                        >
+                          <option value="">Toutes les provinces</option>
+                          {GABON_PROVINCES.map((p) => (
+                            <option key={p.code} value={p.name}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={globalCity}
+                          onChange={(e) => setGlobalCity(e.target.value)}
+                          disabled={!globalProvince}
+                          className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 disabled:opacity-50"
+                        >
+                          <option value="">Toutes les villes</option>
+                          {(GABON_PROVINCES.find((p) => p.name === globalProvince)?.cities || []).map((c) => (
+                            <option key={c.name} value={c.name}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+                      <span className="text-xs font-black text-slate-800 uppercase tracking-wider shrink-0">
+                        Budget (FCFA) :
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        inputMode="numeric"
+                        value={priceMin}
+                        onChange={(e) => setPriceMin(e.target.value)}
+                        placeholder="Prix min"
+                        aria-label="Prix minimum en FCFA"
+                        className="w-28 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+                      />
+                      <span className="text-xs text-slate-400">à</span>
+                      <input
+                        type="number"
+                        min={0}
+                        inputMode="numeric"
+                        value={priceMax}
+                        onChange={(e) => setPriceMax(e.target.value)}
+                        placeholder="Prix max"
+                        aria-label="Prix maximum en FCFA"
+                        className="w-28 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800"
+                      />
+                      {(priceMin || priceMax || (activeCategory === 'ALL' && (globalProvince || globalCity))) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPriceMin('');
+                            setPriceMax('');
+                            if (activeCategory === 'ALL') {
+                              setGlobalProvince('');
+                              setGlobalCity('');
+                            }
+                          }}
+                          className="text-xs font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer px-1"
+                        >
+                          Effacer ✕
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
 
             {/* Ads Grid Section Header */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
+            <div
+              id="catalog-results-header"
+              ref={searchResultsHeaderRef}
+              className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 scroll-mt-20"
+            >
               <div>
-                <h3 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2">
+                <h3 className="text-base sm:text-lg font-black text-slate-900 flex flex-wrap items-center gap-2">
                   <span>
-                    {isVipCornerActive
+                    {searchQuery.trim()
+                      ? `Résultats pour « ${searchQuery.trim()} »${activeCategory !== 'ALL' ? ` (${MAIN_CATEGORY_LABELS[activeCategory]})` : ''}`
+                      : isVipCornerActive
                       ? '👑 Sélection Prestige • Coin VIP Gabon'
                       : activeCategory === 'ALL'
                       ? 'Toutes les annonces en ligne'
@@ -2746,7 +2922,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                       : 'Offres & Demandes d\'Emploi'}
                   </span>
                   <span className={`${isVipCornerActive ? 'bg-amber-100 text-amber-950 border border-amber-300' : 'bg-emerald-100 text-emerald-800'} text-xs font-bold px-2 py-0.5 rounded-full`}>
-                    {filteredAds.length} active{filteredAds.length > 1 ? 's' : ''}
+                    {searchQuery.trim()
+                      ? `${filteredAds.length} résultat${filteredAds.length > 1 ? 's' : ''}`
+                      : `${filteredAds.length} active${filteredAds.length > 1 ? 's' : ''}`}
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -2801,23 +2979,15 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   </button>
                 </div>
 
-                {(searchQuery ||
+                {(activeFilterChips.length > 0 ||
                   activeCategory !== 'ALL' ||
-                  isFavoritesOnly ||
-                  immoProvince ||
-                  immoCity ||
-                  immoNeighborhood ||
-                  vehicleBrand ||
-                  globalTransaction !== 'ALL') && (
+                  isFavoritesOnly) && (
                   <button
+                    type="button"
                     onClick={() => {
-                      handleResetImmoFilters();
-                      handleResetVehiclesFilters();
-                      setSearchQuery('');
+                      handleResetAllCategoryFilters();
                       setActiveCategory('ALL');
-                      setGlobalTransaction('ALL');
                       setIsFavoritesOnly(false);
-                      setIsVipCornerActive(false);
                     }}
                     className="text-xs text-emerald-700 hover:text-emerald-800 font-bold underline cursor-pointer px-2 py-1"
                   >
@@ -2932,31 +3102,79 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 </button>
               </div>
             ) : (
-              <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
-                <div className="w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
-                  <Search className="w-6 h-6" />
+              <div className="space-y-8">
+                <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
+                  <div className="w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
+                    <Search className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h4 className="font-extrabold text-base text-slate-900">
+                      Aucune annonce ne correspond à vos filtres
+                    </h4>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Essayez d'élargir votre recherche ou de réinitialiser la province ou la ville.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleResetAllCategoryFilters();
+                      setActiveCategory('ALL');
+                      setIsFavoritesOnly(false);
+                    }}
+                    className="bg-emerald-600 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs hover:bg-emerald-700 transition-colors cursor-pointer"
+                  >
+                    Réinitialiser tous les filtres
+                  </button>
                 </div>
-                <div>
-                  <h4 className="font-extrabold text-base text-slate-900">
-                    Aucune annonce ne correspond à vos filtres
-                  </h4>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Essayez d'élargir votre recherche ou de réinitialiser la province ou la ville.
-                  </p>
-                </div>
-                <button
-                  onClick={() => {
-                    handleResetImmoFilters();
-                    handleResetVehiclesFilters();
-                    setSearchQuery('');
-                    setActiveCategory('ALL');
-                    setGlobalTransaction('ALL');
-                    setIsVipCornerActive(false);
-                  }}
-                  className="bg-emerald-600 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-xs hover:bg-emerald-700 transition-colors"
-                >
-                  Réinitialiser tous les filtres
-                </button>
+
+                {zeroResultsSuggestions.length > 0 && (
+                  <section id="catalog-voir-plutot" className="space-y-4 pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-amber-500" />
+                          <span>Voir plutôt</span>
+                        </h4>
+                        <p className="text-xs text-slate-500">
+                          Annonces mises en avant qui pourraient également vous intéresser
+                        </p>
+                      </div>
+                    </div>
+
+                    {viewMode === 'compact' ? (
+                      <div className="space-y-3 max-w-3xl mx-auto">
+                        {zeroResultsSuggestions.map((ad) => (
+                          <AdCardCompact
+                            key={ad.id}
+                            ad={ad}
+                            isFavorite={activeFavoriteIds.includes(ad.id)}
+                            onToggleFavorite={handleToggleFavorite}
+                            onSelectAd={(selected) => handleSelectAdDetail(selected)}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+                        {zeroResultsSuggestions.map((ad) => {
+                          const isOwner = isAdOwner(ad, currentUser);
+                          return (
+                            <AdCard
+                              key={ad.id}
+                              ad={ad}
+                              isOwner={isOwner}
+                              isFavorite={activeFavoriteIds.includes(ad.id)}
+                              onToggleFavorite={handleToggleFavorite}
+                              onSelectAd={(selected) => handleSelectAdDetail(selected)}
+                              onOpenExtendModal={isOwner ? () => handleTriggerExtend(ad) : undefined}
+                              onEditAd={isOwner ? () => handleTriggerEdit(ad) : undefined}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                )}
               </div>
             )}
           </div>
@@ -3019,10 +3237,6 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               <p className="text-emerald-200/80 text-xs leading-relaxed">
                 Portail gabonais de petites annonces entre particuliers et professionnels dans les 9 provinces du Gabon.
               </p>
-              <div className="inline-flex items-center gap-1.5 bg-emerald-900/70 border border-emerald-800 px-2.5 py-1 rounded-full text-[11px] font-semibold text-emerald-200">
-                <span className="w-2 h-2 rounded-full bg-amber-400" />
-                <span>Libreville • Port-Gentil • Franceville • Oyem</span>
-              </div>
             </div>
 
             {/* Categories Column */}
@@ -3233,7 +3447,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             activeCategory={activeCategory}
             resultsCount={filteredAds.length}
             immoTransaction={immoTransaction}
-            onChangeImmoTransaction={setImmoTransaction}
+            onChangeImmoTransaction={handleChangeImmoTransaction}
             immoPropertyType={immoPropertyType}
             onChangeImmoPropertyType={setImmoPropertyType}
             immoProvince={immoProvince}
@@ -3249,9 +3463,19 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             vehicleModel={vehicleModel}
             onChangeVehicleModel={setVehicleModel}
             vehicleTransaction={vehicleTransaction}
-            onChangeVehicleTransaction={setVehicleTransaction}
+            onChangeVehicleTransaction={handleChangeVehicleTransaction}
+            vehicleProvince={vehicleProvince}
+            onChangeVehicleProvince={setVehicleProvince}
+            vehicleCity={vehicleCity}
+            onChangeVehicleCity={setVehicleCity}
+            bricCategory={bricCategory}
+            onChangeBricCategory={setBricCategory}
+            extraProvince={extraProvince}
+            onChangeExtraProvince={setExtraProvince}
+            extraCity={extraCity}
+            onChangeExtraCity={setExtraCity}
             emploiJobKind={emploiJobKind}
-            onChangeEmploiJobKind={setEmploiJobKind}
+            onChangeEmploiJobKind={handleChangeEmploiJobKind}
             emploiJobType={emploiJobType}
             onChangeEmploiJobType={setEmploiJobType}
             emploiProvince={emploiProvince}
@@ -3277,7 +3501,15 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             eventFilterType={eventFilterType}
             onChangeEventFilterType={setEventFilterType}
             globalTransaction={globalTransaction}
-            onChangeGlobalTransaction={setGlobalTransaction}
+            onChangeGlobalTransaction={handleChangeGlobalTransaction}
+            globalProvince={globalProvince}
+            onChangeGlobalProvince={setGlobalProvince}
+            globalCity={globalCity}
+            onChangeGlobalCity={setGlobalCity}
+            priceMin={priceMin}
+            onChangePriceMin={setPriceMin}
+            priceMax={priceMax}
+            onChangePriceMax={setPriceMax}
             isVipCornerActive={isVipCornerActive}
             onToggleVipCorner={() => setIsVipCornerActive(!isVipCornerActive)}
             onResetAllFilters={handleResetAllCategoryFilters}
@@ -3413,6 +3645,85 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
 
 export default function App() {
   const { currentUser, setCurrentUser, authReady, profileError, setProfileError } = useUserProfile();
+  const currentHostname = typeof window !== 'undefined' ? window.location.hostname : '';
+  const isBypassHost = isTestingBypassHost(currentHostname);
+
+  // Configuration publique temps réel (settings/public_config) :
+  // - showTestAds : défaut OFF (false)
+  // - comingSoon  : défaut ON (true) sur les domaines personnalisés (ex: bizboosterstore.com) ;
+  //                 bizbooster-gabon.web.app et localhost restent toujours accessibles pour les tests.
+  const [showTestAds, setShowTestAds] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('bizbooster_show_test_ads');
+      if (saved !== null) return saved === 'true';
+    } catch {}
+    return false;
+  });
+  const [comingSoonMode, setComingSoonMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('bizbooster_coming_soon');
+      if (saved !== null) return saved === 'true';
+    } catch {}
+    return true;
+  });
+  const [publicConfigResolved, setPublicConfigResolved] = useState<boolean>(() => {
+    if (isBypassHost) return true;
+    try {
+      return localStorage.getItem('bizbooster_coming_soon') !== null;
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const fallbackTimer = setTimeout(() => {
+      setPublicConfigResolved(true);
+    }, 2500);
+
+    const unsub = onSnapshot(
+      doc(db, 'settings', 'public_config'),
+      (snap) => {
+        clearTimeout(fallbackTimer);
+        const data = snap.exists() ? snap.data() : undefined;
+        // showTestAds : absent = OFF ; comingSoon : absent = ON par défaut avant ouverture officielle
+        const testAdsVal = data?.showTestAds === true;
+        const comingSoonVal = resolveComingSoonFlag(data);
+        setShowTestAds(testAdsVal);
+        setComingSoonMode(comingSoonVal);
+        setPublicConfigResolved(true);
+        try {
+          localStorage.setItem('bizbooster_show_test_ads', String(testAdsVal));
+          localStorage.setItem('bizbooster_coming_soon', String(comingSoonVal));
+        } catch {}
+      },
+      (err) => {
+        clearTimeout(fallbackTimer);
+        console.warn('public_config listener error:', err);
+        setPublicConfigResolved(true);
+      }
+    );
+
+    const handleTestAdsToggle = (e: any) => {
+      if (typeof e?.detail?.showTestAds === 'boolean') {
+        setShowTestAds(e.detail.showTestAds);
+      }
+    };
+    const handleComingSoonToggle = (e: any) => {
+      if (typeof e?.detail?.comingSoon === 'boolean') {
+        setComingSoonMode(e.detail.comingSoon);
+      }
+    };
+    window.addEventListener('bizbooster_test_ads_toggled', handleTestAdsToggle);
+    window.addEventListener('bizbooster_coming_soon_toggled', handleComingSoonToggle);
+
+    return () => {
+      clearTimeout(fallbackTimer);
+      unsub();
+      window.removeEventListener('bizbooster_test_ads_toggled', handleTestAdsToggle);
+      window.removeEventListener('bizbooster_coming_soon_toggled', handleComingSoonToggle);
+    };
+  }, []);
+
   const [currentView, setCurrentView] = useState<'frontend' | 'admin'>(() => {
     if (typeof window !== 'undefined') {
       if (window.location.pathname.startsWith('/admin')) {
@@ -3452,6 +3763,35 @@ export default function App() {
     // Point 5: Use replaceState so /admin is NOT kept in browser history behind frontend
     window.history.replaceState(null, '', '/');
   };
+
+  if (!publicConfigResolved) {
+    return (
+      <div className="min-h-dvh bg-slate-950 flex flex-col items-center justify-center p-6 text-white">
+        <div className="animate-pulse">
+          <BizboosterLogo variant="stacked" iconSize={56} theme="dark" showTagline />
+        </div>
+      </div>
+    );
+  }
+
+  if (shouldShowComingSoonPage(comingSoonMode, currentHostname)) {
+    return (
+      <ErrorBoundary
+        fallbackTitle="Une anomalie d'affichage est survenue"
+        onReset={() => window.location.reload()}
+      >
+        <React.Suspense
+          fallback={
+            <div className="min-h-dvh bg-slate-950 flex flex-col items-center justify-center p-6 text-white">
+              <BizboosterLogo variant="stacked" iconSize={56} theme="dark" showTagline />
+            </div>
+          }
+        >
+          <ComingSoonPage />
+        </React.Suspense>
+      </ErrorBoundary>
+    );
+  }
 
   if (typeof window !== 'undefined' && window.location.pathname === '/__ui') {
     return (
@@ -3537,6 +3877,7 @@ export default function App() {
           authReady={authReady}
           profileError={profileError}
           setProfileError={setProfileError}
+          showTestAds={showTestAds}
           onSwitchToAdmin={isUserAdmin(currentUser) ? switchToAdmin : undefined}
         />
       </ErrorBoundary>

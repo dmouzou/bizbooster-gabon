@@ -64,7 +64,7 @@ import { getAdCoverImage } from '../utils/adIllustrations';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { normalizeGabonPhone, toSyntheticEmail, getAuthErrorMessage } from '../utils/phone';
 import { withGlobalLoading } from '../utils/loadingManager';
-import { pollSingPayStatus, attachAdPayment } from '../services/singpay';
+import { pollPaymentStatus, attachAdPayment } from '../services/payment';
 
 interface UserDashboardProps {
   currentUser: UserProfile;
@@ -453,7 +453,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     setIsBoostingAd(true);
     try {
       if (paymentInfo?.transactionRef) {
-        const res = await pollSingPayStatus({ reference: paymentInfo.transactionRef });
+        const res = await pollPaymentStatus({ reference: paymentInfo.transactionRef });
         if (res.status === 'NEEDS_REVIEW' || (res.status === 'SUCCESS' && res.attributed === false)) {
           showAlert(
             "Votre paiement a été reçu et est en cours de vérification par notre équipe technique (référence : " +
@@ -687,7 +687,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     if (!itemToPurchase) return;
     try {
       if (paymentInfo?.transactionRef) {
-        const res = await pollSingPayStatus({ reference: paymentInfo.transactionRef });
+        const res = await pollPaymentStatus({ reference: paymentInfo.transactionRef });
         if (res.status === 'NEEDS_REVIEW' || (res.status === 'SUCCESS' && res.attributed === false)) {
           showAlert(
             `Votre paiement (${paymentInfo.transactionRef}) est en cours de vérification manuelle par notre équipe.`,

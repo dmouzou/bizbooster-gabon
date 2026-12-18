@@ -12,7 +12,7 @@ import { MainCategory, PriceUnit, TransactionType, UserProfile } from '../../../
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from '../../../utils/vipCorner';
 import { formatFCFA, isBuildingSectorJobAd } from '../../../utils/formatters';
 import { PRICING_CONFIG } from '../../../data/categoriesData';
-import { PreviewQuoteResult } from '../../../services/singpay';
+import { PreviewQuoteResult } from '../../../services/payment';
 
 interface Step4PricingProps {
   mainCategory: MainCategory;

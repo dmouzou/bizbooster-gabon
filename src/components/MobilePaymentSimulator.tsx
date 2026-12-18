@@ -12,13 +12,20 @@ import {
   Lock,
   Clock,
   ExternalLink,
+  CreditCard,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { doc, onSnapshot, getDoc } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { PaymentOperator } from '../types';
 import { formatFCFA } from '../utils/formatters';
-import { initiateSingPay, pollSingPayStatus, QuoteLine } from '../services/singpay';
+import {
+  initiatePayment,
+  pollPaymentStatus,
+  getPaymentGatewayCapabilities,
+  PaymentGatewayId,
+  QuoteLine,
+} from '../services/payment';
 import { GABON_MOBILE_PREFIXES, detectOperator, normalizeGabonPhone } from '../utils/phone';
 
 interface MobilePaymentSimulatorProps {
@@ -35,6 +42,7 @@ interface MobilePaymentSimulatorProps {
   onCancel: () => void;
   initialPhone?: string;
   onPaymentPendingChange?: (isPending: boolean) => void;
+  embedded?: boolean;
 }
 
 export type PaymentStep =
@@ -45,15 +53,6 @@ export type PaymentStep =
   | 'FAILED'
   | 'EXPIRED';
 
-const to8Digits = (raw?: string) => {
-  if (!raw) return '';
-  const clean = normalizeGabonPhone(raw);
-  if (clean.length === 8) {
-    return `${clean.slice(0, 2)} ${clean.slice(2, 4)} ${clean.slice(4, 6)} ${clean.slice(6, 8)}`;
-  }
-  return clean;
-};
-
 export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
   amount: initialAmount = 0,
   itemDescription,
@@ -61,15 +60,27 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
   metadata,
   onSuccess,
   onCancel,
-  initialPhone,
   onPaymentPendingChange,
+  embedded = false,
 }) => {
+  const [activeGateway, setActiveGateway] = useState<PaymentGatewayId>('mypvit');
+  const [enabledOperators, setEnabledOperators] = useState<{
+    AIRTEL_MONEY: boolean;
+    MOOV_MONEY: boolean;
+    VISA_MASTERCARD: boolean;
+  }>({
+    AIRTEL_MONEY: true,
+    MOOV_MONEY: true,
+    VISA_MASTERCARD: false,
+  });
+  const [isGatewayLive, setIsGatewayLive] = useState<boolean>(true);
   const [operator, setOperator] = useState<PaymentOperator>('AIRTEL_MONEY');
-  const [mobileNumber, setMobileNumber] = useState(to8Digits(initialPhone) || '');
+  const [mobileNumber, setMobileNumber] = useState('');
   const [phoneError, setPhoneError] = useState('');
 
   const [step, setStep] = useState<PaymentStep>('FORM');
   const [transactionRef, setTransactionRef] = useState('');
+  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
   const [serverAmount, setServerAmount] = useState<number>(initialAmount);
   const [quoteLines, setQuoteLines] = useState<QuoteLine[]>([]);
   const [statusMessage, setStatusMessage] = useState('');
@@ -77,6 +88,16 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
   const [expiresAtIso, setExpiresAtIso] = useState<string | null>(null);
   const [countdown, setCountdown] = useState(180);
   const [isCheckingManual, setIsCheckingManual] = useState(false);
+
+  const airtelEnabled = enabledOperators.AIRTEL_MONEY;
+  const moovEnabled = enabledOperators.MOOV_MONEY;
+  const visaEnabled = activeGateway === 'mypvit' && enabledOperators.VISA_MASTERCARD;
+
+  const getOperatorDisplayLabel = (op: PaymentOperator) => {
+    if (op === 'AIRTEL_MONEY') return 'Airtel Money';
+    if (op === 'MOOV_MONEY') return 'Moov Money';
+    return 'Visa / Mastercard';
+  };
 
   // Clé d'idempotence unique par tentative
   const idempotencyKeyRef = useRef<string>(
@@ -115,15 +136,39 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     onPaymentPendingChange?.(step === 'WAITING' || step === 'SENDING');
   }, [step, onPaymentPendingChange]);
 
-  // Nettoyage au démontage
+  // Nettoyage au démontage + chargement des capacités de passerelle
   useEffect(() => {
+    let active = true;
+    getPaymentGatewayCapabilities()
+      .then((caps) => {
+        if (!active || !caps) return;
+        const gw = caps.defaultGateway === 'singpay' ? 'singpay' : 'mypvit';
+        const ops = {
+          AIRTEL_MONEY: caps.operators?.AIRTEL_MONEY !== false,
+          MOOV_MONEY: caps.operators?.MOOV_MONEY !== false,
+          VISA_MASTERCARD: gw === 'mypvit' && caps.operators?.VISA_MASTERCARD === true,
+        };
+        setActiveGateway(gw);
+        setEnabledOperators(ops);
+        setIsGatewayLive(caps.isLive !== false);
+        if (!ops[operatorRef.current]) {
+          if (ops.AIRTEL_MONEY) setOperator('AIRTEL_MONEY');
+          else if (ops.MOOV_MONEY) setOperator('MOOV_MONEY');
+          else if (ops.VISA_MASTERCARD) setOperator('VISA_MASTERCARD');
+        }
+      })
+      .catch(() => {
+        // Repli silencieux sur myPvit (Airtel & Moov actifs)
+      });
+
     return () => {
+      active = false;
       if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
       if (unsubscribeSnapshotRef.current) unsubscribeSnapshotRef.current();
     };
   }, []);
 
-  // Détection automatique de l'opérateur selon la saisie (Moov en standby -> reste sur Airtel)
+  // Détection automatique de l'opérateur selon la saisie
   const handlePhoneChange = (val: string) => {
     setMobileNumber(val);
     setPhoneError('');
@@ -131,8 +176,10 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     const clean = normalizeGabonPhone(val);
     if (clean.length >= 2) {
       const detected = detectOperator(clean);
-      if (detected === 'AIRTEL') {
+      if (detected === 'AIRTEL' && airtelEnabled) {
         setOperator('AIRTEL_MONEY');
+      } else if (detected === 'MOOV' && moovEnabled) {
+        setOperator('MOOV_MONEY');
       }
     }
   };
@@ -144,7 +191,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     const handleVisibilityChange = async () => {
       if (document.visibilityState === 'visible' && stepRef.current === 'WAITING' && transactionRefRef.current) {
         try {
-          const res = await pollSingPayStatus({ reference: transactionRefRef.current });
+          const res = await pollPaymentStatus({ reference: transactionRefRef.current });
           if (res.status === 'SUCCESS') {
             handleFinalSuccess(transactionRefRef.current, res.amount);
           } else if (res.status === 'FAILED') {
@@ -205,7 +252,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     // P2 : Interroger le statut final avant d'afficher EXPIRED (le paiement a pu aboutir au dernier moment)
     if (transactionRefRef.current) {
       try {
-        const res = await pollSingPayStatus({ reference: transactionRefRef.current });
+        const res = await pollPaymentStatus({ reference: transactionRefRef.current });
         if (res.status === 'SUCCESS') {
           handleFinalSuccess(transactionRefRef.current, res.amount);
           return;
@@ -246,41 +293,64 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
   // Déclencher le paiement
   const handleInitiatePayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isGatewayLive) return;
 
-    const digits = cleanDigits(mobileNumber);
-    if (!digits || digits.length !== 8) {
-      setPhoneError('Veuillez entrer un numéro de téléphone gabonais valide à 8 chiffres.');
-      return;
-    }
-
-    if (operator === 'MOOV_MONEY') {
-      setPhoneError('Le paiement Moov Money est temporairement en standby. Veuillez utiliser Airtel Money.');
-      return;
-    } else if (operator === 'AIRTEL_MONEY') {
-      const isMoov = (GABON_MOBILE_PREFIXES.MOOV as readonly string[]).some((p) => digits.startsWith(p));
-      if (isMoov) {
-        setPhoneError('Le paiement Moov Money est temporairement en standby. Veuillez saisir un numéro Airtel Money (074, 076 ou 077).');
+    let digits = '';
+    if (operator !== 'VISA_MASTERCARD') {
+      digits = cleanDigits(mobileNumber);
+      if (!digits || digits.length !== 8) {
+        setPhoneError('Veuillez entrer un numéro de téléphone gabonais valide à 8 chiffres.');
         return;
       }
-      const isAirtel = (GABON_MOBILE_PREFIXES.AIRTEL as readonly string[]).some((p) => digits.startsWith(p));
-      if (!isAirtel) {
-        setPhoneError('Préfixe Airtel Money requis : le numéro doit commencer par 074, 076 ou 077.');
-        return;
+
+      if (operator === 'MOOV_MONEY') {
+        if (!moovEnabled) {
+          setPhoneError('Le paiement Moov Money est temporairement en standby. Veuillez utiliser Airtel Money.');
+          return;
+        }
+        const isMoov = (GABON_MOBILE_PREFIXES.MOOV as readonly string[]).some((p) => digits.startsWith(p));
+        if (!isMoov) {
+          setPhoneError('Préfixe Moov Money requis : le numéro doit commencer par 060, 062, 065 ou 066.');
+          return;
+        }
+      } else if (operator === 'AIRTEL_MONEY') {
+        if (!airtelEnabled) {
+          setPhoneError('Airtel Money n’est pas encore activé sur cette passerelle.');
+          return;
+        }
+        const isMoov = (GABON_MOBILE_PREFIXES.MOOV as readonly string[]).some((p) => digits.startsWith(p));
+        if (isMoov && !moovEnabled) {
+          setPhoneError('Le paiement Moov Money est temporairement en standby. Veuillez saisir un numéro Airtel Money (074, 076 ou 077).');
+          return;
+        }
+        const isAirtel = (GABON_MOBILE_PREFIXES.AIRTEL as readonly string[]).some((p) => digits.startsWith(p));
+        if (!isAirtel) {
+          setPhoneError('Préfixe Airtel Money requis : le numéro doit commencer par 074, 076 ou 077.');
+          return;
+        }
       }
     }
 
     setPhoneError('');
+    setCheckoutUrl(null);
     setStep('SENDING');
-    setStatusMessage('Connexion à la passerelle SingPay Gabon...');
+    setStatusMessage(
+      operator === 'VISA_MASTERCARD'
+        ? 'Génération du lien sécurisé Visa / Mastercard...'
+        : 'Connexion au service de paiement...'
+    );
 
     try {
-      const initResult = await initiateSingPay({
+      const initResult = await initiatePayment({
         productId,
         metadata,
-        phoneNumber: digits,
+        phoneNumber: digits || undefined,
         operator,
         idempotencyKey: idempotencyKeyRef.current,
       });
+      if (initResult.gateway === 'singpay' || initResult.gateway === 'mypvit') {
+        setActiveGateway(initResult.gateway);
+      }
 
       const canonicalRef = initResult.reference;
       setTransactionRef(canonicalRef);
@@ -291,9 +361,22 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
         startCountdownFromExpiresAt(initResult.expiresAt);
       }
 
-      const operatorLabel = operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money';
+      if (initResult.checkoutUrl) {
+        setCheckoutUrl(initResult.checkoutUrl);
+        try {
+          window.open(initResult.checkoutUrl, '_blank', 'noopener,noreferrer');
+        } catch {
+          // Si le bloqueur de popup empêche l'ouverture automatique, le bouton dédié dans WAITING reste cliquable.
+        }
+      }
+
+      const operatorLabel = getOperatorDisplayLabel(operator);
       setStep('WAITING');
-      setStatusMessage(`Demande USSD Push transmise sur votre mobile ${operatorLabel}.`);
+      setStatusMessage(
+        operator === 'VISA_MASTERCARD'
+          ? 'Page de paiement Visa / Mastercard générée. Finalisez le règlement dans l’onglet sécurisé.'
+          : `Demande USSD Push transmise sur votre mobile ${operatorLabel}.`
+      );
 
       // Écoute onSnapshot en temps réel sur payments/{canonicalRef}
       if (unsubscribeSnapshotRef.current) unsubscribeSnapshotRef.current();
@@ -318,7 +401,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
       });
 
     } catch (err: any) {
-      console.error('SingPay initiation error:', err);
+      console.error('Payment initiation error:', err);
       setStep('FAILED');
       const raw = String(err?.message || '');
       const msg =
@@ -334,7 +417,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     if (!transactionRef || isCheckingManual) return;
     setIsCheckingManual(true);
     try {
-      const res = await pollSingPayStatus({ reference: transactionRef });
+      const res = await pollPaymentStatus({ reference: transactionRef });
       if (res.status === 'SUCCESS') {
         handleFinalSuccess(transactionRef, res.amount);
       } else if (res.status === 'FAILED') {
@@ -359,26 +442,39 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
     setStep('FORM');
     setFailureReason('');
     setPhoneError('');
+    setCheckoutUrl(null);
     setExpiresAtIso(null);
     setCountdown(180);
   };
 
   return (
-    <div className="bg-slate-900 text-white rounded-3xl p-5 sm:p-6 max-w-md w-full max-h-[85vh] overflow-y-auto shadow-2xl border border-slate-700 animate-in fade-in zoom-in-95">
-      {/* En-tête */}
-      <div className="text-center mb-4">
-        <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl bg-emerald-950 border border-emerald-500/40 text-emerald-400 mb-2 shadow-inner">
-          <Smartphone className="w-5 h-5" />
+    <div
+      className={`bg-slate-900 text-white w-full border border-slate-700/90 ${
+        embedded
+          ? 'rounded-2xl p-4 sm:p-6 shadow-lg'
+          : 'rounded-3xl p-5 sm:p-6 max-w-lg mx-auto max-h-[85vh] overflow-y-auto shadow-2xl animate-in fade-in zoom-in-95'
+      }`}
+    >
+      {/* En-tête compact et structuré */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 mb-5 border-b border-slate-800">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div className="min-w-0 text-left">
+            <h3 className="text-base font-black tracking-tight text-white">
+              Régler votre commande
+            </h3>
+            <p className="text-[11px] text-slate-400 truncate">
+              {itemDescription}
+            </p>
+          </div>
         </div>
-        <h3 className="text-lg font-black tracking-tight text-white">
-          Paiement Mobile au Gabon (SingPay)
-        </h3>
-        <p className="text-xs text-slate-400 mt-0.5 line-clamp-2">
-          {itemDescription}
-        </p>
-        <div className="mt-2.5 bg-slate-800/80 border border-slate-700 py-1.5 px-3.5 rounded-xl inline-block">
-          <span className="text-xs text-slate-400 mr-2">Montant à régler :</span>
-          <span className="text-xl font-black text-amber-400">{formatFCFA(serverAmount)}</span>
+        <div className="bg-slate-800/90 border border-slate-700 py-1.5 px-3.5 rounded-xl flex items-center justify-between sm:justify-end gap-2 shrink-0">
+          <span className="text-[11px] text-slate-400 font-semibold">Total :</span>
+          <span className="text-base sm:text-lg font-black text-amber-400 whitespace-nowrap">
+            {formatFCFA(serverAmount)}
+          </span>
         </div>
       </div>
 
@@ -387,139 +483,271 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
         <form onSubmit={handleInitiatePayment} className="space-y-4">
           {/* Sélecteur d'opérateur */}
           <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-2">
-              Opérateur de paiement mobile
+            <label className="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-2.5">
+              Choisissez votre moyen de paiement
             </label>
-            <div className="grid grid-cols-2 gap-3">
-              {/* Moov Money (En standby temporaire) */}
-              <button
-                type="button"
-                disabled
-                title="Moov Money est temporairement en standby. Utilisez Airtel Money."
-                className="p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all text-center relative bg-slate-900/50 border-slate-800 text-slate-500 opacity-60 cursor-not-allowed"
-              >
-                <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center font-black text-xs text-slate-300 shadow-sm">
-                  MM
-                </div>
-                <div className="flex items-center gap-1">
-                  <span className="font-bold text-xs">Moov Money</span>
-                </div>
-                <span className="text-[10px] text-slate-500">060 / 062 / 065 / 066</span>
-                <span className="text-[9px] font-bold text-amber-300 bg-amber-950/70 px-2 py-0.5 rounded-full border border-amber-500/30">
-                  En standby
-                </span>
-              </button>
-
+            <div
+              className={`grid gap-2.5 ${
+                activeGateway === 'mypvit'
+                  ? 'grid-cols-1 sm:grid-cols-3'
+                  : 'grid-cols-2'
+              }`}
+            >
               {/* Airtel Money */}
               <button
                 type="button"
+                disabled={activeGateway === 'mypvit' && !airtelEnabled}
                 onClick={() => {
+                  if (activeGateway === 'mypvit' && !airtelEnabled) return;
                   setOperator('AIRTEL_MONEY');
                   setPhoneError('');
                 }}
-                className={`p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all text-center cursor-pointer relative ${
-                  operator === 'AIRTEL_MONEY'
-                    ? 'bg-red-950/70 border-red-500 ring-2 ring-red-500/50 text-white'
-                    : 'bg-slate-800/60 border-slate-700 text-slate-400 hover:border-slate-600'
+                className={`p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all text-center relative ${
+                  activeGateway === 'mypvit' && !airtelEnabled
+                    ? 'bg-slate-900/50 border-slate-800 text-slate-500 opacity-60 cursor-not-allowed'
+                    : operator === 'AIRTEL_MONEY'
+                      ? 'bg-red-950/70 border-red-500 ring-2 ring-red-500/40 text-white cursor-pointer shadow-sm'
+                      : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:border-slate-500 cursor-pointer'
                 }`}
               >
                 <div className="w-8 h-8 rounded-full bg-red-600 flex items-center justify-center font-black text-xs text-white shadow-sm">
                   AM
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1.5">
                   <span className="font-bold text-xs">Airtel Money</span>
-                  {operator === 'AIRTEL_MONEY' && (
+                  {airtelEnabled && operator === 'AIRTEL_MONEY' && (
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping inline-block" />
                   )}
                 </div>
                 <span className="text-[10px] text-red-300">074 / 076 / 077</span>
-                <span className="text-[9px] font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
-                  Mobile Money Gabon
-                </span>
+                {airtelEnabled || activeGateway === 'singpay' ? (
+                  <span className="text-[9px] font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
+                    Mobile Money
+                  </span>
+                ) : (
+                  <span className="text-[9px] font-bold text-amber-300 bg-amber-950/70 px-2 py-0.5 rounded-full border border-amber-500/30">
+                    Non configuré
+                  </span>
+                )}
               </button>
+
+              {/* Moov Money */}
+              <button
+                type="button"
+                disabled={!moovEnabled}
+                onClick={() => {
+                  if (!moovEnabled) return;
+                  setOperator('MOOV_MONEY');
+                  setPhoneError('');
+                }}
+                title={!moovEnabled ? 'Moov Money est temporairement en standby. Utilisez Airtel Money ou Visa/Mastercard.' : 'Payer avec Moov Money'}
+                className={`p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all text-center relative ${
+                  !moovEnabled
+                    ? 'bg-slate-900/50 border-slate-800 text-slate-500 opacity-60 cursor-not-allowed'
+                    : operator === 'MOOV_MONEY'
+                      ? 'bg-blue-950/70 border-blue-500 ring-2 ring-blue-500/40 text-white cursor-pointer shadow-sm'
+                      : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:border-slate-500 cursor-pointer'
+                }`}
+              >
+                <div className={`w-8 h-8 rounded-full flex items-center justify-center font-black text-xs shadow-sm ${
+                  !moovEnabled ? 'bg-slate-700 text-slate-300' : 'bg-blue-600 text-white'
+                }`}>
+                  MM
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-bold text-xs">Moov Money</span>
+                  {moovEnabled && operator === 'MOOV_MONEY' && (
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping inline-block" />
+                  )}
+                </div>
+                <span className={`text-[10px] ${!moovEnabled ? 'text-slate-500' : 'text-blue-300'}`}>
+                  060 / 062 / 065 / 066
+                </span>
+                {moovEnabled ? (
+                  <span className="text-[9px] font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
+                    Mobile Money
+                  </span>
+                ) : (
+                  <span className="text-[9px] font-bold text-amber-300 bg-amber-950/70 px-2 py-0.5 rounded-full border border-amber-500/30">
+                    En standby
+                  </span>
+                )}
+              </button>
+
+              {/* Visa / Mastercard (myPvit /link) */}
+              {activeGateway === 'mypvit' && (
+                <button
+                  type="button"
+                  disabled={!visaEnabled}
+                  onClick={() => {
+                    if (!visaEnabled) return;
+                    setOperator('VISA_MASTERCARD');
+                    setPhoneError('');
+                  }}
+                  title={
+                    !visaEnabled
+                      ? 'Le paiement par carte Visa / Mastercard sera bientôt disponible.'
+                      : 'Payer par carte Visa ou Mastercard'
+                  }
+                  className={`p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all text-center relative ${
+                    !visaEnabled
+                      ? 'bg-slate-900/50 border-slate-800 text-slate-500 opacity-60 cursor-not-allowed'
+                      : operator === 'VISA_MASTERCARD'
+                        ? 'bg-indigo-950/70 border-indigo-400 ring-2 ring-indigo-500/40 text-white cursor-pointer shadow-sm'
+                        : 'bg-slate-800/60 border-slate-700 text-slate-300 hover:border-slate-500 cursor-pointer'
+                  }`}
+                >
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center shadow-sm ${
+                    !visaEnabled ? 'bg-slate-700 text-slate-300' : 'bg-indigo-600 text-white'
+                  }`}>
+                    <CreditCard className="w-4 h-4" />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-xs">Visa / Mastercard</span>
+                    {visaEnabled && operator === 'VISA_MASTERCARD' && (
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping inline-block" />
+                    )}
+                  </div>
+                  <span className={`text-[10px] ${!visaEnabled ? 'text-slate-500' : 'text-indigo-300'}`}>
+                    Carte bancaire
+                  </span>
+                  {visaEnabled ? (
+                    <span className="text-[9px] font-bold text-emerald-300 bg-emerald-950/80 px-2 py-0.5 rounded-full border border-emerald-500/30">
+                      3D-Secure
+                    </span>
+                  ) : (
+                    <span className="text-[9px] font-bold text-amber-300 bg-amber-950/70 px-2 py-0.5 rounded-full border border-amber-500/30">
+                      Bientôt disponible
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
           {/* Bandeau d'information */}
+          {!isGatewayLive && (
+            <div className="bg-amber-500/15 border border-amber-500/40 rounded-2xl p-3 text-xs text-amber-200 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-[11px] leading-relaxed">
+                Les paiements ne sont pas encore effectuables pour le moment.
+              </p>
+            </div>
+          )}
           <div
-            className={`border rounded-2xl p-3 text-xs flex items-start gap-2.5 ${
+            className={`border rounded-2xl p-3.5 text-xs flex items-start gap-3 ${
               operator === 'AIRTEL_MONEY'
                 ? 'bg-red-500/10 border-red-500/30 text-red-200'
-                : 'bg-blue-500/10 border-blue-500/30 text-blue-200'
+                : operator === 'VISA_MASTERCARD'
+                  ? 'bg-indigo-500/10 border-indigo-500/30 text-indigo-200'
+                  : 'bg-blue-500/10 border-blue-500/30 text-blue-200'
             }`}
           >
-            <Radio
-              className={`w-4 h-4 shrink-0 mt-0.5 ${
-                operator === 'AIRTEL_MONEY' ? 'text-red-400' : 'text-blue-400'
-              }`}
-            />
-            <div className="space-y-1">
-              <p
-                className={`font-bold ${
-                  operator === 'AIRTEL_MONEY' ? 'text-red-300' : 'text-blue-300'
-                }`}
-              >
-                Passerelle SingPay Gabon (USSD Push {operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money'})
-              </p>
-              <p className="text-slate-300 text-[11px] leading-relaxed">
-                {operator === 'AIRTEL_MONEY'
-                  ? "Paiement direct sécurisé via SingPay. La demande USSD Push s'affichera instantanément sur votre mobile Airtel pour validation par code PIN."
-                  : "Paiement direct sécurisé via SingPay. La demande USSD Push s'affichera instantanément sur votre mobile Moov pour validation par code PIN."}
-              </p>
-            </div>
-          </div>
-
-          {/* Champ Téléphone */}
-          <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-1.5">
-              Votre numéro {operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money'} payeur
-            </label>
-            <div className="relative">
-              <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                +241
-              </span>
-              <input
-                type="tel"
-                value={mobileNumber}
-                onChange={(e) => handlePhoneChange(e.target.value)}
-                placeholder={
-                  operator === 'AIRTEL_MONEY'
-                    ? 'Ex: 074 56 78 21 ou 77 00 00 00'
-                    : 'Ex: 062 00 00 00 ou 66 00 00 00'
-                }
-                required
-                className={`w-full bg-slate-800 border border-slate-700 rounded-xl pl-14 pr-3.5 py-2.5 text-sm font-mono font-bold text-white focus:outline-hidden focus:ring-2 ${
-                  operator === 'AIRTEL_MONEY' ? 'focus:ring-red-500' : 'focus:ring-blue-500'
+            {operator === 'VISA_MASTERCARD' ? (
+              <CreditCard className="w-4 h-4 shrink-0 mt-0.5 text-indigo-400" />
+            ) : (
+              <Radio
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  operator === 'AIRTEL_MONEY' ? 'text-red-400' : 'text-blue-400'
                 }`}
               />
-            </div>
-            {phoneError && (
-              <p className="text-xs text-red-400 font-medium mt-1.5">{phoneError}</p>
             )}
-            <p className="text-[11px] text-slate-400 mt-1.5">
-              L'opérateur est détecté automatiquement d'après votre numéro.
-            </p>
+            <div className="space-y-1 flex-1">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <p
+                  className={`font-bold ${
+                    operator === 'AIRTEL_MONEY'
+                      ? 'text-red-300'
+                      : operator === 'VISA_MASTERCARD'
+                        ? 'text-indigo-300'
+                        : 'text-blue-300'
+                  }`}
+                >
+                  {operator === 'VISA_MASTERCARD'
+                    ? 'Paiement par Carte Bancaire (3D-Secure)'
+                    : `Paiement USSD Push (${getOperatorDisplayLabel(operator)})`}
+                </p>
+                {operator === 'VISA_MASTERCARD' && (
+                  <div className="flex items-center gap-1">
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-[9px] font-black tracking-wider text-white">
+                      VISA
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-white/10 text-[9px] font-black tracking-wider text-amber-300">
+                      MASTERCARD
+                    </span>
+                  </div>
+                )}
+              </div>
+              <p className="text-slate-300 text-[11px] leading-relaxed">
+                {operator === 'VISA_MASTERCARD'
+                  ? 'Un onglet de paiement sécurisé va s’ouvrir pour saisir votre carte Visa ou Mastercard. Cette fenêtre reste ouverte pour valider automatiquement votre annonce dès confirmation. Aucune donnée bancaire n’est conservée sur BizBooster.'
+                  : `Vous pouvez payer avec n’importe quel numéro ${getOperatorDisplayLabel(operator)} du Gabon. Une demande USSD Push s’affichera sur le téléphone pour validation par code secret PIN.${activeGateway === 'mypvit' ? ' Des frais opérateur peuvent s’appliquer.' : ''}`}
+              </p>
+            </div>
           </div>
 
+          {/* Champ Téléphone (Mobile Money uniquement) */}
+          {operator !== 'VISA_MASTERCARD' && (
+            <div className="bg-slate-800/50 border border-slate-700/80 rounded-2xl p-3.5 space-y-2">
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-200">
+                Numéro {operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money'} payeur
+              </label>
+              <div className="relative">
+                <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                  +241
+                </span>
+                <input
+                  type="tel"
+                  value={mobileNumber}
+                  onChange={(e) => handlePhoneChange(e.target.value)}
+                  placeholder={
+                    operator === 'AIRTEL_MONEY'
+                      ? 'Ex: 074 56 78 21 ou 77 00 00 00'
+                      : 'Ex: 062 00 00 00 ou 66 00 00 00'
+                  }
+                  required
+                  className={`w-full bg-slate-900 border border-slate-600 rounded-xl pl-14 pr-3.5 py-2.5 text-sm font-mono font-bold text-white focus:outline-hidden focus:ring-2 min-h-[44px] ${
+                    operator === 'AIRTEL_MONEY' ? 'focus:ring-red-500' : 'focus:ring-blue-500'
+                  }`}
+                />
+              </div>
+              {phoneError && (
+                <p className="text-xs text-red-400 font-medium">{phoneError}</p>
+              )}
+              <p className="text-[11px] text-slate-400">
+                L'opérateur est détecté automatiquement dès les deux premiers chiffres.
+              </p>
+            </div>
+          )}
+
           {/* Boutons d'action */}
-          <div className="flex items-center gap-2 pt-2">
+          <div className="flex items-center gap-2.5 pt-1">
             <button
               type="button"
               onClick={onCancel}
-              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold py-2.5 rounded-xl transition-colors cursor-pointer"
+              className="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold py-3 rounded-xl transition-colors cursor-pointer min-h-[46px]"
             >
-              Annuler
+              {embedded ? 'Retour' : 'Annuler'}
             </button>
             <button
               type="submit"
-              className={`flex-2 flex items-center justify-center gap-2 text-white text-xs font-black py-2.5 rounded-xl shadow-lg transition-all cursor-pointer ${
+              disabled={!isGatewayLive}
+              className={`flex-2 flex items-center justify-center gap-2 text-white text-xs sm:text-sm font-black py-3 px-4 rounded-xl shadow-lg transition-all min-h-[46px] disabled:opacity-50 disabled:cursor-not-allowed ${
+                !isGatewayLive ? '' : 'cursor-pointer '
+              }${
                 operator === 'AIRTEL_MONEY'
                   ? 'bg-red-600 hover:bg-red-700'
-                  : 'bg-blue-600 hover:bg-blue-700'
+                  : operator === 'VISA_MASTERCARD'
+                    ? 'bg-indigo-600 hover:bg-indigo-700'
+                    : 'bg-blue-600 hover:bg-blue-700'
               }`}
             >
-              <span>Valider et Payer avec {operator === 'AIRTEL_MONEY' ? 'Airtel' : 'Moov'}</span>
-              <ArrowRight className="w-3.5 h-3.5" />
+              <span>
+                {operator === 'VISA_MASTERCARD'
+                  ? 'Payer par Carte Visa / Mastercard'
+                  : `Valider et Payer avec ${operator === 'AIRTEL_MONEY' ? 'Airtel' : 'Moov'}`}
+              </span>
+              <ArrowRight className="w-4 h-4 shrink-0" />
             </button>
           </div>
         </form>
@@ -530,10 +758,16 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
         <div className="text-center py-8 space-y-3">
           <Loader2
             className={`w-10 h-10 animate-spin mx-auto ${
-              operator === 'AIRTEL_MONEY' ? 'text-red-400' : 'text-blue-400'
+              operator === 'AIRTEL_MONEY'
+                ? 'text-red-400'
+                : operator === 'VISA_MASTERCARD'
+                  ? 'text-indigo-400'
+                  : 'text-blue-400'
             }`}
           />
-          <h4 className="font-bold text-sm text-white">Initialisation du paiement SingPay...</h4>
+          <h4 className="font-bold text-sm text-white">
+            Initialisation du paiement sécurisé...
+          </h4>
           <p className="text-xs text-slate-400">{statusMessage}</p>
         </div>
       )}
@@ -546,14 +780,20 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
               className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto border-2 shadow-lg ${
                 operator === 'AIRTEL_MONEY'
                   ? 'bg-red-500/20 text-red-400 border-red-400'
-                  : 'bg-blue-500/20 text-blue-400 border-blue-400'
+                  : operator === 'VISA_MASTERCARD'
+                    ? 'bg-indigo-500/20 text-indigo-400 border-indigo-400'
+                    : 'bg-blue-500/20 text-blue-400 border-blue-400'
               }`}
             >
-              <PhoneCall
-                className={`w-8 h-8 animate-pulse ${
-                  operator === 'AIRTEL_MONEY' ? 'text-red-300' : 'text-blue-300'
-                }`}
-              />
+              {operator === 'VISA_MASTERCARD' ? (
+                <CreditCard className="w-8 h-8 animate-pulse text-indigo-300" />
+              ) : (
+                <PhoneCall
+                  className={`w-8 h-8 animate-pulse ${
+                    operator === 'AIRTEL_MONEY' ? 'text-red-300' : 'text-blue-300'
+                  }`}
+                />
+              )}
             </div>
             <span className="absolute -top-1 -right-1 w-5 h-5 bg-emerald-500 text-white rounded-full text-[10px] font-black flex items-center justify-center animate-ping">
               •
@@ -561,35 +801,67 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
           </div>
 
           <div className="space-y-1">
-            <h4 className="font-black text-base text-white">Demande USSD Push transmise !</h4>
+            <h4 className="font-black text-base text-white">
+              {operator === 'VISA_MASTERCARD'
+                ? 'Page de paiement par carte prête !'
+                : 'Demande USSD Push transmise !'}
+            </h4>
             <p
               className={`text-xs font-semibold ${
-                operator === 'AIRTEL_MONEY' ? 'text-red-300' : 'text-blue-300'
+                operator === 'AIRTEL_MONEY'
+                  ? 'text-red-300'
+                  : operator === 'VISA_MASTERCARD'
+                    ? 'text-indigo-300'
+                    : 'text-blue-300'
               }`}
             >
-              Consultez maintenant l'écran de votre téléphone mobile
+              {operator === 'VISA_MASTERCARD'
+                ? 'Finalisez votre paiement sur la page sécurisée puis revenez ici'
+                : "Consultez maintenant l'écran de votre téléphone mobile"}
             </p>
           </div>
 
+          {operator === 'VISA_MASTERCARD' && checkoutUrl && (
+            <a
+              href={checkoutUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black py-3 px-4 rounded-xl shadow-lg transition-all flex items-center justify-center gap-2"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>Ouvrir la page de paiement carte</span>
+            </a>
+          )}
+
           <div
             className={`bg-slate-800/90 border rounded-2xl p-4 text-left space-y-2.5 text-xs text-slate-200 ${
-              operator === 'AIRTEL_MONEY' ? 'border-red-500/40' : 'border-blue-500/40'
+              operator === 'AIRTEL_MONEY'
+                ? 'border-red-500/40'
+                : operator === 'VISA_MASTERCARD'
+                  ? 'border-indigo-500/40'
+                  : 'border-blue-500/40'
             }`}
           >
             <div className="flex items-center justify-between pb-2 border-b border-slate-700">
               <span className="text-slate-400">Opérateur :</span>
               <span
                 className={`font-mono font-bold ${
-                  operator === 'AIRTEL_MONEY' ? 'text-red-400' : 'text-blue-400'
+                  operator === 'AIRTEL_MONEY'
+                    ? 'text-red-400'
+                    : operator === 'VISA_MASTERCARD'
+                      ? 'text-indigo-400'
+                      : 'text-blue-400'
                 }`}
               >
-                {operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money'}
+                {getOperatorDisplayLabel(operator)}
               </span>
             </div>
-            <div className="flex items-center justify-between pb-2 border-b border-slate-700">
-              <span className="text-slate-400">Numéro à débiter :</span>
-              <span className="font-mono font-bold text-white">+241 {cleanDigits(mobileNumber)}</span>
-            </div>
+            {operator !== 'VISA_MASTERCARD' && (
+              <div className="flex items-center justify-between pb-2 border-b border-slate-700">
+                <span className="text-slate-400">Numéro à débiter :</span>
+                <span className="font-mono font-bold text-white">+241 {cleanDigits(mobileNumber)}</span>
+              </div>
+            )}
             <div className="flex items-center justify-between pb-2 border-b border-slate-700">
               <span className="text-slate-400">Montant calculé :</span>
               <span className="font-bold text-amber-400">{formatFCFA(serverAmount)}</span>
@@ -608,7 +880,9 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
             )}
 
             <div className="flex items-center justify-between">
-              <span className="text-slate-400">Référence SingPay :</span>
+              <span className="text-slate-400">
+                Référence de transaction :
+              </span>
               <span className="font-mono text-[10px] text-slate-400 truncate max-w-[170px]">
                 {transactionRef}
               </span>
@@ -618,7 +892,11 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
           <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-3 text-xs text-amber-200 flex items-start gap-2 text-left">
             <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <p className="text-[11px] leading-relaxed">
-              {operator === 'AIRTEL_MONEY' ? (
+              {operator === 'VISA_MASTERCARD' ? (
+                <>
+                  Saisissez les informations de votre carte Visa ou Mastercard sur l’onglet sécurisé. Dès validation 3D-Secure, cette fenêtre confirmera automatiquement votre commande.
+                </>
+              ) : operator === 'AIRTEL_MONEY' ? (
                 <>
                   Une invite Airtel Money s'affiche sur votre téléphone. Saisissez votre{' '}
                   <strong>code secret (PIN) Airtel Money</strong> sur votre appareil pour valider le débit.
@@ -676,10 +954,10 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
             <CheckCircle className="w-8 h-8" />
           </div>
           <h4 className="font-black text-lg text-emerald-400">
-            Paiement {operator === 'AIRTEL_MONEY' ? 'Airtel Money' : 'Moov Money'} Validé !
+            Paiement {getOperatorDisplayLabel(operator)} Validé !
           </h4>
           <p className="text-xs text-slate-300">
-            Votre transaction SingPay a été confirmée avec succès. Vos avantages sont activés en temps réel.
+            Votre transaction a été confirmée avec succès. Vos avantages sont activés en temps réel.
           </p>
           <div className="text-[11px] font-mono text-slate-400 bg-slate-800/80 p-2 rounded-xl border border-slate-700">
             Réf : {transactionRef}

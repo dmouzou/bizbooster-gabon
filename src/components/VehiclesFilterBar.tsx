@@ -113,6 +113,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
         {/* Transaction Type: Vente vs Location (Louer une voiture / louer un engin de chantier) */}
         <div className="flex items-center bg-slate-800 p-1 rounded-xl border border-slate-700 self-stretch sm:self-auto">
           <button
+            type="button"
             onClick={() => onChangeTransaction('ALL')}
             className={`flex-1 sm:flex-initial px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'ALL'
@@ -124,6 +125,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
             Tous
           </button>
           <button
+            type="button"
             onClick={() => onChangeTransaction('VENTE')}
             className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'VENTE'
@@ -136,6 +138,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
             Vente
           </button>
           <button
+            type="button"
             onClick={() => onChangeTransaction('LOCATION')}
             className={`flex-1 sm:flex-initial flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
               selectedTransaction === 'LOCATION'
@@ -160,6 +163,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
         className="flex items-center gap-2 overflow-x-auto py-3 custom-scrollbar border-b border-slate-800/80"
       >
         <button
+          type="button"
           onClick={() => {
             onChangeSubcategory('ALL');
             onChangeBrand('');
@@ -175,6 +179,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
         </button>
         {subcategories.map((sub) => (
           <button
+            type="button"
             key={sub}
             onClick={() => {
               onChangeSubcategory(sub);
@@ -410,6 +415,7 @@ export const VehiclesFilterBar: React.FC<VehiclesFilterBarProps> = (props) => {
         {hasActiveFilters && (
           <div className="flex items-end">
             <button
+              type="button"
               onClick={onResetFilters}
               className="bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white px-3 py-2 rounded-xl text-xs flex items-center gap-1.5 transition-colors border border-slate-700"
             >

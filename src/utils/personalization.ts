@@ -1,4 +1,5 @@
 import { Ad, MainCategory, SubscriptionTier, getTierPriority } from '../types';
+import { normalizeSearchText, scoreAdSearchRelevance } from './catalogSearchAndFilters';
 
 /**
  * =================================================================================================
@@ -235,18 +236,9 @@ export function computeOrganicScore(
     score -= 30;
   }
 
-  // 6. Pertinence de recherche si active
+  // 6. Pertinence de recherche si active (insensible aux accents et champs structurés)
   if (ctx.searchQuery && ctx.searchQuery.trim()) {
-    const q = ctx.searchQuery.trim().toLowerCase();
-    const title = (ad.title || '').toLowerCase();
-    const desc = (ad.description || '').toLowerCase();
-    if (title === q) {
-      score += 500;
-    } else if (title.includes(q)) {
-      score += 300;
-    } else if (desc.includes(q)) {
-      score += 80;
-    }
+    score += scoreAdSearchRelevance(ad, ctx.searchQuery);
   }
 
   return score;
@@ -372,11 +364,9 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
   const midTierSpotlight = [...tierBands.ELITE, ...tierBands.PRO];
   const standardSpotlight = [...tierBands.STANDARD];
 
-  const q = ctx.searchQuery ? ctx.searchQuery.trim().toLowerCase() : '';
-  const isExactSearchMatch = (ad: Ad) => q !== '' && (ad.title || '').trim().toLowerCase() === q;
-  const isPartialSearchMatch = (ad: Ad) =>
-    q !== '' &&
-    ((ad.title || '').toLowerCase().includes(q) || (ad.description || '').toLowerCase().includes(q));
+  const q = ctx.searchQuery ? normalizeSearchText(ctx.searchQuery) : '';
+  const isExactSearchMatch = (ad: Ad) => q !== '' && normalizeSearchText(ad.title || '') === q;
+  const isPartialSearchMatch = (ad: Ad) => q !== '' && scoreAdSearchRelevance(ad, q) > 0;
 
   if (q) {
     // Phase 4.6 : Si une recherche est active, la pertinence prime sur le boost faible.

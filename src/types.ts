@@ -164,7 +164,7 @@ export interface EventData {
   dressCode?: string;
 }
 
-export type PaymentOperator = 'AIRTEL_MONEY' | 'MOOV_MONEY';
+export type PaymentOperator = 'AIRTEL_MONEY' | 'MOOV_MONEY' | 'VISA_MASTERCARD';
 
 export interface LocationHierarchy {
   province: string;

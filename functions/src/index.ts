@@ -34,6 +34,59 @@ import {
   MAX_VALIDITY_DAYS,
 } from "./pricing";
 import {assertSuperAdmin, MOOV_PREFIXES, AIRTEL_PREFIXES} from "./adminAuth";
+import {
+  PaymentGatewayId,
+  DEFAULT_PAYMENT_GATEWAY,
+  MYPVIT_SECRETS,
+  MyPvitConfigData,
+  MyPvitOperatorCode,
+  MyPvitWebhookPayload,
+  getActivePaymentGateway,
+  clearGatewaySelectionCache,
+  getMyPvitConfig,
+  clearMyPvitConfigCache,
+  clearMyPvitDynamicSecretCache,
+  isMyPvitConfigured,
+  getMyPvitOperatorAvailability,
+  resolveMyPvitOperatorCredentials,
+  formatMyPvitCustomerNumber,
+  generateMyPvitReference,
+  buildMyPvitPaymentPayload,
+  buildMyPvitLinkPayload,
+  executeMyPvitPaymentPost,
+  executeMyPvitLinkPost,
+  mypvitFetch,
+  resolveMyPvitEndpointUrl,
+  resolveMyPvitSecret,
+  mapMyPvitResult,
+  verifyMyPvitWebhookSignature,
+  queryMyPvitTransactionStatus,
+} from "./mypvit";
+
+export {
+  PaymentGatewayId,
+  DEFAULT_PAYMENT_GATEWAY,
+  MyPvitConfigData,
+  MyPvitOperatorCode,
+  getActivePaymentGateway,
+  clearGatewaySelectionCache,
+  getMyPvitConfig,
+  clearMyPvitConfigCache,
+  clearMyPvitDynamicSecretCache,
+  isMyPvitConfigured,
+  getMyPvitOperatorAvailability,
+  resolveMyPvitOperatorCredentials,
+  formatMyPvitCustomerNumber,
+  generateMyPvitReference,
+  buildMyPvitPaymentPayload,
+  buildMyPvitLinkPayload,
+  mypvitFetch,
+  resolveMyPvitEndpointUrl,
+  resolveMyPvitSecret,
+  mapMyPvitResult,
+  verifyMyPvitWebhookSignature,
+  queryMyPvitTransactionStatus,
+};
 
 export const SIMULTANEOUS_AD_LIMITS: Record<string, number> = {
   STANDARD: 3,
@@ -630,12 +683,51 @@ export function buildSingPayPaymentPayload(params: {
 }
 
 /**
+ * Renvoie les capacités publiques de la passerelle active (sans exposer aucun secret).
+ */
+export const getPaymentGatewayCapabilities = onCall(
+  {
+    cors: true,
+    secrets: [
+      ...MYPVIT_SECRETS,
+      singpayClientId,
+      singpayClientSecret,
+      singpayWalletId,
+      singpayDisbursementId,
+    ],
+  },
+  async () => {
+    const defaultGateway = await getActivePaymentGateway();
+    if (defaultGateway === "mypvit") {
+      const cfg = await getMyPvitConfig();
+      return {
+        defaultGateway: "mypvit" as PaymentGatewayId,
+        isLive: cfg.isLive,
+        operators: getMyPvitOperatorAvailability(cfg),
+      };
+    }
+
+    const singpayCfg = await getSingPayConfig();
+    return {
+      defaultGateway: "singpay" as PaymentGatewayId,
+      isLive: singpayCfg.isLive,
+      operators: {
+        AIRTEL_MONEY: true,
+        MOOV_MONEY: MOOV_PAYMENT_ENABLED,
+        VISA_MASTERCARD: false,
+      },
+    };
+  }
+);
+
+/**
  * Renvoie la configuration de la passerelle au Super Admin (masquage strict des secrets).
  */
 export const getGatewayConfig = onCall(
   {
     cors: true,
     secrets: [
+      ...MYPVIT_SECRETS,
       singpayClientId,
       singpayClientSecret,
       singpayWalletId,
@@ -645,7 +737,11 @@ export const getGatewayConfig = onCall(
   },
   async (request) => {
     await assertSuperAdmin(request);
-    const cfg = await getSingPayConfig();
+    const [defaultGateway, cfg, mypvitCfg] = await Promise.all([
+      getActivePaymentGateway(),
+      getSingPayConfig(),
+      getMyPvitConfig(),
+    ]);
 
     const maskedClientId = cfg.clientId
       ? (cfg.clientId.length > 4 ? `••••••••••••${cfg.clientId.slice(-4)}` : "••••")
@@ -654,8 +750,37 @@ export const getGatewayConfig = onCall(
 
     const projectId = process.env.GCLOUD_PROJECT || "bizbooster-gabon";
     const webhookUrl = `https://us-central1-${projectId}.cloudfunctions.net/singpayWebhook`;
+    const mypvitWebhookUrl = `https://us-central1-${projectId}.cloudfunctions.net/mypvitWebhook`;
 
     return {
+      defaultGateway,
+      mypvit: {
+        operationAccountCode: mypvitCfg.operationAccountCode,
+        operationAccountCodeAirtel: mypvitCfg.operationAccountCodeAirtel,
+        operationAccountCodeMoov: mypvitCfg.operationAccountCodeMoov,
+        operationAccountCodeVisa: mypvitCfg.operationAccountCodeVisa,
+        codeUrlPayment: mypvitCfg.codeUrlPayment,
+        codeUrlStatus: mypvitCfg.codeUrlStatus,
+        codeUrlSecret: mypvitCfg.codeUrlSecret,
+        codeUrlLink: mypvitCfg.codeUrlLink,
+        callbackUrlCode: mypvitCfg.callbackUrlCode,
+        successRedirectionUrlCode: mypvitCfg.successRedirectionUrlCode,
+        failedRedirectionUrlCode: mypvitCfg.failedRedirectionUrlCode,
+        hasSecretPassword: Boolean(mypvitCfg.secretPassword),
+        hasSecretPasswordAirtel: Boolean(mypvitCfg.secretPasswordAirtel),
+        hasSecretPasswordMoov: Boolean(mypvitCfg.secretPasswordMoov),
+        hasSecretPasswordVisa: Boolean(mypvitCfg.secretPasswordVisa),
+        hasSecretKey: Boolean(mypvitCfg.secretKey),
+        hasWebhookSecret: Boolean(mypvitCfg.webhookSecret),
+        isConfigured: isMyPvitConfigured(mypvitCfg),
+        operatorAvailability: getMyPvitOperatorAvailability(mypvitCfg),
+        isLive: mypvitCfg.isLive,
+        updatedAt: mypvitCfg.updatedAt || null,
+        updatedBy: mypvitCfg.updatedBy || null,
+        version: mypvitCfg.version || 1,
+        webhookUrl: mypvitWebhookUrl,
+      },
+      // Compatibilité ascendante SingPay
       clientId: maskedClientId,
       hasClientSecret: Boolean(cfg.clientSecret),
       hasWebhookSecret: Boolean(cfg.webhookSecret),
@@ -672,12 +797,13 @@ export const getGatewayConfig = onCall(
 );
 
 /**
- * Enregistre les clés et le portefeuille de reversement configurés par le Super Admin.
+ * Enregistre la configuration passerelle (myPvit par défaut + SingPay en repli) par le Super Admin.
  */
 export const saveGatewayConfig = onCall(
   {
     cors: true,
     secrets: [
+      ...MYPVIT_SECRETS,
       singpayClientId,
       singpayClientSecret,
       singpayWalletId,
@@ -699,6 +825,27 @@ export const saveGatewayConfig = onCall(
     }
 
     const data = (request.data || {}) as {
+      defaultGateway?: PaymentGatewayId;
+      mypvit?: {
+        operationAccountCode?: string;
+        operationAccountCodeAirtel?: string;
+        operationAccountCodeMoov?: string;
+        operationAccountCodeVisa?: string;
+        codeUrlPayment?: string;
+        codeUrlStatus?: string;
+        codeUrlSecret?: string;
+        codeUrlLink?: string;
+        callbackUrlCode?: string;
+        successRedirectionUrlCode?: string;
+        failedRedirectionUrlCode?: string;
+        secretPassword?: string;
+        secretPasswordAirtel?: string;
+        secretPasswordMoov?: string;
+        secretPasswordVisa?: string;
+        secretKey?: string;
+        isLive?: boolean;
+        rotateWebhookSecret?: boolean;
+      };
       clientId?: string;
       clientSecret?: string;
       walletId?: string;
@@ -710,7 +857,8 @@ export const saveGatewayConfig = onCall(
     const db = getFirestore();
 
     // Limite de débit : 10 enregistrements par heure (P11 : toujours autoriser l'arrêt d'urgence isLive=false)
-    const isKillSwitchOnly = data.isLive === false;
+    const isKillSwitchOnly =
+      data.isLive === false || data.mypvit?.isLive === false;
     if (!isKillSwitchOnly) {
       const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
       const recentAudits = await db
@@ -725,87 +873,242 @@ export const saveGatewayConfig = onCall(
       }
     }
 
+    if (
+      data.defaultGateway !== undefined &&
+      data.defaultGateway !== "mypvit" &&
+      data.defaultGateway !== "singpay"
+    ) {
+      throw new HttpsError(
+        "invalid-argument",
+        "Passerelle par défaut invalide (mypvit ou singpay)."
+      );
+    }
+
     const projectId = process.env.GCLOUD_PROJECT || "bizbooster-gabon";
-    const webhookBaseUrl = `https://us-central1-${projectId}.cloudfunctions.net/singpayWebhook`;
+    const singpayWebhookBaseUrl = `https://us-central1-${projectId}.cloudfunctions.net/singpayWebhook`;
+    const mypvitWebhookBaseUrl = `https://us-central1-${projectId}.cloudfunctions.net/mypvitWebhook`;
+
     let generatedWebhookUrl: string | null = null;
-    let newWebhookSecret: string | null = null;
-
+    let newSingPayWebhookSecret: string | null = null;
     if (data.rotateWebhookSecret === true) {
-      newWebhookSecret = crypto.randomBytes(32).toString("hex");
-      generatedWebhookUrl = `${webhookBaseUrl}?secret=${newWebhookSecret}`;
+      newSingPayWebhookSecret = crypto.randomBytes(32).toString("hex");
+      generatedWebhookUrl = `${singpayWebhookBaseUrl}?secret=${newSingPayWebhookSecret}`;
     }
 
-    if (data.clientId !== undefined && data.clientId !== "") {
-      validateNoControlOrWhitespace(data.clientId, "Client ID");
-      if (data.clientId.length > 256) {
-        throw new HttpsError("invalid-argument", "Client ID trop long (max 256).");
-      }
+    let generatedMypvitWebhookUrl: string | null = null;
+    let newMypvitWebhookSecret: string | null = null;
+    if (data.mypvit?.rotateWebhookSecret === true) {
+      newMypvitWebhookSecret = crypto.randomBytes(32).toString("hex");
+      generatedMypvitWebhookUrl = `${mypvitWebhookBaseUrl}?secret=${newMypvitWebhookSecret}`;
     }
-    if (data.clientSecret !== undefined && data.clientSecret !== "") {
-      validateNoControlOrWhitespace(data.clientSecret, "Client Secret");
-      if (data.clientSecret.length > 256) {
-        throw new HttpsError("invalid-argument", "Client Secret trop long (max 256).");
+
+    const validateOptField = (val: string | undefined, label: string, maxLen = 256) => {
+      if (val !== undefined && val !== "") {
+        validateNoControlOrWhitespace(val, label);
+        if (val.length > maxLen) {
+          throw new HttpsError("invalid-argument", `${label} trop long (max ${maxLen}).`);
+        }
       }
-    }
-    if (data.walletId !== undefined && data.walletId !== "") {
-      validateNoControlOrWhitespace(data.walletId, "Wallet ID");
-      if (data.walletId.length > 128) {
-        throw new HttpsError("invalid-argument", "Wallet ID trop long (max 128).");
-      }
-    }
+    };
+
+    // Validation SingPay
+    validateOptField(data.clientId, "Client ID", 256);
+    validateOptField(data.clientSecret, "Client Secret", 256);
+    validateOptField(data.walletId, "Wallet ID", 128);
 
     let normalizedDisbursementId: string | undefined;
     if (data.disbursementId !== undefined && data.disbursementId !== "") {
       normalizedDisbursementId = validateDisbursementId(data.disbursementId);
     }
 
-    const configRef = db.collection("private_config").doc("singpay");
+    // Validation myPvit
+    if (data.mypvit) {
+      validateOptField(data.mypvit.operationAccountCode, "Code Compte Opération myPvit", 128);
+      validateOptField(data.mypvit.operationAccountCodeAirtel, "Code Compte Opération Airtel myPvit", 128);
+      validateOptField(data.mypvit.operationAccountCodeMoov, "Code Compte Opération Moov myPvit", 128);
+      validateOptField(data.mypvit.operationAccountCodeVisa, "Code Compte Opération Visa myPvit", 128);
+      validateOptField(data.mypvit.codeUrlPayment, "Code URL Paiement myPvit", 128);
+      validateOptField(data.mypvit.codeUrlStatus, "Code URL Statut myPvit", 128);
+      validateOptField(data.mypvit.codeUrlSecret, "Code URL Secret myPvit", 128);
+      validateOptField(data.mypvit.codeUrlLink, "Code URL Link myPvit", 128);
+      validateOptField(data.mypvit.callbackUrlCode, "Code Callback URL myPvit", 128);
+      validateOptField(data.mypvit.successRedirectionUrlCode, "Code URL Redirection Succès myPvit", 128);
+      validateOptField(data.mypvit.failedRedirectionUrlCode, "Code URL Redirection Échec myPvit", 128);
+      validateOptField(data.mypvit.secretPassword, "Mot de passe API myPvit", 256);
+      validateOptField(data.mypvit.secretPasswordAirtel, "Mot de passe API Airtel myPvit", 256);
+      validateOptField(data.mypvit.secretPasswordMoov, "Mot de passe API Moov myPvit", 256);
+      validateOptField(data.mypvit.secretPasswordVisa, "Mot de passe API Visa myPvit", 256);
+      validateOptField(data.mypvit.secretKey, "Clé secrète myPvit", 256);
+    }
+
+    const singpayConfigRef = db.collection("private_config").doc("singpay");
+    const mypvitConfigRef = db.collection("private_config").doc("mypvit");
+    const gatewaySelectRef = db.collection("private_config").doc("gateway");
     const nowIso = new Date().toISOString();
 
     const result = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(configRef);
-      const current = snap.exists ? (snap.data() as SingPayConfigData) : ({} as Partial<SingPayConfigData>);
-      const version = ((current.version as number) || 0) + 1;
+      const [singpaySnap, mypvitSnap, gatewaySnap] = await Promise.all([
+        tx.get(singpayConfigRef),
+        tx.get(mypvitConfigRef),
+        tx.get(gatewaySelectRef),
+      ]);
+
+      const currentSingpay = singpaySnap.exists
+        ? (singpaySnap.data() as SingPayConfigData)
+        : ({} as Partial<SingPayConfigData>);
+      const currentMypvit = mypvitSnap.exists
+        ? (mypvitSnap.data() as MyPvitConfigData)
+        : ({} as Partial<MyPvitConfigData>);
 
       const changedFields: string[] = [];
-      const updates: Record<string, unknown> = {
-        version,
-        updatedAt: nowIso,
-        updatedBy: uid,
-      };
 
-      if (data.clientId !== undefined && data.clientId !== "") {
-        updates.clientId = data.clientId;
-        changedFields.push("clientId");
-      }
-      if (data.clientSecret !== undefined && data.clientSecret !== "") {
-        updates.clientSecret = data.clientSecret;
-        changedFields.push("clientSecret");
-      }
-      if (data.walletId !== undefined && data.walletId !== "") {
-        updates.walletId = data.walletId;
-        changedFields.push("walletId");
-      }
-      if (data.isLive !== undefined) {
-        updates.isLive = Boolean(data.isLive);
-        changedFields.push("isLive");
-      }
-      if (newWebhookSecret) {
-        updates.webhookSecret = newWebhookSecret;
-        changedFields.push("webhookSecret");
+      // 1. Passerelle par défaut
+      if (data.defaultGateway !== undefined) {
+        const gwVersion = ((gatewaySnap.data()?.version as number) || 0) + 1;
+        tx.set(
+          gatewaySelectRef,
+          {
+            defaultGateway: data.defaultGateway,
+            version: gwVersion,
+            updatedAt: nowIso,
+            updatedBy: uid,
+          },
+          {merge: true}
+        );
+        changedFields.push(`defaultGateway:${data.defaultGateway}`);
       }
 
+      // 2. Configuration myPvit
+      if (data.mypvit) {
+        const mpUpdates: Record<string, unknown> = {
+          version: ((currentMypvit.version as number) || 0) + 1,
+          updatedAt: nowIso,
+          updatedBy: uid,
+        };
+        const mp = data.mypvit;
+        if (mp.operationAccountCode !== undefined) {
+          mpUpdates.operationAccountCode = mp.operationAccountCode.trim();
+          changedFields.push("mypvit.operationAccountCode");
+        }
+        if (mp.operationAccountCodeAirtel !== undefined) {
+          mpUpdates.operationAccountCodeAirtel = mp.operationAccountCodeAirtel.trim();
+          changedFields.push("mypvit.operationAccountCodeAirtel");
+        }
+        if (mp.operationAccountCodeMoov !== undefined) {
+          mpUpdates.operationAccountCodeMoov = mp.operationAccountCodeMoov.trim();
+          changedFields.push("mypvit.operationAccountCodeMoov");
+        }
+        if (mp.operationAccountCodeVisa !== undefined) {
+          mpUpdates.operationAccountCodeVisa = mp.operationAccountCodeVisa.trim();
+          changedFields.push("mypvit.operationAccountCodeVisa");
+        }
+        if (mp.codeUrlPayment !== undefined && mp.codeUrlPayment.trim() !== "") {
+          mpUpdates.codeUrlPayment = mp.codeUrlPayment.trim();
+          changedFields.push("mypvit.codeUrlPayment");
+        }
+        if (mp.codeUrlStatus !== undefined && mp.codeUrlStatus.trim() !== "") {
+          mpUpdates.codeUrlStatus = mp.codeUrlStatus.trim();
+          changedFields.push("mypvit.codeUrlStatus");
+        }
+        if (mp.codeUrlSecret !== undefined) {
+          mpUpdates.codeUrlSecret = mp.codeUrlSecret.trim();
+          changedFields.push("mypvit.codeUrlSecret");
+        }
+        if (mp.codeUrlLink !== undefined) {
+          mpUpdates.codeUrlLink = mp.codeUrlLink.trim();
+          changedFields.push("mypvit.codeUrlLink");
+        }
+        if (mp.callbackUrlCode !== undefined && mp.callbackUrlCode.trim() !== "") {
+          mpUpdates.callbackUrlCode = mp.callbackUrlCode.trim();
+          changedFields.push("mypvit.callbackUrlCode");
+        }
+        if (mp.successRedirectionUrlCode !== undefined) {
+          mpUpdates.successRedirectionUrlCode = mp.successRedirectionUrlCode.trim();
+          changedFields.push("mypvit.successRedirectionUrlCode");
+        }
+        if (mp.failedRedirectionUrlCode !== undefined) {
+          mpUpdates.failedRedirectionUrlCode = mp.failedRedirectionUrlCode.trim();
+          changedFields.push("mypvit.failedRedirectionUrlCode");
+        }
+        if (mp.secretPassword !== undefined && mp.secretPassword.trim() !== "") {
+          mpUpdates.secretPassword = mp.secretPassword.trim();
+          changedFields.push("mypvit.secretPassword");
+        }
+        if (mp.secretPasswordAirtel !== undefined && mp.secretPasswordAirtel.trim() !== "") {
+          mpUpdates.secretPasswordAirtel = mp.secretPasswordAirtel.trim();
+          changedFields.push("mypvit.secretPasswordAirtel");
+        }
+        if (mp.secretPasswordMoov !== undefined && mp.secretPasswordMoov.trim() !== "") {
+          mpUpdates.secretPasswordMoov = mp.secretPasswordMoov.trim();
+          changedFields.push("mypvit.secretPasswordMoov");
+        }
+        if (mp.secretPasswordVisa !== undefined && mp.secretPasswordVisa.trim() !== "") {
+          mpUpdates.secretPasswordVisa = mp.secretPasswordVisa.trim();
+          changedFields.push("mypvit.secretPasswordVisa");
+        }
+        if (mp.secretKey !== undefined && mp.secretKey.trim() !== "") {
+          mpUpdates.secretKey = mp.secretKey.trim();
+          changedFields.push("mypvit.secretKey");
+        }
+        if (mp.isLive !== undefined) {
+          mpUpdates.isLive = Boolean(mp.isLive);
+          changedFields.push("mypvit.isLive");
+        }
+        if (newMypvitWebhookSecret) {
+          mpUpdates.webhookSecret = newMypvitWebhookSecret;
+          changedFields.push("mypvit.webhookSecret");
+        }
+        tx.set(mypvitConfigRef, mpUpdates, {merge: true});
+      }
+
+      // 3. Configuration SingPay (maintenue pour compatibilité/repli)
+      const hasSingPayChanges =
+        (data.clientId !== undefined && data.clientId !== "") ||
+        (data.clientSecret !== undefined && data.clientSecret !== "") ||
+        (data.walletId !== undefined && data.walletId !== "") ||
+        data.isLive !== undefined ||
+        Boolean(newSingPayWebhookSecret) ||
+        normalizedDisbursementId !== undefined;
+
+      const singpayVersion = ((currentSingpay.version as number) || 0) + (hasSingPayChanges ? 1 : 0);
       let disbursementChanged = false;
-      const oldDisbursementMasked = maskIdentifier(current.disbursementId);
+      const oldDisbursementMasked = maskIdentifier(currentSingpay.disbursementId);
       let newDisbursementMasked = oldDisbursementMasked;
-      if (normalizedDisbursementId !== undefined) {
-        updates.disbursementId = normalizedDisbursementId;
-        changedFields.push("disbursementId");
-        disbursementChanged = true;
-        newDisbursementMasked = maskIdentifier(normalizedDisbursementId);
-      }
 
-      tx.set(configRef, updates, {merge: true});
+      if (hasSingPayChanges) {
+        const spUpdates: Record<string, unknown> = {
+          version: singpayVersion,
+          updatedAt: nowIso,
+          updatedBy: uid,
+        };
+        if (data.clientId !== undefined && data.clientId !== "") {
+          spUpdates.clientId = data.clientId;
+          changedFields.push("clientId");
+        }
+        if (data.clientSecret !== undefined && data.clientSecret !== "") {
+          spUpdates.clientSecret = data.clientSecret;
+          changedFields.push("clientSecret");
+        }
+        if (data.walletId !== undefined && data.walletId !== "") {
+          spUpdates.walletId = data.walletId;
+          changedFields.push("walletId");
+        }
+        if (data.isLive !== undefined) {
+          spUpdates.isLive = Boolean(data.isLive);
+          changedFields.push("isLive");
+        }
+        if (newSingPayWebhookSecret) {
+          spUpdates.webhookSecret = newSingPayWebhookSecret;
+          changedFields.push("webhookSecret");
+        }
+        if (normalizedDisbursementId !== undefined) {
+          spUpdates.disbursementId = normalizedDisbursementId;
+          changedFields.push("disbursementId");
+          disbursementChanged = true;
+          newDisbursementMasked = maskIdentifier(normalizedDisbursementId);
+        }
+        tx.set(singpayConfigRef, spUpdates, {merge: true});
+      }
 
       // Ligne d'audit (sans aucune valeur secrète)
       const auditRef = db.collection("gateway_audit").doc();
@@ -816,18 +1119,22 @@ export const saveGatewayConfig = onCall(
         disbursementChanged,
         oldDisbursementMasked,
         newDisbursementMasked,
-        version,
+        version: singpayVersion || ((currentMypvit.version as number) || 0) + 1,
       });
 
       return {
         success: true,
-        version,
+        version: singpayVersion || ((currentMypvit.version as number) || 0) + 1,
         changedFields,
         webhookUrl: generatedWebhookUrl,
+        mypvitWebhookUrl: generatedMypvitWebhookUrl,
       };
     });
 
     clearSingPayConfigCache();
+    clearMyPvitConfigCache();
+    clearMyPvitDynamicSecretCache();
+    clearGatewaySelectionCache();
     return result;
   }
 );
@@ -871,6 +1178,9 @@ export {calculateServerPrice};
 
 export interface PaymentOutcome {
   status: "INITIATING" | "PENDING" | "SUCCESS" | "FAILED" | "EXPIRED" | "NEEDS_REVIEW";
+  gateway?: PaymentGatewayId;
+  providerStatus?: string;
+  providerResult?: string | null;
   singpayStatus?: string;
   singpayResult?: string | null;
   errorReason?: string;
@@ -921,7 +1231,7 @@ export async function settlePayment(
         );
         outcome.status = "NEEDS_REVIEW";
         outcome.errorReason = outcome.amountReceived === undefined
-          ? `Montant non retourné par SingPay (attendu ${payment.amount} FCFA)`
+          ? `Montant non retourné par la passerelle (attendu ${payment.amount} FCFA)`
           : `Incohérence montant: attendu ${payment.amount} FCFA, reçu ${outcome.amountReceived} FCFA`;
       }
     }
@@ -960,6 +1270,9 @@ export async function settlePayment(
         status: outcome.status,
         updatedAt: nowIso,
       };
+      if (outcome.gateway) updates.gateway = outcome.gateway;
+      if (outcome.providerStatus) updates.providerStatus = outcome.providerStatus;
+      if (outcome.providerResult !== undefined) updates.providerResult = outcome.providerResult;
       if (outcome.singpayStatus) updates.singpayStatus = outcome.singpayStatus;
       if (outcome.singpayResult !== undefined) updates.singpayResult = outcome.singpayResult;
       if (outcome.errorReason) updates.errorReason = outcome.errorReason;
@@ -1032,6 +1345,9 @@ export async function settlePayment(
       attributedAt: nowIso,
       updatedAt: nowIso,
     };
+    if (outcome.gateway) paymentUpdates.gateway = outcome.gateway;
+    if (outcome.providerStatus) paymentUpdates.providerStatus = outcome.providerStatus;
+    if (outcome.providerResult !== undefined) paymentUpdates.providerResult = outcome.providerResult;
     if (outcome.singpayStatus) paymentUpdates.singpayStatus = outcome.singpayStatus;
     if (outcome.singpayResult !== undefined) paymentUpdates.singpayResult = outcome.singpayResult;
     if (outcome.amountReceived !== undefined) paymentUpdates.amountReceived = outcome.amountReceived;
@@ -1546,71 +1862,103 @@ export function validateAdTargetForPayment(
 }
 
 /**
- * 4. Passerelle SingPay Gabon (Phase 3 : Initiation sécurisée, idempotente et traçable)
+ * 4. Passerelle de Paiement Unifiée (myPvit par défaut + SingPay en repli)
  */
-export const initiateSingPayPayment = onCall(
-  {
-    cors: true,
-    secrets: [
-      singpayClientId,
-      singpayClientSecret,
-      singpayWalletId,
-      singpayDisbursementId,
-    ],
-  },
-  async (request) => {
-    // Exiger une session connectée (Phase 3)
-    if (!request.auth || !request.auth.uid) {
+const PAYMENT_CALLABLE_SECRETS = [
+  ...MYPVIT_SECRETS,
+  singpayClientId,
+  singpayClientSecret,
+  singpayWalletId,
+  singpayDisbursementId,
+];
+
+async function handleInitiatePayment(request: {
+  auth?: { uid?: string; token?: Record<string, unknown> };
+  data?: unknown;
+}) {
+  // Exiger une session connectée (Phase 3)
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentification requise pour initier un paiement."
+    );
+  }
+  const callerUid = request.auth.uid;
+
+  const {
+    productId,
+    metadata,
+    phoneNumber,
+    operator,
+    idempotencyKey,
+  } = (request.data || {}) as {
+    productId?: unknown;
+    metadata?: Record<string, unknown>;
+    phoneNumber?: unknown;
+    operator?: unknown;
+    idempotencyKey?: unknown;
+  };
+
+  // 3.1 Refuser si productId est absent (supprime tout repli sur amount ou description client)
+  if (!productId || typeof productId !== "string") {
+    throw new HttpsError("invalid-argument", "Produit requis.");
+  }
+
+  const activeGateway = await getActivePaymentGateway();
+  const mypvitCfg = activeGateway === "mypvit" ? await getMyPvitConfig() : null;
+  const singpayCfg = activeGateway === "singpay" ? await getSingPayConfig() : null;
+
+  // 3.7 Interrupteur isLive : si faux, refuser immédiatement
+  const isLive = activeGateway === "mypvit" ? mypvitCfg!.isLive : singpayCfg!.isLive;
+  if (isLive === false) {
+    throw new HttpsError(
+      "unavailable",
+      "Les paiements sont temporairement suspendus."
+    );
+  }
+
+  const requestedOperator: MyPvitOperatorCode =
+    operator === "VISA_MASTERCARD"
+      ? "VISA_MASTERCARD"
+      : operator === "AIRTEL_MONEY"
+        ? "AIRTEL_MONEY"
+        : "MOOV_MONEY";
+
+  if (activeGateway === "singpay") {
+    if (requestedOperator === "VISA_MASTERCARD") {
       throw new HttpsError(
-        "unauthenticated",
-        "Authentification requise pour initier un paiement."
+        "failed-precondition",
+        "Le paiement par carte Visa / Mastercard nécessite la passerelle myPvit."
       );
     }
-    const callerUid = request.auth.uid;
-
-    const {
-      productId,
-      metadata,
-      phoneNumber,
-      operator,
-      idempotencyKey,
-    } = (request.data || {}) as {
-      productId?: unknown;
-      metadata?: Record<string, unknown>;
-      phoneNumber?: unknown;
-      operator?: unknown;
-      idempotencyKey?: unknown;
-    };
-
-    // 3.1 Refuser si productId est absent (supprime tout repli sur amount ou description client)
-    if (!productId || typeof productId !== "string") {
-      throw new HttpsError("invalid-argument", "Produit requis.");
-    }
-
-    if (!phoneNumber) {
-      throw new HttpsError("invalid-argument", "Numéro de téléphone requis.");
-    }
-
-    // 3.7 Interrupteur isLive : si faux, refuser immédiatement
-    const cfg = await getSingPayConfig();
-    if (cfg.isLive === false) {
-      throw new HttpsError(
-        "unavailable",
-        "Les paiements sont temporairement suspendus."
-      );
-    }
-
-    const requestedOperator =
-      operator === "AIRTEL_MONEY" ? "AIRTEL_MONEY" : "MOOV_MONEY";
-
     if (requestedOperator === "MOOV_MONEY" && !MOOV_PAYMENT_ENABLED) {
       throw new HttpsError(
         "failed-precondition",
         "Le paiement Moov Money est temporairement en standby. Veuillez utiliser Airtel Money."
       );
     }
+  } else if (mypvitCfg) {
+    const availability = getMyPvitOperatorAvailability(mypvitCfg);
+    if (!availability[requestedOperator]) {
+      const label =
+        requestedOperator === "VISA_MASTERCARD"
+          ? "Visa / Mastercard (compte opération + URLs Link/redirection)"
+          : requestedOperator === "AIRTEL_MONEY"
+            ? "Airtel Money (compte opération)"
+            : "Moov Money (compte opération)";
+      throw new HttpsError(
+        "failed-precondition",
+        `L'opérateur ${label} n'est pas encore configuré sur myPvit.`
+      );
+    }
+  }
 
-    const {rawDigits} = normalizeGabonPhone(String(phoneNumber));
+  let rawDigits = "";
+  if (requestedOperator !== "VISA_MASTERCARD") {
+    if (!phoneNumber) {
+      throw new HttpsError("invalid-argument", "Numéro de téléphone requis.");
+    }
+    rawDigits = normalizeGabonPhone(String(phoneNumber)).rawDigits;
 
     // P12 : Validation stricte des 8 chiffres gabonais côté serveur
     if (!/^\d{8}$/.test(rawDigits)) {
@@ -1637,329 +1985,426 @@ export const initiateSingPayPayment = onCall(
         "Numéro Airtel Money invalide (préfixes requis: 074, 076, 077)."
       );
     }
+  } else if (phoneNumber) {
+    const candidateDigits = normalizeGabonPhone(String(phoneNumber)).rawDigits;
+    if (/^\d{8}$/.test(candidateDigits)) {
+      rawDigits = candidateDigits;
+    }
+  }
 
-    const db = getFirestore();
-    const userDoc = await db.collection("users").doc(request.auth.uid).get();
-    const userData = userDoc.exists ? userDoc.data() || {} : {};
+  const db = getFirestore();
+  const userDoc = await db.collection("users").doc(callerUid).get();
+  const userData = userDoc.exists ? userDoc.data() || {} : {};
 
-    // 3.2 Contrôle de l'annonce si metadata.adId est présent (P0)
-    let adData: Record<string, unknown> | null = null;
-    const cleanAdId =
-      metadata && typeof metadata.adId === "string" ? metadata.adId.trim() : "";
-    if (cleanAdId) {
-      const adDoc = await db.collection("ads").doc(cleanAdId).get();
-      const isSuperOrAdmin =
-        request.auth.token.role === "SUPER_ADMIN" ||
-        request.auth.token.role === "SUPER ADMIN" ||
-        request.auth.token.role === "ADMIN" ||
-        userData.role === "SUPER_ADMIN" ||
-        userData.role === "SUPER ADMIN" ||
-        userData.role === "ADMIN";
+  // 3.2 Contrôle de l'annonce si metadata.adId est présent (P0)
+  let adData: Record<string, unknown> | null = null;
+  const cleanAdId =
+    metadata && typeof metadata.adId === "string" ? metadata.adId.trim() : "";
+  if (cleanAdId) {
+    const adDoc = await db.collection("ads").doc(cleanAdId).get();
+    const isSuperOrAdmin =
+      request.auth.token?.role === "SUPER_ADMIN" ||
+      request.auth.token?.role === "SUPER ADMIN" ||
+      request.auth.token?.role === "ADMIN" ||
+      userData.role === "SUPER_ADMIN" ||
+      userData.role === "SUPER ADMIN" ||
+      userData.role === "ADMIN";
 
-      const check = validateAdTargetForPayment(
-        productId,
-        cleanAdId,
-        adDoc.exists,
-        adDoc.exists ? (adDoc.data() || {}) : null,
-        request.auth.uid,
-        isSuperOrAdmin
-      );
-      if (!check.isValid && check.error) {
-        throw new HttpsError(check.error.code as any, check.error.message);
-      }
-
-      if (adDoc.exists) {
-        adData = adDoc.data() || {};
-        if (productId === "AD_REACTIVATE") {
-          assertReactivatableAd(adData);
-        }
-      }
+    const check = validateAdTargetForPayment(
+      productId,
+      cleanAdId,
+      adDoc.exists,
+      adDoc.exists ? (adDoc.data() || {}) : null,
+      callerUid,
+      isSuperOrAdmin
+    );
+    if (!check.isValid && check.error) {
+      throw new HttpsError(check.error.code as any, check.error.message);
     }
 
-    // 3.2 & 3.3 Construire le contexte et devis via quoteOrder
-    const priceContext = buildPriceContext(userData, adData);
-    let quote: Quote;
-    try {
-      quote = quoteOrder(productId, metadata, priceContext);
-    } catch (err) {
-      if (err instanceof PricingError) {
-        throw new HttpsError("invalid-argument", err.message);
-      }
-      throw err;
-    }
-
-    if (quote.amount <= 0 && !priceContext.isExempt && !quote.metadata.usesFreeQuota && quote.productId !== "AD_EXTEND") {
-      throw new HttpsError(
-        "invalid-argument",
-        "Le montant calculé par le serveur doit être supérieur à 0 FCFA."
-      );
-    }
-
-    // P7 : Vérification côté serveur du plafond d'annonces simultanées (3 / 4 / 7 / 10)
-    if (
-      quote.productId === "AD_PUBLISH" &&
-      !priceContext.isExempt &&
-      !quote.metadata.requiresSubscription
-    ) {
-      const maxSimultaneous =
-        SIMULTANEOUS_AD_LIMITS[priceContext.effectiveTier] ?? 3;
-      const activeAdsSnap = await db
-        .collection("ads")
-        .where("userId", "==", callerUid)
-        .where("status", "in", ["ACTIVE", "PENDING_REVIEW"])
-        .get();
-      const countOther = activeAdsSnap.docs.filter(
-        (d) => d.id !== cleanAdId
-      ).length;
-      if (countOther >= maxSimultaneous) {
-        throw new HttpsError(
-          "failed-precondition",
-          `Plafond de ${maxSimultaneous} annonces simultanées atteint pour le forfait ${priceContext.effectiveTier}. Passez à un forfait supérieur pour publier davantage.`
-        );
+    if (adDoc.exists) {
+      adData = adDoc.data() || {};
+      if (productId === "AD_REACTIVATE") {
+        assertReactivatableAd(adData);
       }
     }
+  }
 
-    // 3.4 Idempotence : référence = BZB_<uid8>_<hash(idempotencyKey)>
-    const uid8 = callerUid.slice(0, 8);
-    const rawKey =
-      typeof idempotencyKey === "string" && idempotencyKey.trim()
-        ? idempotencyKey.trim()
-        : crypto.randomUUID();
-    const keyHash = crypto
-      .createHash("sha256")
-      .update(rawKey)
-      .digest("hex")
-      .slice(0, 12);
-    const serverReference = `BZB_${uid8}_${keyHash}`;
-
-    const clientMsisdn = formatSingPayClientMsisdn(rawDigits);
-    const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
-
-    // P12 : Les commandes à 0 FCFA (exonéré, quota gratuit, prolongation Business) ne doivent pas appeler SingPay
-    if (quote.amount <= 0) {
-      const zeroPayRef = db.collection("payments").doc(serverReference);
-      await zeroPayRef.set({
-        reference: serverReference,
-        userId: callerUid,
-        productId: quote.productId,
-        metadata: quote.metadata,
-        amount: 0,
-        lines: quote.lines,
-        operator: requestedOperator,
-        clientPhoneMasked: maskNumber(clientMsisdn),
-        status: "INITIATING",
-        attributed: false,
-        configVersion: cfg.version || 1,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        expiresAt,
-      }, {merge: true});
-      await settlePayment(serverReference, {
-        status: "SUCCESS",
-        singpayStatus: "ZeroAmount",
-        singpayResult: "SUCCESS",
-        amountReceived: 0,
-      });
-      return {
-        reference: serverReference,
-        amount: 0,
-        expiresAt,
-        lines: quote.lines,
-        operator: requestedOperator,
-        status: "SUCCESS",
-      };
+  // 3.2 & 3.3 Construire le contexte et devis via quoteOrder
+  const priceContext = buildPriceContext(userData, adData);
+  let quote: Quote;
+  try {
+    quote = quoteOrder(productId, metadata, priceContext);
+  } catch (err) {
+    if (err instanceof PricingError) {
+      throw new HttpsError("invalid-argument", err.message);
     }
+    throw err;
+  }
 
-    // P12 : Limite de débit USSD push par numéro cible (max 5 pushs / 15 min)
-    const targetRateRef = db.collection("payment_rate_limits").doc(`msisdn_${rawDigits}`);
-    const nowMs = Date.now();
-    await db.runTransaction(async (tx) => {
-      const rSnap = await tx.get(targetRateRef);
-      const rData = rSnap.data() || {};
-      const windowStart = Number(rData.windowStart || 0);
-      const inWindow = nowMs - windowStart < 15 * 60 * 1000;
-      const count = inWindow ? Number(rData.count || 0) : 0;
-      if (count >= 5) {
-        throw new HttpsError(
-          "resource-exhausted",
-          "Trop de tentatives de paiement vers ce numéro. Patientez 15 minutes."
-        );
-      }
-      tx.set(targetRateRef, {
-        windowStart: inWindow ? windowStart : nowMs,
-        count: count + 1,
-        updatedAt: nowIso,
-      });
-    });
+  if (quote.amount <= 0 && !priceContext.isExempt && !quote.metadata.usesFreeQuota && quote.productId !== "AD_EXTEND") {
+    throw new HttpsError(
+      "invalid-argument",
+      "Le montant calculé par le serveur doit être supérieur à 0 FCFA."
+    );
+  }
 
-    const paymentRef = db.collection("payments").doc(serverReference);
-
-    // Vérification d'idempotence et création INITIATING dans une transaction
-    const idempotencyCheck = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(paymentRef);
-      if (snap.exists) {
-        const d = snap.data() || {};
-        if (d.userId === callerUid) {
-          return {
-            exists: true,
-            reference: d.reference,
-            amount: d.amount,
-            expiresAt: d.expiresAt,
-            lines: d.lines || [],
-            operator: d.operator,
-            status: d.status,
-          };
-        } else {
-          throw new HttpsError("already-exists", "Référence de paiement déjà utilisée.");
-        }
-      }
-
-      // 3.5 Créer payments/{ref} en INITIATING avant l'appel SingPay
-      tx.set(paymentRef, {
-        reference: serverReference,
-        userId: callerUid,
-        productId: quote.productId,
-        metadata: quote.metadata,
-        amount: quote.amount,
-        lines: quote.lines,
-        operator: requestedOperator,
-        clientPhoneMasked: maskNumber(clientMsisdn),
-        status: "INITIATING",
-        attributed: false,
-        configVersion: cfg.version || 1,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        expiresAt,
-      });
-
-      return {exists: false};
-    });
-
-    if (idempotencyCheck.exists) {
-      return {
-        reference: idempotencyCheck.reference,
-        amount: idempotencyCheck.amount,
-        expiresAt: idempotencyCheck.expiresAt,
-        lines: idempotencyCheck.lines,
-        operator: idempotencyCheck.operator,
-        status: idempotencyCheck.status,
-      };
-    }
-
-    // Vérifier s'il existe déjà un paiement INITIATING ou PENDING récent (< 3 min)
-    const recentPayments = await db
-      .collection("payments")
+  // P7 : Vérification côté serveur du plafond d'annonces simultanées (3 / 4 / 7 / 10)
+  if (
+    quote.productId === "AD_PUBLISH" &&
+    !priceContext.isExempt &&
+    !quote.metadata.requiresSubscription
+  ) {
+    const maxSimultaneous =
+      SIMULTANEOUS_AD_LIMITS[priceContext.effectiveTier] ?? 3;
+    const activeAdsSnap = await db
+      .collection("ads")
       .where("userId", "==", callerUid)
-      .where("status", "in", ["INITIATING", "PENDING"])
+      .where("status", "in", ["ACTIVE", "PENDING_REVIEW"])
       .get();
-
-    const duplicate = recentPayments.docs.find((doc) => {
-      if (doc.id === serverReference) return false;
-      const d = doc.data();
-      const createdTime = new Date(d.createdAt).getTime();
-      if (Date.now() - createdTime > 3 * 60 * 1000) return false;
-      const sameProduct = d.productId === quote.productId;
-      const sameAd =
-        (!quote.metadata.adId && !d.metadata?.adId) ||
-        quote.metadata.adId === d.metadata?.adId;
-      return sameProduct && sameAd;
-    });
-
-    if (duplicate) {
-      await paymentRef.delete().catch(() => {});
-      throw new HttpsError(
-        "already-exists",
-        "Un paiement est déjà en cours pour cette demande. Veuillez patienter ou vérifier votre téléphone."
-      );
-    }
-
-    // Récupération des clés SingPay
-    const clientId = cfg.clientId;
-    const clientSecret = cfg.clientSecret;
-    const walletId = cfg.walletId;
-
-    if (!clientId || !clientSecret || !walletId) {
-      await paymentRef.update({
-        status: "FAILED",
-        errorReason: "Identifiants SingPay non configurés sur le serveur.",
-        updatedAt: new Date().toISOString(),
-      });
+    const countOther = activeAdsSnap.docs.filter(
+      (d) => d.id !== cleanAdId
+    ).length;
+    if (countOther >= maxSimultaneous) {
       throw new HttpsError(
         "failed-precondition",
-        "Identifiants SingPay non configurés sur le serveur."
+        `Plafond de ${maxSimultaneous} annonces simultanées atteint pour le forfait ${priceContext.effectiveTier}. Passez à un forfait supérieur pour publier davantage.`
       );
     }
+  }
 
-    const disbursementId = String(cfg.disbursementId || "").trim();
-    if (!disbursementId) {
-      await paymentRef.update({
-        status: "FAILED",
-        errorReason: "Disbursement ID SingPay non configuré sur le serveur.",
-        updatedAt: new Date().toISOString(),
-      });
-      throw new HttpsError(
-        "failed-precondition",
-        "Disbursement ID SingPay non configuré sur le serveur."
-      );
-    }
+  // 3.4 Idempotence : myPvit exige alphanumérique <= 20 caractères ; SingPay garde BZB_<uid8>_<hash12>
+  const rawKey =
+    typeof idempotencyKey === "string" && idempotencyKey.trim()
+      ? idempotencyKey.trim()
+      : crypto.randomUUID();
+  const uid8 = callerUid.slice(0, 8);
+  const keyHash = crypto
+    .createHash("sha256")
+    .update(rawKey)
+    .digest("hex")
+    .slice(0, 12);
+  const serverReference =
+    activeGateway === "mypvit"
+      ? generateMyPvitReference(callerUid, rawKey)
+      : `BZB_${uid8}_${keyHash}`;
 
-    const paymentPayload = buildSingPayPaymentPayload({
-      amount: quote.amount,
+  const resolvedDigits = /^\d{8}$/.test(rawDigits)
+    ? rawDigits
+    : (() => {
+        const profileDigits = normalizeGabonPhone(String(userData.phoneNumber || "")).rawDigits;
+        return /^\d{8}$/.test(profileDigits) ? profileDigits : "74000000";
+      })();
+
+  const clientMsisdn =
+    activeGateway === "mypvit"
+      ? formatMyPvitCustomerNumber(resolvedDigits)
+      : formatSingPayClientMsisdn(resolvedDigits);
+  const maskedClientPhone =
+    requestedOperator === "VISA_MASTERCARD" && !rawDigits
+      ? "CARTE"
+      : maskNumber(clientMsisdn);
+  const configVersion =
+    activeGateway === "mypvit"
+      ? (mypvitCfg!.version || 1)
+      : (singpayCfg!.version || 1);
+  const nowIso = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+
+  // P12 : Les commandes à 0 FCFA (exonéré, quota gratuit, prolongation Business) ne doivent pas appeler la passerelle
+  if (quote.amount <= 0) {
+    const zeroPayRef = db.collection("payments").doc(serverReference);
+    await zeroPayRef.set({
       reference: serverReference,
-      rawDigits,
-      walletId,
-      disbursementId,
+      gateway: activeGateway,
+      userId: callerUid,
+      productId: quote.productId,
+      metadata: quote.metadata,
+      amount: 0,
+      lines: quote.lines,
+      operator: requestedOperator,
+      clientPhoneMasked: maskedClientPhone,
+      status: "INITIATING",
+      attributed: false,
+      configVersion,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt,
+    }, {merge: true});
+    await settlePayment(serverReference, {
+      status: "SUCCESS",
+      gateway: activeGateway,
+      providerStatus: "ZeroAmount",
+      providerResult: "SUCCESS",
+      singpayStatus: "ZeroAmount",
+      singpayResult: "SUCCESS",
+      amountReceived: 0,
+    });
+    return {
+      reference: serverReference,
+      amount: 0,
+      expiresAt,
+      lines: quote.lines,
+      operator: requestedOperator,
+      gateway: activeGateway,
+      status: "SUCCESS",
+    };
+  }
+
+  // P12 : Limite de débit par numéro cible (ou utilisateur pour carte) (max 5 pushs / 15 min)
+  const rateLimitDocId =
+    requestedOperator === "VISA_MASTERCARD"
+      ? `user_${callerUid}`
+      : `msisdn_${resolvedDigits}`;
+  const targetRateRef = db.collection("payment_rate_limits").doc(rateLimitDocId);
+  const nowMs = Date.now();
+  await db.runTransaction(async (tx) => {
+    const rSnap = await tx.get(targetRateRef);
+    const rData = rSnap.data() || {};
+    const windowStart = Number(rData.windowStart || 0);
+    const inWindow = nowMs - windowStart < 15 * 60 * 1000;
+    const count = inWindow ? Number(rData.count || 0) : 0;
+    if (count >= 5) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "Trop de tentatives de paiement vers ce numéro. Patientez 15 minutes."
+      );
+    }
+    tx.set(targetRateRef, {
+      windowStart: inWindow ? windowStart : nowMs,
+      count: count + 1,
+      updatedAt: nowIso,
+    });
+  });
+
+  const paymentRef = db.collection("payments").doc(serverReference);
+
+  // Vérification d'idempotence et création INITIATING dans une transaction
+  const idempotencyCheck = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(paymentRef);
+    if (snap.exists) {
+      const d = snap.data() || {};
+      if (d.userId === callerUid) {
+        return {
+          exists: true,
+          reference: d.reference,
+          amount: d.amount,
+          expiresAt: d.expiresAt,
+          lines: d.lines || [],
+          operator: d.operator,
+          gateway: d.gateway || activeGateway,
+          status: d.status,
+          checkoutUrl: (d.checkoutUrl as string | undefined) || undefined,
+        };
+      } else {
+        throw new HttpsError("already-exists", "Référence de paiement déjà utilisée.");
+      }
+    }
+
+    // 3.5 Créer payments/{ref} en INITIATING avant l'appel passerelle
+    tx.set(paymentRef, {
+      reference: serverReference,
+      gateway: activeGateway,
+      userId: callerUid,
+      productId: quote.productId,
+      metadata: quote.metadata,
+      amount: quote.amount,
+      lines: quote.lines,
+      operator: requestedOperator,
+      clientPhoneMasked: maskedClientPhone,
+      status: "INITIATING",
+      attributed: false,
+      configVersion,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt,
     });
 
-    const operatorEndpointCode =
-      requestedOperator === "AIRTEL_MONEY" ? "74" : "62";
-    const paymentUrl = `https://gateway.singpay.ga/v1/${operatorEndpointCode}/paiement`;
+    return {exists: false};
+  });
 
-    // 3.6 Appel SingPay via singpayFetch (20s timeout, aucun retry)
-    try {
-      const resp = await singpayFetch(
-        paymentUrl,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-client-id": clientId,
-            "x-client-secret": clientSecret,
-            "x-wallet": walletId,
-          },
-          body: JSON.stringify(paymentPayload),
-        },
-        20000
+  if (idempotencyCheck.exists) {
+    return {
+      reference: idempotencyCheck.reference,
+      amount: idempotencyCheck.amount,
+      expiresAt: idempotencyCheck.expiresAt,
+      lines: idempotencyCheck.lines,
+      operator: idempotencyCheck.operator,
+      gateway: idempotencyCheck.gateway,
+      status: idempotencyCheck.status,
+      checkoutUrl: idempotencyCheck.checkoutUrl,
+    };
+  }
+
+  // Vérifier s'il existe déjà un paiement INITIATING ou PENDING récent (< 3 min)
+  const recentPayments = await db
+    .collection("payments")
+    .where("userId", "==", callerUid)
+    .where("status", "in", ["INITIATING", "PENDING"])
+    .get();
+
+  const duplicate = recentPayments.docs.find((doc) => {
+    if (doc.id === serverReference) return false;
+    const d = doc.data();
+    const createdTime = new Date(d.createdAt).getTime();
+    if (Date.now() - createdTime > 3 * 60 * 1000) return false;
+    const sameProduct = d.productId === quote.productId;
+    const sameAd =
+      (!quote.metadata.adId && !d.metadata?.adId) ||
+      quote.metadata.adId === d.metadata?.adId;
+    return sameProduct && sameAd;
+  });
+
+  if (duplicate) {
+    await paymentRef.delete().catch(() => {});
+    throw new HttpsError(
+      "already-exists",
+      "Un paiement est déjà en cours pour cette demande. Veuillez patienter ou vérifier votre téléphone."
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // FLUX A : PASSERELLE MYPVIT (PAR DÉFAUT)
+  // -------------------------------------------------------------------------
+  if (activeGateway === "mypvit" && mypvitCfg) {
+    const opCreds = resolveMyPvitOperatorCredentials(mypvitCfg, requestedOperator);
+    if (!isMyPvitConfigured(mypvitCfg) || !opCreds.operationAccountCode) {
+      await paymentRef.update({
+        status: "FAILED",
+        errorReason: "Identifiants myPvit non configurés sur le serveur.",
+        updatedAt: new Date().toISOString(),
+      });
+      throw new HttpsError(
+        "failed-precondition",
+        "Identifiants myPvit non configurés sur le serveur."
       );
+    }
 
-      const responseText = await resp.text();
-      let responseJson: SingPayResponsePayload | null = null;
-      try {
-        responseJson = JSON.parse(responseText);
-      } catch {
-        // format texte
+    try {
+      if (requestedOperator === "VISA_MASTERCARD") {
+        const linkPayload = buildMyPvitLinkPayload({
+          amount: quote.amount,
+          reference: serverReference,
+          rawDigits: resolvedDigits,
+          operationAccountCode: opCreds.operationAccountCode,
+          callbackUrlCode: mypvitCfg.callbackUrlCode,
+          successRedirectionUrlCode: mypvitCfg.successRedirectionUrlCode,
+          failedRedirectionUrlCode: mypvitCfg.failedRedirectionUrlCode,
+          freeInfo: quote.productId,
+        });
+
+        const linkRes = await executeMyPvitLinkPost(
+          mypvitCfg,
+          linkPayload,
+          20000,
+          opCreds.secretPassword
+        );
+        const linkJson = linkRes.data;
+        const rawRespStatus = String(linkJson?.status || "").trim().toUpperCase();
+        if (
+          !linkRes.ok ||
+          !linkRes.checkoutUrl ||
+          rawRespStatus === "FAILED" ||
+          rawRespStatus === "ERROR"
+        ) {
+          const errorMsg =
+            linkJson?.message ||
+            linkJson?.error ||
+            linkRes.rawText ||
+            `Erreur lien myPvit Visa/Mastercard code HTTP ${linkRes.statusCode}`;
+
+          await paymentRef.update({
+            status: "FAILED",
+            errorReason: errorMsg,
+            providerStatus: rawRespStatus || String(linkRes.statusCode),
+            mypvitOperationAccountCode: opCreds.operationAccountCode,
+            updatedAt: new Date().toISOString(),
+          });
+
+          throw new HttpsError("internal", `myPvit: ${errorMsg}`);
+        }
+
+        const mypvitTxId = String(
+          linkJson?.reference ||
+            linkJson?.reference_id ||
+            linkJson?.transactionId ||
+            linkJson?.transaction_id ||
+            ""
+        ).trim();
+
+        await db.runTransaction(async (transaction) => {
+          const pSnap = await transaction.get(paymentRef);
+          if (!pSnap.exists) return;
+          const currentSt = String(pSnap.data()?.status || "INITIATING").toUpperCase();
+          if (currentSt === "INITIATING") {
+            transaction.update(paymentRef, {
+              status: "PENDING",
+              mypvitTransactionId: mypvitTxId,
+              mypvitOperationAccountCode: opCreds.operationAccountCode,
+              checkoutUrl: linkRes.checkoutUrl,
+              providerStatus: rawRespStatus || "PENDING",
+              providerResult: linkJson?.status_code ? String(linkJson.status_code) : null,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        });
+
+        return {
+          reference: serverReference,
+          amount: quote.amount,
+          expiresAt,
+          lines: quote.lines,
+          operator: requestedOperator,
+          gateway: "mypvit" as PaymentGatewayId,
+          checkoutUrl: linkRes.checkoutUrl,
+        };
       }
 
-      if (!resp.ok || !responseJson?.status?.success) {
+      const mypvitPayload = buildMyPvitPaymentPayload({
+        amount: quote.amount,
+        reference: serverReference,
+        operator: requestedOperator,
+        rawDigits: resolvedDigits,
+        operationAccountCode: opCreds.operationAccountCode,
+        callbackUrlCode: mypvitCfg.callbackUrlCode,
+        freeInfo: quote.productId,
+      });
+
+      const postRes = await executeMyPvitPaymentPost(
+        mypvitCfg,
+        mypvitPayload,
+        20000,
+        opCreds.secretPassword
+      );
+      const responseJson = postRes.data;
+      const rawRespStatus = String(responseJson?.status || "").trim().toUpperCase();
+      if (!postRes.ok || rawRespStatus === "FAILED" || rawRespStatus === "ERROR") {
         const errorMsg =
-          responseJson?.status?.message ||
           responseJson?.message ||
-          responseText ||
-          `Erreur SingPay code HTTP ${resp.status}`;
+          responseJson?.error ||
+          postRes.rawText ||
+          `Erreur myPvit code HTTP ${postRes.statusCode}`;
 
         await paymentRef.update({
           status: "FAILED",
           errorReason: errorMsg,
+          providerStatus: rawRespStatus || String(postRes.statusCode),
+          mypvitOperationAccountCode: opCreds.operationAccountCode,
           updatedAt: new Date().toISOString(),
         });
 
-        throw new HttpsError("internal", `SingPay: ${errorMsg}`);
+        throw new HttpsError("internal", `myPvit: ${errorMsg}`);
       }
 
-      const singpayTx = responseJson.transaction || {};
-      const singpayTxId = singpayTx.id || singpayTx._id || "";
+      const mypvitTxId = String(
+        responseJson?.reference_id ||
+          responseJson?.transactionId ||
+          responseJson?.transaction_id ||
+          ""
+      ).trim();
 
+      // Remarque : même si /rest retourne status="SUCCESS" pour l'accusé d'envoi USSD,
+      // la transaction passe en PENDING jusqu'à confirmation finale via webhook ou GET /status.
       await db.runTransaction(async (transaction) => {
         const pSnap = await transaction.get(paymentRef);
         if (!pSnap.exists) return;
@@ -1967,37 +2412,181 @@ export const initiateSingPayPayment = onCall(
         if (currentSt === "INITIATING") {
           transaction.update(paymentRef, {
             status: "PENDING",
-            singpayTransactionId: singpayTxId,
-            singpayStatus: singpayTx.status || "Start",
-            singpayResult: singpayTx.result || null,
+            mypvitTransactionId: mypvitTxId,
+            mypvitOperationAccountCode: opCreds.operationAccountCode,
+            providerStatus: rawRespStatus || "PENDING",
+            providerResult: responseJson?.status_code ? String(responseJson.status_code) : null,
             updatedAt: new Date().toISOString(),
           });
         }
       });
 
-      // 3.8 Réponse : { reference, amount, expiresAt, lines, operator }
       return {
         reference: serverReference,
         amount: quote.amount,
         expiresAt,
         lines: quote.lines,
         operator: requestedOperator,
+        gateway: "mypvit" as PaymentGatewayId,
       };
     } catch (err: unknown) {
       if (err instanceof HttpsError) {
         throw err;
       }
       const e = err as Error;
-      // P1 : Ne pas marquer immédiatement FAILED lors d'un timeout ou erreur réseau vers SingPay
-      // car le push USSD a pu être émis côté opérateur. Conserver en PENDING pour la réconciliation.
+      // P1 : Conserver en PENDING lors d'un timeout ou erreur réseau vers myPvit pour réconciliation
       await paymentRef.update({
         status: "PENDING",
-        errorReason: e.message || "Erreur de communication SingPay (vérification en cours)",
+        errorReason: e.message || "Erreur de communication myPvit (vérification en cours)",
         updatedAt: new Date().toISOString(),
       }).catch(() => {});
-      throw new HttpsError("internal", `SingPay: ${e.message}`);
+      throw new HttpsError("internal", `myPvit: ${e.message}`);
     }
   }
+
+  // -------------------------------------------------------------------------
+  // FLUX B : PASSERELLE SINGPAY (REPLI / SECONDAIRE)
+  // -------------------------------------------------------------------------
+  const cfg = singpayCfg!;
+  const clientId = cfg.clientId;
+  const clientSecret = cfg.clientSecret;
+  const walletId = cfg.walletId;
+
+  if (!clientId || !clientSecret || !walletId) {
+    await paymentRef.update({
+      status: "FAILED",
+      errorReason: "Identifiants SingPay non configurés sur le serveur.",
+      updatedAt: new Date().toISOString(),
+    });
+    throw new HttpsError(
+      "failed-precondition",
+      "Identifiants SingPay non configurés sur le serveur."
+    );
+  }
+
+  const disbursementId = String(cfg.disbursementId || "").trim();
+  if (!disbursementId) {
+    await paymentRef.update({
+      status: "FAILED",
+      errorReason: "Disbursement ID SingPay non configuré sur le serveur.",
+      updatedAt: new Date().toISOString(),
+    });
+    throw new HttpsError(
+      "failed-precondition",
+      "Disbursement ID SingPay non configuré sur le serveur."
+    );
+  }
+
+  const paymentPayload = buildSingPayPaymentPayload({
+    amount: quote.amount,
+    reference: serverReference,
+    rawDigits,
+    walletId,
+    disbursementId,
+  });
+
+  const operatorEndpointCode =
+    requestedOperator === "AIRTEL_MONEY" ? "74" : "62";
+  const paymentUrl = `https://gateway.singpay.ga/v1/${operatorEndpointCode}/paiement`;
+
+  // 3.6 Appel SingPay via singpayFetch (20s timeout, aucun retry)
+  try {
+    const resp = await singpayFetch(
+      paymentUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-client-id": clientId,
+          "x-client-secret": clientSecret,
+          "x-wallet": walletId,
+        },
+        body: JSON.stringify(paymentPayload),
+      },
+      20000
+    );
+
+    const responseText = await resp.text();
+    let responseJson: SingPayResponsePayload | null = null;
+    try {
+      responseJson = JSON.parse(responseText);
+    } catch {
+      // format texte
+    }
+
+    if (!resp.ok || !responseJson?.status?.success) {
+      const errorMsg =
+        responseJson?.status?.message ||
+        responseJson?.message ||
+        responseText ||
+        `Erreur SingPay code HTTP ${resp.status}`;
+
+      await paymentRef.update({
+        status: "FAILED",
+        errorReason: errorMsg,
+        updatedAt: new Date().toISOString(),
+      });
+
+      throw new HttpsError("internal", `SingPay: ${errorMsg}`);
+    }
+
+    const singpayTx = responseJson.transaction || {};
+    const singpayTxId = singpayTx.id || singpayTx._id || "";
+
+    await db.runTransaction(async (transaction) => {
+      const pSnap = await transaction.get(paymentRef);
+      if (!pSnap.exists) return;
+      const currentSt = String(pSnap.data()?.status || "INITIATING").toUpperCase();
+      if (currentSt === "INITIATING") {
+        transaction.update(paymentRef, {
+          status: "PENDING",
+          singpayTransactionId: singpayTxId,
+          singpayStatus: singpayTx.status || "Start",
+          singpayResult: singpayTx.result || null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    });
+
+    // 3.8 Réponse : { reference, amount, expiresAt, lines, operator, gateway }
+    return {
+      reference: serverReference,
+      amount: quote.amount,
+      expiresAt,
+      lines: quote.lines,
+      operator: requestedOperator,
+      gateway: "singpay" as PaymentGatewayId,
+    };
+  } catch (err: unknown) {
+    if (err instanceof HttpsError) {
+      throw err;
+    }
+    const e = err as Error;
+    // P1 : Ne pas marquer immédiatement FAILED lors d'un timeout ou erreur réseau vers SingPay
+    // car le push USSD a pu être émis côté opérateur. Conserver en PENDING pour la réconciliation.
+    await paymentRef.update({
+      status: "PENDING",
+      errorReason: e.message || "Erreur de communication SingPay (vérification en cours)",
+      updatedAt: new Date().toISOString(),
+    }).catch(() => {});
+    throw new HttpsError("internal", `SingPay: ${e.message}`);
+  }
+}
+
+export const initiatePayment = onCall(
+  {
+    cors: true,
+    secrets: PAYMENT_CALLABLE_SECRETS,
+  },
+  handleInitiatePayment
+);
+
+export const initiateSingPayPayment = onCall(
+  {
+    cors: true,
+    secrets: PAYMENT_CALLABLE_SECRETS,
+  },
+  handleInitiatePayment
 );
 
 export interface MappedPaymentResult {
@@ -2074,172 +2663,742 @@ export function mapSingPayResult(
 }
 
 /**
- * 5. Vérification du statut d'une transaction SingPay (Phase 5.1).
+ * 5. Vérification unifiée du statut d'une transaction (myPvit et SingPay).
  */
-export const checkSingPayPaymentStatus = onCall(
-  {
-    cors: true,
-    secrets: [
-      singpayClientId,
-      singpayClientSecret,
-      singpayWalletId,
-    ],
-  },
-  async (request) => {
-    // 5.1 Exiger l'authentification
-    if (!request.auth || !request.auth.uid) {
-      throw new HttpsError(
-        "unauthenticated",
-        "Authentification requise pour vérifier le statut d'un paiement."
-      );
-    }
-
-    const {reference} = (request.data || {}) as { reference?: unknown };
-
-    // 5.1 N'accepter que reference (plus d'identifiant libre)
-    if (!reference || typeof reference !== "string") {
-      throw new HttpsError(
-        "invalid-argument",
-        "Référence de paiement requise."
-      );
-    }
-
-    const db = getFirestore();
-    const paymentDocRef = db.collection("payments").doc(reference);
-    const snap = await paymentDocRef.get();
-    if (!snap.exists) {
-      throw new HttpsError("not-found", "Paiement introuvable.");
-    }
-
-    const paymentData = snap.data() || {};
-
-    // 5.1 Refuser si le paiement n'appartient pas à l'appelant, sauf admin
-    const isAdmin = await checkIsAdmin(request.auth.uid, request.auth);
-    if (paymentData.userId !== request.auth.uid && !isAdmin) {
-      throw new HttpsError(
-        "permission-denied",
-        "Accès refusé pour cette référence de paiement."
-      );
-    }
-
-    // 5.1 Si le statut est final, le renvoyer sans appeler SingPay
-    if (paymentData.status === "SUCCESS" || paymentData.status === "FAILED") {
-      return {
-        status: paymentData.status,
-        result: paymentData.singpayResult || (paymentData.status === "SUCCESS" ? "Success" : "Error"),
-        reference: paymentData.reference,
-        transactionId: paymentData.singpayTransactionId || "",
-        message:
-          paymentData.status === "SUCCESS"
-            ? "Paiement validé avec succès."
-            : paymentData.errorReason || "Paiement non abouti.",
-      };
-    }
-
-    // 5.1 Limiter à un appel SingPay toutes les 4 secondes par paiement
-    const lastCheckedAt = paymentData.lastCheckedAt
-      ? new Date(paymentData.lastCheckedAt as string).getTime()
-      : 0;
-    const now = Date.now();
-    if (now - lastCheckedAt < 4000) {
-      return {
-        status: (paymentData.status as string) || "PENDING",
-        result: (paymentData.singpayResult as string) || "",
-        reference: paymentData.reference,
-        transactionId: paymentData.singpayTransactionId || "",
-        throttled: true,
-      };
-    }
-
-    await paymentDocRef.set(
-      { lastCheckedAt: new Date(now).toISOString() },
-      { merge: true }
+async function handleCheckPaymentStatus(request: {
+  auth?: { uid?: string; token?: Record<string, unknown> };
+  data?: unknown;
+}) {
+  // 5.1 Exiger l'authentification
+  if (!request.auth || !request.auth.uid) {
+    throw new HttpsError(
+      "unauthenticated",
+      "Authentification requise pour vérifier le statut d'un paiement."
     );
+  }
 
-    const cfg = await getSingPayConfig();
-    const clientId = cfg.clientId;
-    const clientSecret = cfg.clientSecret;
-    const walletId = cfg.walletId;
+  const {reference} = (request.data || {}) as { reference?: unknown };
 
-    if (!clientId || !clientSecret) {
+  // 5.1 N'accepter que reference (plus d'identifiant libre)
+  if (!reference || typeof reference !== "string") {
+    throw new HttpsError(
+      "invalid-argument",
+      "Référence de paiement requise."
+    );
+  }
+
+  const db = getFirestore();
+  const paymentDocRef = db.collection("payments").doc(reference);
+  const snap = await paymentDocRef.get();
+  if (!snap.exists) {
+    throw new HttpsError("not-found", "Paiement introuvable.");
+  }
+
+  const paymentData = snap.data() || {};
+
+  // 5.1 Refuser si le paiement n'appartient pas à l'appelant, sauf admin
+  const isAdmin = await checkIsAdmin(request.auth.uid, request.auth);
+  if (paymentData.userId !== request.auth.uid && !isAdmin) {
+    throw new HttpsError(
+      "permission-denied",
+      "Accès refusé pour cette référence de paiement."
+    );
+  }
+
+  const payGateway: PaymentGatewayId =
+    paymentData.gateway === "mypvit"
+      ? "mypvit"
+      : paymentData.gateway === "singpay"
+        ? "singpay"
+        : paymentData.mypvitTransactionId
+          ? "mypvit"
+          : "singpay";
+
+  const storedTxId =
+    (paymentData.mypvitTransactionId as string) ||
+    (paymentData.singpayTransactionId as string) ||
+    "";
+
+  // 5.1 Si le statut est final, le renvoyer sans appeler la passerelle
+  if (paymentData.status === "SUCCESS" || paymentData.status === "FAILED") {
+    return {
+      status: paymentData.status,
+      result:
+        paymentData.providerResult ||
+        paymentData.singpayResult ||
+        (paymentData.status === "SUCCESS" ? "Success" : "Error"),
+      reference: paymentData.reference,
+      transactionId: storedTxId,
+      gateway: payGateway,
+      message:
+        paymentData.status === "SUCCESS"
+          ? "Paiement validé avec succès."
+          : paymentData.errorReason || "Paiement non abouti.",
+    };
+  }
+
+  // 5.1 Limiter à un appel passerelle toutes les 4 secondes par paiement
+  const lastCheckedAt = paymentData.lastCheckedAt
+    ? new Date(paymentData.lastCheckedAt as string).getTime()
+    : 0;
+  const now = Date.now();
+  if (now - lastCheckedAt < 4000) {
+    return {
+      status: (paymentData.status as string) || "PENDING",
+      result: (paymentData.providerResult as string) || (paymentData.singpayResult as string) || "",
+      reference: paymentData.reference,
+      transactionId: storedTxId,
+      gateway: payGateway,
+      throttled: true,
+    };
+  }
+
+  await paymentDocRef.set(
+    { lastCheckedAt: new Date(now).toISOString() },
+    { merge: true }
+  );
+
+  // -------------------------------------------------------------------------
+  // FLUX A : STATUT MYPVIT
+  // -------------------------------------------------------------------------
+  if (payGateway === "mypvit") {
+    const mypvitCfg = await getMyPvitConfig();
+    if (!isMyPvitConfigured(mypvitCfg)) {
       return {
         status: (paymentData.status as string) || "PENDING",
-        message: "Clés SingPay non configurées.",
+        gateway: "mypvit" as PaymentGatewayId,
+        message: "Clés myPvit non configurées.",
       };
-    }
-
-    const targetTxId = paymentData.singpayTransactionId as string;
-    let endpoint = "";
-    const headers: Record<string, string> = {
-      "x-client-id": clientId,
-      "x-client-secret": clientSecret,
-    };
-
-    if (targetTxId) {
-      endpoint = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(
-        targetTxId
-      )}`;
-    } else {
-      endpoint = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(
-        reference
-      )}`;
-      headers["x-wallet"] = walletId;
     }
 
     try {
-      const resp = await singpayFetch(endpoint, { method: "GET", headers }, 10000);
-      const responseText = await resp.text();
-      let responseJson: SingPayResponsePayload | null = null;
-      try {
-        responseJson = JSON.parse(responseText);
-      } catch {
-        // format brut
-      }
+      const opCreds = resolveMyPvitOperatorCredentials(
+        mypvitCfg,
+        String(paymentData.operator || "")
+      );
+      const opAccountCode =
+        String(paymentData.mypvitOperationAccountCode || "") ||
+        opCreds.operationAccountCode;
+      const statusRes = await queryMyPvitTransactionStatus(
+        mypvitCfg,
+        reference,
+        (paymentData.mypvitTransactionId as string) || "",
+        10000,
+        opAccountCode,
+        opCreds.secretPassword
+      );
 
-      if (!resp.ok) {
+      if (!statusRes.ok || !statusRes.data) {
         return {
           status: (paymentData.status as string) || "PENDING",
+          gateway: "mypvit" as PaymentGatewayId,
           message: "En attente de validation auprès de l'opérateur.",
         };
       }
 
-      const tx = responseJson?.transaction || {};
-      const mapped = mapSingPayResult(tx);
+      const mapped = mapMyPvitResult(statusRes.data);
+      const txIdReturned =
+        statusRes.data.transactionId ||
+        statusRes.data.reference_id ||
+        (paymentData.mypvitTransactionId as string) ||
+        "";
 
-      // 5.1 Passer par settlePayment
-      if (mapped.status !== "PENDING" || mapped.singpayStatus !== paymentData.singpayStatus) {
+      if (
+        mapped.status !== "PENDING" ||
+        mapped.providerStatus !== paymentData.providerStatus
+      ) {
         const settleRes = await settlePayment(reference, {
           status: mapped.status,
-          singpayStatus: mapped.singpayStatus,
-          singpayResult: mapped.result,
+          gateway: "mypvit",
+          providerStatus: mapped.providerStatus,
+          providerResult: mapped.result,
           errorReason: mapped.failureReason,
-          amountReceived: tx.amount !== undefined ? Number(tx.amount) : undefined,
+          amountReceived:
+            statusRes.data.amount !== undefined
+              ? Number(statusRes.data.amount)
+              : undefined,
         });
 
         return {
           status: settleRes.status,
           result: mapped.result,
-          singpayStatus: mapped.singpayStatus,
+          providerStatus: mapped.providerStatus,
           failureReason: mapped.failureReason || null,
-          transactionId: tx.id || targetTxId,
-          reference: tx.reference || reference,
+          transactionId: txIdReturned,
+          reference:
+            statusRes.data.merchant_reference_id ||
+            statusRes.data.merchantReferenceId ||
+            reference,
+          gateway: "mypvit" as PaymentGatewayId,
         };
       }
 
       return {
         status: (paymentData.status as string) || "PENDING",
         result: mapped.result,
-        singpayStatus: mapped.singpayStatus,
-        transactionId: tx.id || targetTxId,
-        reference: tx.reference || reference,
+        providerStatus: mapped.providerStatus,
+        transactionId: txIdReturned,
+        reference:
+          statusRes.data.merchant_reference_id ||
+          statusRes.data.merchantReferenceId ||
+          reference,
+        gateway: "mypvit" as PaymentGatewayId,
       };
     } catch (err: unknown) {
       const e = err as Error;
       return {
         status: (paymentData.status as string) || "PENDING",
+        gateway: "mypvit" as PaymentGatewayId,
         message: e.message,
       };
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // FLUX B : STATUT SINGPAY (REPLI / HISTORIQUE)
+  // -------------------------------------------------------------------------
+  const cfg = await getSingPayConfig();
+  const clientId = cfg.clientId;
+  const clientSecret = cfg.clientSecret;
+  const walletId = cfg.walletId;
+
+  if (!clientId || !clientSecret) {
+    return {
+      status: (paymentData.status as string) || "PENDING",
+      gateway: "singpay" as PaymentGatewayId,
+      message: "Clés SingPay non configurées.",
+    };
+  }
+
+  const targetTxId = paymentData.singpayTransactionId as string;
+  let endpoint = "";
+  const headers: Record<string, string> = {
+    "x-client-id": clientId,
+    "x-client-secret": clientSecret,
+  };
+
+  if (targetTxId) {
+    endpoint = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(
+      targetTxId
+    )}`;
+  } else {
+    endpoint = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(
+      reference
+    )}`;
+    headers["x-wallet"] = walletId;
+  }
+
+  try {
+    const resp = await singpayFetch(endpoint, { method: "GET", headers }, 10000);
+    const responseText = await resp.text();
+    let responseJson: SingPayResponsePayload | null = null;
+    try {
+      responseJson = JSON.parse(responseText);
+    } catch {
+      // format brut
+    }
+
+    if (!resp.ok) {
+      return {
+        status: (paymentData.status as string) || "PENDING",
+        gateway: "singpay" as PaymentGatewayId,
+        message: "En attente de validation auprès de l'opérateur.",
+      };
+    }
+
+    const tx = responseJson?.transaction || {};
+    const mapped = mapSingPayResult(tx);
+
+    // 5.1 Passer par settlePayment
+    if (mapped.status !== "PENDING" || mapped.singpayStatus !== paymentData.singpayStatus) {
+      const settleRes = await settlePayment(reference, {
+        status: mapped.status,
+        gateway: "singpay",
+        providerStatus: mapped.singpayStatus,
+        providerResult: mapped.result,
+        singpayStatus: mapped.singpayStatus,
+        singpayResult: mapped.result,
+        errorReason: mapped.failureReason,
+        amountReceived: tx.amount !== undefined ? Number(tx.amount) : undefined,
+      });
+
+      return {
+        status: settleRes.status,
+        result: mapped.result,
+        singpayStatus: mapped.singpayStatus,
+        failureReason: mapped.failureReason || null,
+        transactionId: tx.id || targetTxId,
+        reference: tx.reference || reference,
+        gateway: "singpay" as PaymentGatewayId,
+      };
+    }
+
+    return {
+      status: (paymentData.status as string) || "PENDING",
+      result: mapped.result,
+      singpayStatus: mapped.singpayStatus,
+      transactionId: tx.id || targetTxId,
+      reference: tx.reference || reference,
+      gateway: "singpay" as PaymentGatewayId,
+    };
+  } catch (err: unknown) {
+    const e = err as Error;
+    return {
+      status: (paymentData.status as string) || "PENDING",
+      gateway: "singpay" as PaymentGatewayId,
+      message: e.message,
+    };
+  }
+}
+
+export const checkPaymentStatus = onCall(
+  {
+    cors: true,
+    secrets: PAYMENT_CALLABLE_SECRETS,
+  },
+  handleCheckPaymentStatus
+);
+
+export const checkSingPayPaymentStatus = onCall(
+  {
+    cors: true,
+    secrets: PAYMENT_CALLABLE_SECRETS,
+  },
+  handleCheckPaymentStatus
+);
+
+/**
+ * 6A. Webhook de rappel officiel myPvit (Callback REST v2).
+ */
+export const mypvitWebhook = onRequest(
+  {
+    cors: true,
+    secrets: [...MYPVIT_SECRETS],
+  },
+  async (req, res) => {
+    try {
+      if (req.method !== "POST") {
+        res.status(405).json({error: "Method Not Allowed"});
+        return;
+      }
+
+      const cfg = await getMyPvitConfig();
+
+      const headerSecret = (req.headers["x-webhook-secret"] as string) || "";
+      const querySecret = typeof req.query?.secret === "string" ? req.query.secret : "";
+      const receivedSecret = headerSecret || querySecret;
+      const sigHeader = (req.headers["x-pvit-signature"] as string) || "";
+      const tsHeader = (req.headers["x-pvit-signature-timestamp"] as string) || "";
+
+      const rawBodyBuf = (req as { rawBody?: Buffer }).rawBody;
+      const rawBodyStr = rawBodyBuf
+        ? rawBodyBuf.toString("utf8")
+        : JSON.stringify(req.body || {});
+
+      let authorized = false;
+      if (cfg.webhookSecret && receivedSecret) {
+        const bufExpected = Buffer.from(cfg.webhookSecret);
+        const bufReceived = Buffer.from(receivedSecret);
+        authorized =
+          bufExpected.length === bufReceived.length &&
+          crypto.timingSafeEqual(bufExpected, bufReceived);
+      }
+
+      if (!authorized && sigHeader && tsHeader) {
+        const activeSecret = cfg.secretKey || (await resolveMyPvitSecret(cfg, false).catch(() => ""));
+        if (activeSecret) {
+          authorized = verifyMyPvitWebhookSignature({
+            rawBody: rawBodyStr,
+            signatureHeader: sigHeader,
+            timestampHeader: tsHeader,
+            secret: activeSecret,
+          });
+        }
+      }
+
+      if (cfg.webhookSecret && !authorized) {
+        res.status(401).json({error: "Unauthorized"});
+        return;
+      }
+
+      const data = (req.body || {}) as MyPvitWebhookPayload;
+      const txId = String(data.transactionId || data.reference_id || "").trim();
+      const merchantRef = String(
+        data.merchantReferenceId || data.merchant_reference_id || data.reference || ""
+      ).trim();
+      const echoCode = Number(data.code ?? 200) || 200;
+
+      const db = getFirestore();
+      let docRef: FirebaseFirestore.DocumentReference | null = null;
+      let paySnap: FirebaseFirestore.DocumentSnapshot | null = null;
+
+      if (merchantRef) {
+        docRef = db.collection("payments").doc(merchantRef);
+        paySnap = await docRef.get();
+      }
+
+      if ((!paySnap || !paySnap.exists) && txId) {
+        const byTx = await db
+          .collection("payments")
+          .where("mypvitTransactionId", "==", txId)
+          .limit(1)
+          .get();
+        if (!byTx.empty) {
+          paySnap = byTx.docs[0];
+          docRef = paySnap.ref;
+        }
+      }
+
+      if (!paySnap || !paySnap.exists || !docRef) {
+        res.status(200).json({transactionId: txId, responseCode: echoCode});
+        return;
+      }
+
+      const paymentRef = paySnap.id;
+      const existingData = paySnap.data() || {};
+      if (txId && !existingData.mypvitTransactionId) {
+        await docRef.set({mypvitTransactionId: txId}, {merge: true}).catch(() => {});
+      }
+
+      const mapped = mapMyPvitResult(data);
+      let outcome: PaymentOutcome = {
+        status: mapped.status,
+        gateway: "mypvit",
+        providerStatus: mapped.providerStatus,
+        providerResult: mapped.result,
+        errorReason: mapped.failureReason,
+        amountReceived: data.amount !== undefined ? Number(data.amount) : undefined,
+      };
+
+      // Avant tout SUCCESS, confirmer par un GET /status côté serveur auprès de myPvit
+      if (mapped.status === "SUCCESS") {
+        let confirmed = false;
+        let verifyDiagnostic = "";
+        if (isMyPvitConfigured(cfg)) {
+          try {
+            const opCreds = resolveMyPvitOperatorCredentials(
+              cfg,
+              String(existingData.operator || "")
+            );
+            const opAccountCode =
+              String(existingData.mypvitOperationAccountCode || "") ||
+              opCreds.operationAccountCode;
+            const verifyRes = await queryMyPvitTransactionStatus(
+              cfg,
+              paymentRef,
+              txId || (existingData.mypvitTransactionId as string) || "",
+              10000,
+              opAccountCode,
+              opCreds.secretPassword
+            );
+            if (verifyRes.ok && verifyRes.data) {
+              const verifiedMapped = mapMyPvitResult(verifyRes.data);
+              if (verifiedMapped.status === "SUCCESS") {
+                confirmed = true;
+                if (verifyRes.data.amount !== undefined) {
+                  outcome.amountReceived = Number(verifyRes.data.amount);
+                }
+              } else {
+                verifyDiagnostic = `statut GET=${verifiedMapped.providerStatus}`;
+              }
+            } else {
+              verifyDiagnostic = `HTTP ${verifyRes.statusCode}: ${verifyRes.rawText.slice(0, 120)}`;
+            }
+          } catch (fetchErr) {
+            console.warn("mypvitWebhook: validation statut côté serveur échouée (erreur réseau):", fetchErr);
+            res.status(500).json({error: "Verification unavailable, retry requested"});
+            return;
+          }
+        }
+
+        if (!confirmed) {
+          console.warn(
+            `mypvitWebhook: Confirmation GET refusée ou impossible pour ${paymentRef} (${verifyDiagnostic}).`
+          );
+          outcome = {
+            status: "NEEDS_REVIEW",
+            gateway: "mypvit",
+            errorReason: `Validation GET myPvit non certifiée (${verifyDiagnostic || "statut non confirmé"}).`,
+          };
+        }
+      }
+
+      await settlePayment(paymentRef, outcome);
+      res.status(200).json({
+        transactionId: txId,
+        responseCode: echoCode,
+      });
+    } catch (err: unknown) {
+      console.error("mypvitWebhook error:", err);
+      res.status(500).json({error: "Internal Server Error"});
+    }
+  }
+);
+
+/**
+ * 6B. Exécute une transaction de test Sandbox myPvit (Super Admin uniquement).
+ * Règle Sandbox myPvit : montant <= 1000 FCFA => SUCCESS ; montant > 1000 FCFA => FAILED.
+ * Nécessite au moins 2 succès et 2 échecs avec acquittement callback pour passer en Production.
+ */
+export const testMyPvitSandboxPayment = onCall(
+  {
+    cors: true,
+    secrets: [...MYPVIT_SECRETS],
+  },
+  async (request) => {
+    const uid = await assertSuperAdmin(request);
+
+    const {scenario, operator, phoneNumber, amount} = (request.data || {}) as {
+      scenario?: "SUCCESS" | "FAILED";
+      operator?: string;
+      phoneNumber?: string;
+      amount?: number;
+    };
+
+    const expectedScenario = scenario === "FAILED" ? "FAILED" : "SUCCESS";
+    const requestedOperator: MyPvitOperatorCode =
+      operator === "VISA_MASTERCARD"
+        ? "VISA_MASTERCARD"
+        : operator === "MOOV_MONEY"
+          ? "MOOV_MONEY"
+          : "AIRTEL_MONEY";
+
+    let rawDigits = "74000000";
+    if (requestedOperator !== "VISA_MASTERCARD") {
+      if (!phoneNumber) {
+        throw new HttpsError("invalid-argument", "Numéro de téléphone de test requis.");
+      }
+
+      rawDigits = normalizeGabonPhone(String(phoneNumber)).rawDigits;
+      if (!/^\d{8}$/.test(rawDigits)) {
+        throw new HttpsError(
+          "invalid-argument",
+          "Numéro Mobile Money gabonais invalide (8 chiffres requis)."
+        );
+      }
+
+      const isMoov = MOOV_PREFIXES.some((p) => rawDigits.startsWith(p));
+      const isAirtel = AIRTEL_PREFIXES.some((p) => rawDigits.startsWith(p));
+      if (requestedOperator === "MOOV_MONEY" && !isMoov) {
+        throw new HttpsError(
+          "invalid-argument",
+          "Numéro Moov Money invalide (préfixes requis: 060, 062, 065, 066)."
+        );
+      }
+      if (requestedOperator === "AIRTEL_MONEY" && !isAirtel) {
+        throw new HttpsError(
+          "invalid-argument",
+          "Numéro Airtel Money invalide (préfixes requis: 074, 076, 077)."
+        );
+      }
+    } else if (phoneNumber) {
+      const candidate = normalizeGabonPhone(String(phoneNumber)).rawDigits;
+      if (/^\d{8}$/.test(candidate)) {
+        rawDigits = candidate;
+      }
+    }
+
+    const defaultAmount = expectedScenario === "SUCCESS" ? 500 : 1500;
+    const testAmount = Number.isFinite(Number(amount)) && Number(amount) > 0
+      ? Math.round(Number(amount))
+      : defaultAmount;
+
+    if (testAmount < 100 || testAmount > 50000) {
+      throw new HttpsError(
+        "invalid-argument",
+        "Le montant de test Sandbox doit être compris entre 100 et 50 000 FCFA."
+      );
+    }
+
+    const cfg = await getMyPvitConfig();
+    const opCreds = resolveMyPvitOperatorCredentials(cfg, requestedOperator);
+    if (!isMyPvitConfigured(cfg) || !opCreds.operationAccountCode) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Enregistrez d'abord la configuration myPvit (Code compte opération, URLs, Callback et mot de passe/clé secrète)."
+      );
+    }
+
+    const randHex = crypto.randomBytes(6).toString("hex").toUpperCase();
+    const reference = `SBX${randHex}`;
+    const customerNumber = formatMyPvitCustomerNumber(rawDigits);
+
+    const db = getFirestore();
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+    const paymentRef = db.collection("payments").doc(reference);
+
+    await paymentRef.set({
+      reference,
+      gateway: "mypvit",
+      isSandboxTest: true,
+      expectedScenario,
+      userId: uid,
+      productId: "SANDBOX_TEST",
+      metadata: {sandbox: true, expectedScenario},
+      amount: testAmount,
+      lines: [{label: `Test Sandbox myPvit (${expectedScenario})`, amount: testAmount}],
+      operator: requestedOperator,
+      mypvitOperationAccountCode: opCreds.operationAccountCode,
+      clientPhoneMasked: requestedOperator === "VISA_MASTERCARD" ? "CARTE" : maskNumber(customerNumber),
+      status: "INITIATING",
+      attributed: false,
+      configVersion: cfg.version || 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt,
+    });
+
+    if (requestedOperator === "VISA_MASTERCARD") {
+      if (!cfg.codeUrlLink || !cfg.successRedirectionUrlCode || !cfg.failedRedirectionUrlCode) {
+        throw new HttpsError(
+          "failed-precondition",
+          "Configurez d'abord le Code URL Link et les codes de redirection Succès/Échec myPvit."
+        );
+      }
+      const linkPayload = buildMyPvitLinkPayload({
+        amount: testAmount,
+        reference,
+        rawDigits,
+        operationAccountCode: opCreds.operationAccountCode,
+        callbackUrlCode: cfg.callbackUrlCode,
+        successRedirectionUrlCode: cfg.successRedirectionUrlCode,
+        failedRedirectionUrlCode: cfg.failedRedirectionUrlCode,
+        freeInfo: `SANDBOX_${expectedScenario}`,
+      });
+      const linkRes = await executeMyPvitLinkPost(cfg, linkPayload, 20000, opCreds.secretPassword);
+      const linkJson = linkRes.data;
+      const rawRespStatus = String(linkJson?.status || "").trim().toUpperCase();
+      const mypvitTxId = String(
+        linkJson?.reference ||
+          linkJson?.reference_id ||
+          linkJson?.transactionId ||
+          linkJson?.transaction_id ||
+          ""
+      ).trim();
+
+      if (!linkRes.ok || !linkRes.checkoutUrl || rawRespStatus === "FAILED" || rawRespStatus === "ERROR") {
+        const errMsg =
+          linkJson?.message ||
+          linkJson?.error ||
+          linkRes.rawText ||
+          `Erreur HTTP ${linkRes.statusCode}`;
+        await settlePayment(reference, {
+          status: "FAILED",
+          gateway: "mypvit",
+          providerStatus: rawRespStatus || String(linkRes.statusCode),
+          providerResult: "FAILED",
+          errorReason: errMsg,
+        });
+        return {
+          reference,
+          transactionId: mypvitTxId,
+          amount: testAmount,
+          operator: requestedOperator,
+          expectedScenario,
+          status: "FAILED",
+          providerStatus: rawRespStatus || String(linkRes.statusCode),
+          message: errMsg,
+        };
+      }
+
+      await paymentRef.set(
+        {
+          status: "PENDING",
+          mypvitTransactionId: mypvitTxId,
+          checkoutUrl: linkRes.checkoutUrl,
+          providerStatus: rawRespStatus || "PENDING",
+          providerResult: linkJson?.status_code ? String(linkJson.status_code) : null,
+          updatedAt: new Date().toISOString(),
+        },
+        {merge: true}
+      );
+
+      return {
+        reference,
+        transactionId: mypvitTxId,
+        amount: testAmount,
+        operator: requestedOperator,
+        expectedScenario,
+        status: "PENDING",
+        providerStatus: rawRespStatus || "PENDING",
+        checkoutUrl: linkRes.checkoutUrl,
+        message:
+          linkJson?.message ||
+          "Lien de test Visa / Mastercard généré. Ouvrez le lien pour finaliser le test.",
+      };
+    }
+
+    const payload = buildMyPvitPaymentPayload({
+      amount: testAmount,
+      reference,
+      operator: requestedOperator,
+      rawDigits,
+      operationAccountCode: opCreds.operationAccountCode,
+      callbackUrlCode: cfg.callbackUrlCode,
+      freeInfo: `SANDBOX_${expectedScenario}`,
+    });
+
+    const postRes = await executeMyPvitPaymentPost(cfg, payload, 20000, opCreds.secretPassword);
+    const responseJson = postRes.data;
+    const rawRespStatus = String(responseJson?.status || "").trim().toUpperCase();
+    const mypvitTxId = String(
+      responseJson?.reference_id ||
+        responseJson?.transactionId ||
+        responseJson?.transaction_id ||
+        ""
+    ).trim();
+
+    if (!postRes.ok || rawRespStatus === "FAILED" || rawRespStatus === "ERROR") {
+      const errMsg =
+        responseJson?.message ||
+        responseJson?.error ||
+        postRes.rawText ||
+        `Erreur HTTP ${postRes.statusCode}`;
+
+      await settlePayment(reference, {
+        status: "FAILED",
+        gateway: "mypvit",
+        providerStatus: rawRespStatus || String(postRes.statusCode),
+        providerResult: "FAILED",
+        errorReason: errMsg,
+      });
+
+      return {
+        reference,
+        transactionId: mypvitTxId,
+        amount: testAmount,
+        operator: requestedOperator,
+        expectedScenario,
+        status: "FAILED",
+        providerStatus: rawRespStatus || String(postRes.statusCode),
+        message: errMsg,
+      };
+    }
+
+    await paymentRef.set(
+      {
+        status: "PENDING",
+        mypvitTransactionId: mypvitTxId,
+        providerStatus: rawRespStatus || "PENDING",
+        providerResult: responseJson?.status_code ? String(responseJson.status_code) : null,
+        updatedAt: new Date().toISOString(),
+      },
+      {merge: true}
+    );
+
+    return {
+      reference,
+      transactionId: mypvitTxId,
+      amount: testAmount,
+      operator: requestedOperator,
+      expectedScenario,
+      status: "PENDING",
+      providerStatus: rawRespStatus || "PENDING",
+      message:
+        responseJson?.message ||
+        "Transaction Sandbox transmise à myPvit. En attente du callback/statut final.",
+    };
   }
 );
 
@@ -2382,18 +3541,98 @@ export const singpayWebhook = onRequest(
 );
 
 /**
- * Réconciliation planifiée automatique (Phase 5.5).
+ * Réconciliation planifiée automatique (myPvit & SingPay).
  * Exécutée toutes les 2 minutes pour clore les paiements sans dépendre du webhook ni du client.
  */
+async function queryProviderForReconcile(
+  docId: string,
+  data: Record<string, unknown>,
+  singpayCfg: SingPayConfigData,
+  mypvitCfg: MyPvitConfigData
+): Promise<PaymentOutcome | null> {
+  const gateway: PaymentGatewayId =
+    data.gateway === "mypvit"
+      ? "mypvit"
+      : data.gateway === "singpay"
+        ? "singpay"
+        : data.mypvitTransactionId
+          ? "mypvit"
+          : "singpay";
+
+  if (gateway === "mypvit") {
+    if (!isMyPvitConfigured(mypvitCfg)) return null;
+    const opCreds = resolveMyPvitOperatorCredentials(
+      mypvitCfg,
+      String(data.operator || "")
+    );
+    const opAccountCode =
+      String(data.mypvitOperationAccountCode || "") ||
+      opCreds.operationAccountCode;
+    const res = await queryMyPvitTransactionStatus(
+      mypvitCfg,
+      docId,
+      String(data.mypvitTransactionId || ""),
+      8000,
+      opAccountCode,
+      opCreds.secretPassword
+    );
+    if (!res.ok || !res.data) return null;
+    const mapped = mapMyPvitResult(res.data);
+    return {
+      status: mapped.status,
+      gateway: "mypvit",
+      providerStatus: mapped.providerStatus,
+      providerResult: mapped.result,
+      errorReason: mapped.failureReason,
+      amountReceived:
+        res.data.amount !== undefined ? Number(res.data.amount) : undefined,
+    };
+  }
+
+  if (!singpayCfg.clientId || !singpayCfg.clientSecret) return null;
+  const txId = data.singpayTransactionId;
+  let queryUrl = "";
+  const headers: Record<string, string> = {
+    "x-client-id": singpayCfg.clientId,
+    "x-client-secret": singpayCfg.clientSecret,
+  };
+  if (txId) {
+    queryUrl = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(String(txId))}`;
+  } else {
+    queryUrl = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(docId)}`;
+    headers["x-wallet"] = singpayCfg.walletId;
+  }
+  const res = await singpayFetch(queryUrl, { method: "GET", headers }, 8000);
+  if (!res.ok) return null;
+  const json = (await res.json()) as SingPayResponsePayload;
+  const mapped = mapSingPayResult(json.transaction || {});
+  return {
+    status: mapped.status,
+    gateway: "singpay",
+    providerStatus: mapped.singpayStatus,
+    providerResult: mapped.result,
+    singpayStatus: mapped.singpayStatus,
+    singpayResult: mapped.result,
+    errorReason: mapped.failureReason,
+    amountReceived:
+      json.transaction?.amount !== undefined
+        ? Number(json.transaction.amount)
+        : undefined,
+  };
+}
+
 export const reconcilePayments = onSchedule(
   {
     schedule: "every 2 minutes",
     timeoutSeconds: 300,
-    secrets: [singpayClientId, singpayClientSecret, singpayWalletId],
+    secrets: [...MYPVIT_SECRETS, singpayClientId, singpayClientSecret, singpayWalletId],
   },
   async () => {
     const db = getFirestore();
-    const cfg = await getSingPayConfig();
+    const [cfg, mypvitCfg] = await Promise.all([
+      getSingPayConfig(),
+      getMyPvitConfig(),
+    ]);
     const now = Date.now();
     const sixtySecAgo = new Date(now - 60000).toISOString();
     const twoMinAgo = new Date(now - 120000).toISOString();
@@ -2428,37 +3667,14 @@ export const reconcilePayments = onSchedule(
       // PENDING dépassant expiresAt sans succès -> EXPIRED
       if (expiresTime > 0 && now > expiresTime) {
         let checkedSuccess = false;
-        if (cfg.clientId && cfg.clientSecret) {
-          try {
-            const txId = data.singpayTransactionId;
-            let queryUrl = "";
-            const headers: Record<string, string> = {
-              "x-client-id": cfg.clientId,
-              "x-client-secret": cfg.clientSecret,
-            };
-            if (txId) {
-              queryUrl = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(String(txId))}`;
-            } else {
-              queryUrl = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(doc.id)}`;
-              headers["x-wallet"] = cfg.walletId;
-            }
-            const res = await singpayFetch(queryUrl, { method: "GET", headers }, 8000);
-            if (res.ok) {
-              const json = (await res.json()) as SingPayResponsePayload;
-              const mapped = mapSingPayResult(json.transaction || {});
-              if (mapped.status === "SUCCESS") {
-                await settlePayment(doc.id, {
-                  status: "SUCCESS",
-                  singpayStatus: mapped.singpayStatus,
-                  singpayResult: mapped.result,
-                  amountReceived: json.transaction?.amount !== undefined ? Number(json.transaction.amount) : undefined,
-                });
-                checkedSuccess = true;
-              }
-            }
-          } catch {
-            // Ignorer l'erreur réseau
+        try {
+          const outcome = await queryProviderForReconcile(doc.id, data, cfg, mypvitCfg);
+          if (outcome && outcome.status === "SUCCESS") {
+            await settlePayment(doc.id, outcome);
+            checkedSuccess = true;
           }
+        } catch {
+          // Ignorer l'erreur réseau
         }
         if (!checkedSuccess) {
           await settlePayment(doc.id, {
@@ -2469,38 +3685,14 @@ export const reconcilePayments = onSchedule(
         continue;
       }
 
-      // Interroger SingPay pour les PENDING actifs de plus de 60 s
-      if (cfg.clientId && cfg.clientSecret) {
-        try {
-          const txId = data.singpayTransactionId;
-          let queryUrl = "";
-          const headers: Record<string, string> = {
-            "x-client-id": cfg.clientId,
-            "x-client-secret": cfg.clientSecret,
-          };
-          if (txId) {
-            queryUrl = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(String(txId))}`;
-          } else {
-            queryUrl = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(doc.id)}`;
-            headers["x-wallet"] = cfg.walletId;
-          }
-          const res = await singpayFetch(queryUrl, { method: "GET", headers }, 8000);
-          if (res.ok) {
-            const json = (await res.json()) as SingPayResponsePayload;
-            const mapped = mapSingPayResult(json.transaction || {});
-            if (mapped.status !== "PENDING") {
-              await settlePayment(doc.id, {
-                status: mapped.status,
-                singpayStatus: mapped.singpayStatus,
-                singpayResult: mapped.result,
-                errorReason: mapped.failureReason,
-                amountReceived: json.transaction?.amount !== undefined ? Number(json.transaction.amount) : undefined,
-              });
-            }
-          }
-        } catch (e) {
-          console.warn(`reconcilePayments: Erreur vérification SingPay pour ${doc.id}:`, e);
+      // Interroger la passerelle pour les PENDING actifs de plus de 60 s
+      try {
+        const outcome = await queryProviderForReconcile(doc.id, data, cfg, mypvitCfg);
+        if (outcome && outcome.status !== "PENDING") {
+          await settlePayment(doc.id, outcome);
         }
+      } catch (e) {
+        console.warn(`reconcilePayments: Erreur vérification passerelle pour ${doc.id}:`, e);
       }
     }
 
@@ -2516,41 +3708,18 @@ export const reconcilePayments = onSchedule(
       const data = doc.data() || {};
       const attempts = Number(data.reconcileAttempts || 0);
       if (attempts >= 12) continue;
-      if (cfg.clientId && cfg.clientSecret) {
-        try {
-          const txId = data.singpayTransactionId;
-          let queryUrl = "";
-          const headers: Record<string, string> = {
-            "x-client-id": cfg.clientId,
-            "x-client-secret": cfg.clientSecret,
-          };
-          if (txId) {
-            queryUrl = `https://gateway.singpay.ga/v1/transaction/api/status/${encodeURIComponent(String(txId))}`;
-          } else {
-            queryUrl = `https://gateway.singpay.ga/v1/transaction/api/search/by-reference/${encodeURIComponent(doc.id)}`;
-            headers["x-wallet"] = cfg.walletId;
-          }
-          const res = await singpayFetch(queryUrl, { method: "GET", headers }, 8000);
-          if (res.ok) {
-            const json = (await res.json()) as SingPayResponsePayload;
-            const mapped = mapSingPayResult(json.transaction || {});
-            if (mapped.status === "SUCCESS") {
-              await settlePayment(doc.id, {
-                status: "SUCCESS",
-                singpayStatus: mapped.singpayStatus,
-                singpayResult: mapped.result,
-                amountReceived: json.transaction?.amount !== undefined ? Number(json.transaction.amount) : undefined,
-              });
-              continue;
-            }
-          }
-          await doc.ref.update({
-            reconcileAttempts: attempts + 1,
-            lastReconciledAt: new Date().toISOString(),
-          }).catch(() => {});
-        } catch (e) {
-          console.warn(`reconcilePayments: Erreur vérification SingPay NEEDS_REVIEW pour ${doc.id}:`, e);
+      try {
+        const outcome = await queryProviderForReconcile(doc.id, data, cfg, mypvitCfg);
+        if (outcome && outcome.status === "SUCCESS") {
+          await settlePayment(doc.id, outcome);
+          continue;
         }
+        await doc.ref.update({
+          reconcileAttempts: attempts + 1,
+          lastReconciledAt: new Date().toISOString(),
+        }).catch(() => {});
+      } catch (e) {
+        console.warn(`reconcilePayments: Erreur vérification NEEDS_REVIEW pour ${doc.id}:`, e);
       }
     }
   }
@@ -2823,7 +3992,7 @@ export async function resolveAdPayment(
       expiresAt,
       paidAmount: payData.amount || 0,
       paymentMethod: payData.operator || null,
-      transactionRef: payData.singpayTransactionId || paymentReference,
+      transactionRef: payData.mypvitTransactionId || payData.singpayTransactionId || paymentReference,
       boostRequested,
       maxPhotos,
       withVideo,

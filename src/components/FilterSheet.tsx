@@ -17,6 +17,7 @@ import {
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import {
   PROPERTY_TYPES,
+  BRIC_A_BRAC_CATEGORIES,
   NECROLOGIE_MINISTRIES,
   TUTORING_SUBJECTS,
   TUTORING_LEVELS,
@@ -24,7 +25,14 @@ import {
   AUTRES_EMPLOIS_SUBCATEGORIES,
   EVENT_TYPES,
 } from '../data/categoriesData';
-import { CAR_BRANDS_AND_MODELS } from '../data/vehiclesData';
+import {
+  CAR_BRANDS_AND_MODELS,
+  DUMP_TRUCK_BRANDS,
+  TANKER_TRUCK_TYPES,
+  HEAVY_MACHINERY_TYPES,
+  MOTORBIKE_TYPES,
+  BICYCLE_TYPES,
+} from '../data/vehiclesData';
 
 export interface FilterSheetProps {
   isOpen: boolean;
@@ -53,6 +61,20 @@ export interface FilterSheetProps {
   onChangeVehicleModel: (m: string) => void;
   vehicleTransaction: TransactionType | 'ALL';
   onChangeVehicleTransaction: (t: TransactionType | 'ALL') => void;
+  vehicleProvince?: string;
+  onChangeVehicleProvince?: (p: string) => void;
+  vehicleCity?: string;
+  onChangeVehicleCity?: (c: string) => void;
+
+  // Bric-à-Brac
+  bricCategory?: string;
+  onChangeBricCategory?: (c: string) => void;
+
+  // Localisation générique (Bric-à-Brac / Avis / Autres Emplois / Événements)
+  extraProvince?: string;
+  onChangeExtraProvince?: (p: string) => void;
+  extraCity?: string;
+  onChangeExtraCity?: (c: string) => void;
 
   // Emploi
   emploiJobKind: JobAdKind | 'ALL';
@@ -92,9 +114,17 @@ export interface FilterSheetProps {
   eventFilterType: string;
   onChangeEventFilterType: (t: string) => void;
 
-  // Global / All
+  // Global / All + Price Range
   globalTransaction: TransactionType | 'ALL';
   onChangeGlobalTransaction: (t: TransactionType | 'ALL') => void;
+  globalProvince?: string;
+  onChangeGlobalProvince?: (p: string) => void;
+  globalCity?: string;
+  onChangeGlobalCity?: (c: string) => void;
+  priceMin?: string;
+  onChangePriceMin?: (val: string) => void;
+  priceMax?: string;
+  onChangePriceMax?: (val: string) => void;
   isVipCornerActive: boolean;
   onToggleVipCorner: () => void;
 
@@ -110,6 +140,65 @@ const VEHICLE_SUBCATEGORIES: RollingStockCategory[] = [
   'Motos',
   'Vélos',
 ];
+
+const LocationProvinceCityFields: React.FC<{
+  province: string;
+  city: string;
+  onChangeProvince: (p: string) => void;
+  onChangeCity: (c: string) => void;
+}> = ({ province, city, onChangeProvince, onChangeCity }) => {
+  const cities = useMemo(() => {
+    if (!province) return [];
+    return (
+      GABON_PROVINCES.find((p) => p.name.toLowerCase() === province.toLowerCase())?.cities || []
+    );
+  }, [province]);
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+          Province
+        </label>
+        <select
+          value={province}
+          onChange={(e) => {
+            onChangeProvince(e.target.value);
+            onChangeCity('');
+          }}
+          className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+        >
+          <option value="">Toutes les 9 provinces</option>
+          {GABON_PROVINCES.map((p) => (
+            <option key={p.code} value={p.name}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {province && (
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            Ville
+          </label>
+          <select
+            value={city}
+            onChange={(e) => onChangeCity(e.target.value)}
+            className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          >
+            <option value="">Toutes les villes</option>
+            {cities.map((c) => (
+              <option key={c.name} value={c.name}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </div>
+  );
+};
 
 const FilterSection: React.FC<{
   title: string;
@@ -159,6 +248,16 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
   onChangeVehicleModel,
   vehicleTransaction,
   onChangeVehicleTransaction,
+  vehicleProvince = '',
+  onChangeVehicleProvince = () => {},
+  vehicleCity = '',
+  onChangeVehicleCity = () => {},
+  bricCategory = 'ALL',
+  onChangeBricCategory = () => {},
+  extraProvince = '',
+  onChangeExtraProvince = () => {},
+  extraCity = '',
+  onChangeExtraCity = () => {},
   emploiJobKind,
   onChangeEmploiJobKind,
   emploiJobType,
@@ -187,6 +286,14 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
   onChangeEventFilterType,
   globalTransaction,
   onChangeGlobalTransaction,
+  globalProvince = '',
+  onChangeGlobalProvince = () => {},
+  globalCity = '',
+  onChangeGlobalCity = () => {},
+  priceMin = '',
+  onChangePriceMin = () => {},
+  priceMax = '',
+  onChangePriceMax = () => {},
   isVipCornerActive,
   onToggleVipCorner,
   onResetAllFilters,
@@ -204,10 +311,12 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
     );
   }, [immoCity, immoAvailableCities]);
 
-  // Available models for vehicle brand
+  // Available models for vehicle brand (case-insensitive)
   const vehicleAvailableModels = useMemo(() => {
     if (!vehicleBrand) return [];
-    const brandData = CAR_BRANDS_AND_MODELS.find((b) => b.brand === vehicleBrand);
+    const brandData = CAR_BRANDS_AND_MODELS.find(
+      (b) => b.brand.toLowerCase() === vehicleBrand.toLowerCase()
+    );
     return brandData ? brandData.models : [];
   }, [vehicleBrand]);
 
@@ -401,11 +510,13 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
                 </label>
                 <select
                   value={vehicleSubcategory}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     onChangeVehicleSubcategory(
                       e.target.value as RollingStockCategory | 'ALL'
-                    )
-                  }
+                    );
+                    onChangeVehicleBrand('');
+                    onChangeVehicleModel('');
+                  }}
                   className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 >
                   <option value="ALL">Tous les véhicules et engins</option>
@@ -440,161 +551,313 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
               </div>
             </FilterSection>
 
-            <FilterSection title="Marque & Modèle">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Marque
-                </label>
-                <select
-                  value={vehicleBrand}
-                  onChange={(e) => {
-                    onChangeVehicleBrand(e.target.value);
-                    onChangeVehicleModel('');
-                  }}
-                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                >
-                  <option value="">Toutes les marques</option>
-                  {CAR_BRANDS_AND_MODELS.map((b) => (
-                    <option key={b.brand} value={b.brand}>
-                      {b.brand}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {vehicleBrand && vehicleAvailableModels.length > 0 && (
+            {(vehicleSubcategory === 'ALL' || vehicleSubcategory === 'Voitures') && (
+              <FilterSection title="Marque & Modèle">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Modèle
+                    Marque
                   </label>
                   <select
-                    value={vehicleModel}
-                    onChange={(e) => onChangeVehicleModel(e.target.value)}
+                    value={vehicleBrand}
+                    onChange={(e) => {
+                      onChangeVehicleBrand(e.target.value);
+                      onChangeVehicleModel('');
+                    }}
                     className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   >
-                    <option value="">Tous les modèles</option>
-                    {vehicleAvailableModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
+                    <option value="">Toutes les marques</option>
+                    {CAR_BRANDS_AND_MODELS.map((b) => (
+                      <option key={b.brand} value={b.brand}>
+                        {b.brand}
                       </option>
                     ))}
                   </select>
                 </div>
-              )}
+
+                {vehicleBrand && vehicleAvailableModels.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Modèle
+                    </label>
+                    <select
+                      value={vehicleModel}
+                      onChange={(e) => onChangeVehicleModel(e.target.value)}
+                      className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    >
+                      <option value="">Tous les modèles</option>
+                      {vehicleAvailableModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </FilterSection>
+            )}
+
+            {vehicleSubcategory === 'Camions Bennes' && (
+              <FilterSection title="Marque Camion Benne">
+                <select
+                  value={vehicleBrand}
+                  onChange={(e) => onChangeVehicleBrand(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Toutes les marques</option>
+                  {DUMP_TRUCK_BRANDS.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </FilterSection>
+            )}
+
+            {vehicleSubcategory === 'Camions Citernes' && (
+              <FilterSection title="Type de Citerne">
+                <select
+                  value={vehicleModel}
+                  onChange={(e) => onChangeVehicleModel(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Tous types de citernes</option>
+                  {TANKER_TRUCK_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </FilterSection>
+            )}
+
+            {vehicleSubcategory === 'Engins de chantiers' && (
+              <FilterSection title="Type d'Engin de Chantier">
+                <select
+                  value={vehicleModel}
+                  onChange={(e) => onChangeVehicleModel(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Tous les engins</option>
+                  {HEAVY_MACHINERY_TYPES.map((e) => (
+                    <option key={e} value={e}>
+                      {e}
+                    </option>
+                  ))}
+                </select>
+              </FilterSection>
+            )}
+
+            {vehicleSubcategory === 'Motos' && (
+              <FilterSection title="Type de Moto / Scooter">
+                <select
+                  value={vehicleModel}
+                  onChange={(e) => onChangeVehicleModel(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Toutes les motos</option>
+                  {MOTORBIKE_TYPES.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </FilterSection>
+            )}
+
+            {vehicleSubcategory === 'Vélos' && (
+              <FilterSection title="Type de Vélo">
+                <select
+                  value={vehicleModel}
+                  onChange={(e) => onChangeVehicleModel(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Tous les vélos</option>
+                  {BICYCLE_TYPES.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </FilterSection>
+            )}
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={vehicleProvince}
+                city={vehicleCity}
+                onChangeProvince={onChangeVehicleProvince}
+                onChangeCity={onChangeVehicleCity}
+              />
+            </FilterSection>
+          </>
+        )}
+
+        {/* 2B. BRIC A BRAC */}
+        {activeCategory === 'BRIC_A_BRAC' && (
+          <>
+            <FilterSection title="Rayon Bric-à-Brac">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Sous-catégorie
+                </label>
+                <select
+                  value={bricCategory}
+                  onChange={(e) => onChangeBricCategory(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Tous les articles</option>
+                  {BRIC_A_BRAC_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={extraProvince}
+                city={extraCity}
+                onChangeProvince={onChangeExtraProvince}
+                onChangeCity={onChangeExtraCity}
+              />
             </FilterSection>
           </>
         )}
 
         {/* 3. EMPLOI */}
         {activeCategory === 'EMPLOI' && (
-          <FilterSection title="Offre / Demande & Métier">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Type d'annonce
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(['ALL', 'OFFRE_EMPLOI', 'DEMANDE_EMPLOI'] as const).map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => onChangeEmploiJobKind(k)}
-                    className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                      emploiJobKind === k
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {k === 'ALL'
-                      ? 'Tout'
-                      : k === 'OFFRE_EMPLOI'
-                      ? 'Offres d\'emploi'
-                      : 'Demandeurs'}
-                  </button>
-                ))}
+          <>
+            <FilterSection title="Offre / Demande & Métier">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Type d'annonce
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['ALL', 'OFFRE_EMPLOI', 'DEMANDE_EMPLOI'] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => onChangeEmploiJobKind(k)}
+                      className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                        emploiJobKind === k
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {k === 'ALL'
+                        ? 'Tout'
+                        : k === 'OFFRE_EMPLOI'
+                        ? 'Offres d\'emploi'
+                        : 'Demandeurs'}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Secteur ou métier
-              </label>
-              <select
-                value={emploiJobType}
-                onChange={(e) => onChangeEmploiJobType(e.target.value)}
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Tous les métiers</option>
-                <JobTypeOptions />
-              </select>
-            </div>
-          </FilterSection>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Secteur ou métier
+                </label>
+                <select
+                  value={emploiJobType}
+                  onChange={(e) => onChangeEmploiJobType(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Tous les métiers</option>
+                  <JobTypeOptions />
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={emploiProvince}
+                city={emploiCity}
+                onChangeProvince={onChangeEmploiProvince}
+                onChangeCity={onChangeEmploiCity}
+              />
+            </FilterSection>
+          </>
         )}
 
         {/* 4. COURS A DOMICILE */}
         {activeCategory === 'COURS_A_DOMICILE' && (
-          <FilterSection title="Cours & Niveau">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Type
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(['ALL', 'OFFRE', 'DEMANDE'] as const).map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => onChangeTutoringKind(k)}
-                    className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                      tutoringKind === k
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {k === 'ALL' ? 'Tout' : k === 'OFFRE' ? 'Propose des cours' : 'Cherche des cours'}
-                  </button>
-                ))}
+          <>
+            <FilterSection title="Cours & Niveau">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Type
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['ALL', 'OFFRE', 'DEMANDE'] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => onChangeTutoringKind(k)}
+                      className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                        tutoringKind === k
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {k === 'ALL' ? 'Tout' : k === 'OFFRE' ? 'Propose des cours' : 'Cherche des cours'}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Matière
-              </label>
-              <select
-                value={tutoringSubject}
-                onChange={(e) =>
-                  onChangeTutoringSubject(e.target.value as TutoringSubject | 'ALL')
-                }
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Toutes les matières</option>
-                {TUTORING_SUBJECTS.map((sub) => (
-                  <option key={sub} value={sub}>
-                    {sub}
-                  </option>
-                ))}
-              </select>
-            </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Matière
+                </label>
+                <select
+                  value={tutoringSubject}
+                  onChange={(e) =>
+                    onChangeTutoringSubject(e.target.value as TutoringSubject | 'ALL')
+                  }
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Toutes les matières</option>
+                  {TUTORING_SUBJECTS.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Niveau scolaire
-              </label>
-              <select
-                value={tutoringLevel}
-                onChange={(e) =>
-                  onChangeTutoringLevel(e.target.value as TutoringLevel | 'ALL')
-                }
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Tous les niveaux scolaires</option>
-                {TUTORING_LEVELS.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {lvl}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </FilterSection>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Niveau scolaire
+                </label>
+                <select
+                  value={tutoringLevel}
+                  onChange={(e) =>
+                    onChangeTutoringLevel(e.target.value as TutoringLevel | 'ALL')
+                  }
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Tous les niveaux scolaires</option>
+                  {TUTORING_LEVELS.map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {lvl}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={tutoringProvince}
+                city={tutoringCity}
+                onChangeProvince={onChangeTutoringProvince}
+                onChangeCity={onChangeTutoringCity}
+              />
+            </FilterSection>
+          </>
         )}
 
         {/* 5. NECROLOGIE */}
@@ -624,95 +887,181 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
 
         {/* 6. AVIS DE RECHERCHE */}
         {activeCategory === 'AVIS_DE_RECHERCHE' && (
-          <FilterSection title="Catégorie d'avis">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Type de signalement
-              </label>
-              <select
-                value={avisFilterCategory}
-                onChange={(e) => onChangeAvisFilterCategory(e.target.value)}
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Tous les avis de recherche</option>
-                {AVIS_RECHERCHE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </FilterSection>
+          <>
+            <FilterSection title="Catégorie d'avis">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Type de signalement
+                </label>
+                <select
+                  value={avisFilterCategory}
+                  onChange={(e) => onChangeAvisFilterCategory(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Tous les avis de recherche</option>
+                  {AVIS_RECHERCHE_CATEGORIES.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={extraProvince}
+                city={extraCity}
+                onChangeProvince={onChangeExtraProvince}
+                onChangeCity={onChangeExtraCity}
+              />
+            </FilterSection>
+          </>
         )}
 
         {/* 7. AUTRES EMPLOIS */}
         {activeCategory === 'AUTRES_EMPLOIS' && (
-          <FilterSection title="Métier">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Sous-catégorie
-              </label>
-              <select
-                value={autresEmploisFilterSub}
-                onChange={(e) => onChangeAutresEmploisFilterSub(e.target.value)}
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Toutes les activités professionnelles</option>
-                {AUTRES_EMPLOIS_SUBCATEGORIES.map((sub) => (
-                  <option key={sub} value={sub}>
-                    {sub}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </FilterSection>
+          <>
+            <FilterSection title="Métier">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Sous-catégorie
+                </label>
+                <select
+                  value={autresEmploisFilterSub}
+                  onChange={(e) => onChangeAutresEmploisFilterSub(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Toutes les activités professionnelles</option>
+                  {AUTRES_EMPLOIS_SUBCATEGORIES.map((sub) => (
+                    <option key={sub} value={sub}>
+                      {sub}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={extraProvince}
+                city={extraCity}
+                onChangeProvince={onChangeExtraProvince}
+                onChangeCity={onChangeExtraCity}
+              />
+            </FilterSection>
+          </>
         )}
 
         {/* 8. EVENEMENTS */}
         {activeCategory === 'EVENEMENTS' && (
-          <FilterSection title="Type d'événement">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Nature de l'événement
-              </label>
-              <select
-                value={eventFilterType}
-                onChange={(e) => onChangeEventFilterType(e.target.value)}
-                className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              >
-                <option value="ALL">Tous les événements</option>
-                {EVENT_TYPES.map((evt) => (
-                  <option key={evt} value={evt}>
-                    {evt}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </FilterSection>
+          <>
+            <FilterSection title="Type d'événement">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Nature de l'événement
+                </label>
+                <select
+                  value={eventFilterType}
+                  onChange={(e) => onChangeEventFilterType(e.target.value)}
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="ALL">Tous les événements</option>
+                  {EVENT_TYPES.map((evt) => (
+                    <option key={evt} value={evt}>
+                      {evt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={extraProvince}
+                city={extraCity}
+                onChangeProvince={onChangeExtraProvince}
+                onChangeCity={onChangeExtraCity}
+              />
+            </FilterSection>
+          </>
         )}
 
         {/* 9. TOUT (Global) */}
         {activeCategory === 'ALL' && (
-          <FilterSection title="Transaction Générale">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Type d'opération
-              </label>
-              <div className="grid grid-cols-3 gap-2">
-                {(['ALL', 'LOCATION', 'VENTE'] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    onClick={() => onChangeGlobalTransaction(t)}
-                    className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                      globalTransaction === t
-                        ? 'bg-emerald-700 text-white border-emerald-700'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {t === 'ALL' ? 'Tout' : t === 'LOCATION' ? 'À Louer' : 'À Vendre'}
-                  </button>
-                ))}
+          <>
+            <FilterSection title="Transaction Générale">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Type d'opération
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {(['ALL', 'VENTE', 'LOCATION', 'EMPLOYER'] as const).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => onChangeGlobalTransaction(t)}
+                      className={`h-11 min-h-[44px] rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                        globalTransaction === t
+                          ? 'bg-emerald-700 text-white border-emerald-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {t === 'ALL'
+                        ? 'Tout'
+                        : t === 'LOCATION'
+                        ? 'À Louer'
+                        : t === 'EMPLOYER'
+                        ? 'À Employer'
+                        : 'À Vendre'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </FilterSection>
+
+            <FilterSection title="Localisation au Gabon">
+              <LocationProvinceCityFields
+                province={globalProvince}
+                city={globalCity}
+                onChangeProvince={onChangeGlobalProvince}
+                onChangeCity={onChangeGlobalCity}
+              />
+            </FilterSection>
+          </>
+        )}
+
+        {/* 10. BUDGET / PRIX (Min & Max FCFA) */}
+        {activeCategory !== 'NECROLOGIE' && activeCategory !== 'AVIS_DE_RECHERCHE' && (
+          <FilterSection title="Budget (FCFA)">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Prix min
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  inputMode="numeric"
+                  value={priceMin}
+                  onChange={(e) => onChangePriceMin(e.target.value)}
+                  placeholder="Ex: 25000"
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Prix max
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  inputMode="numeric"
+                  value={priceMax}
+                  onChange={(e) => onChangePriceMax(e.target.value)}
+                  placeholder="Ex: 500000"
+                  className="w-full h-11 min-h-[44px] px-3 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
               </div>
             </div>
           </FilterSection>

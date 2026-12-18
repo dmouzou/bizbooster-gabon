@@ -7,7 +7,7 @@ import {
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { doc, collection } from 'firebase/firestore';
 import { storage, auth, db } from '../services/firebase';
-import { previewQuote, PreviewQuoteResult } from '../services/singpay';
+import { previewQuote, PreviewQuoteResult } from '../services/payment';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import {
   Ad,

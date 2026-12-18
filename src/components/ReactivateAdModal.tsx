@@ -4,7 +4,7 @@ import { Ad, PaymentOperator } from '../types';
 import { formatFCFA, formatFrozenRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { MobilePaymentSimulator } from './MobilePaymentSimulator';
-import { previewQuote, PreviewQuoteResult } from '../services/singpay';
+import { previewQuote, PreviewQuoteResult } from '../services/payment';
 
 interface ReactivateAdModalProps {
   ad: Ad | null;

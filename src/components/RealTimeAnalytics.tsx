@@ -253,7 +253,14 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       });
 
       if (ad.paidAmount && ad.paidAmount > 0) {
-        const op = ad.paymentMethod === 'AIRTEL_MONEY' ? 'Airtel Money' : ad.paymentMethod === 'MOOV_MONEY' ? 'Moov Money' : 'Mobile Money';
+        const op =
+          ad.paymentMethod === 'AIRTEL_MONEY'
+            ? 'Airtel Money'
+            : ad.paymentMethod === 'MOOV_MONEY'
+              ? 'Moov Money'
+              : ad.paymentMethod === 'VISA_MASTERCARD'
+                ? 'Visa / Mastercard'
+                : 'Mobile Money';
         events.push({
           id: `pay-${ad.id}`,
           time: new Date(adTime).toLocaleString('fr-FR', {

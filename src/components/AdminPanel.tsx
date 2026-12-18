@@ -26,6 +26,7 @@ import {
   FileText,
   BadgeAlert,
   ChevronRight,
+  ChevronDown,
   Filter,
   Crown,
   Sparkles,
@@ -43,6 +44,7 @@ import {
   Save,
   Loader2,
   Ban,
+  Globe,
 } from 'lucide-react';
 import { signOut, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { doc, setDoc, onSnapshot } from 'firebase/firestore';
@@ -52,6 +54,7 @@ import { Ad, AdReport, MainCategory, ModerationLog, SubscriptionTier, UserProfil
 import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
+import { resolveComingSoonFlag } from '../utils/comingSoon';
 import { getFirebaseQuotaComparison, DEFAULT_QUOTA_COMPARISON, getTodayString, trackSmsSent, trackDownloadRequest, resetSmsCounters, resetDownloadCounters } from '../services/platformMetrics';
 import { RealTimeAnalytics } from './RealTimeAnalytics';
 import { LogoutConfirmModal } from './LogoutConfirmModal';
@@ -124,16 +127,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return false;
   });
 
+  // Mode « Bientôt en ligne » (Coming Soon) contrôlé par le Super Admin (défaut ON / true)
+  const [comingSoonMode, setComingSoonMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('bizbooster_coming_soon');
+      if (saved !== null) return saved === 'true';
+    } catch {}
+    return true;
+  });
+  const [isTogglingComingSoon, setIsTogglingComingSoon] = useState(false);
+
   // Source unique de vérité : settings/public_config (le même document que lit le site public).
-  // Document ou champ absent = OFF, exactement comme côté public, pour qu'ils ne puissent pas diverger.
   useEffect(() => {
     const unsub = onSnapshot(
       doc(db, 'settings', 'public_config'),
       (snap) => {
-        const value = snap.exists() && snap.data()?.showTestAds === true;
-        setShowTestAds(value);
+        const data = snap.exists() ? snap.data() : undefined;
+        const testAdsVal = data?.showTestAds === true;
+        const comingSoonVal = resolveComingSoonFlag(data);
+        setShowTestAds(testAdsVal);
+        setComingSoonMode(comingSoonVal);
         try {
-          localStorage.setItem('bizbooster_show_test_ads', String(value));
+          localStorage.setItem('bizbooster_show_test_ads', String(testAdsVal));
+          localStorage.setItem('bizbooster_coming_soon', String(comingSoonVal));
         } catch {}
       },
       (err) => console.warn('AdminPanel public_config listener error:', err)
@@ -195,6 +211,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
+  const handleToggleComingSoon = async () => {
+    if (!isSuper) {
+      setAlertModalConfig({
+        isOpen: true,
+        type: 'error',
+        title: 'Action non autorisée',
+        message: 'Seul un Super Admin peut activer ou désactiver la page « Bientôt en ligne ».',
+      });
+      return;
+    }
+    if (isTogglingComingSoon) return;
+    const nextVal = !comingSoonMode;
+    setIsTogglingComingSoon(true);
+    try {
+      await setDoc(
+        doc(db, 'settings', 'public_config'),
+        { comingSoon: nextVal, updatedAt: new Date().toISOString() },
+        { merge: true }
+      );
+      setComingSoonMode(nextVal);
+      try {
+        localStorage.setItem('bizbooster_coming_soon', String(nextVal));
+        window.dispatchEvent(new CustomEvent('bizbooster_coming_soon_toggled', { detail: { comingSoon: nextVal } }));
+      } catch {
+        // ignore storage errors
+      }
+      showAlert(
+        nextVal
+          ? 'Le mode « Bientôt en ligne » est maintenant ACTIVÉ. Le site public affiche la page d’attente à tous les visiteurs.'
+          : 'Le mode « Bientôt en ligne » est DÉSACTIVÉ. Le site public est de nouveau accessible.',
+        'success',
+        nextVal ? 'Site public fermé au public' : 'Site public en ligne'
+      );
+    } catch (e: any) {
+      console.error('Could not persist comingSoon toggle to Firestore:', e);
+      setAlertModalConfig({
+        isOpen: true,
+        type: 'error',
+        title: 'Erreur de configuration',
+        message: e?.message || "Impossible d'enregistrer le statut « Bientôt en ligne ».",
+      });
+    } finally {
+      setIsTogglingComingSoon(false);
+    }
+  };
+
   // Active Admin Tab: 'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'
   const [activeTab, setActiveTab] = useState<'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'>('MODERATION');
 
@@ -207,7 +269,256 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     totalDownloadBandwidthBytes?: number;
   }>({});
 
-  // Configuration Passerelle SingPay Gabon (Phase 2 - Document privé & fonctions appelables)
+  // Configuration Passerelle de Paiement (myPvit par défaut + SingPay en repli)
+  const [defaultGateway, setDefaultGateway] = useState<'mypvit' | 'singpay'>('mypvit');
+  const [isSavingDefaultGateway, setIsSavingDefaultGateway] = useState(false);
+  const [showSingPayLegacy, setShowSingPayLegacy] = useState(false);
+
+  const [mypvitConfig, setMypvitConfig] = useState<{
+    operationAccountCode: string;
+    operationAccountCodeAirtel: string;
+    operationAccountCodeMoov: string;
+    operationAccountCodeVisa: string;
+    codeUrlPayment: string;
+    codeUrlStatus: string;
+    codeUrlSecret: string;
+    codeUrlLink: string;
+    callbackUrlCode: string;
+    successRedirectionUrlCode: string;
+    failedRedirectionUrlCode: string;
+    secretPassword: string;
+    secretPasswordAirtel: string;
+    secretPasswordMoov: string;
+    secretPasswordVisa: string;
+    secretKey: string;
+    hasSecretPassword: boolean;
+    hasSecretPasswordAirtel: boolean;
+    hasSecretPasswordMoov: boolean;
+    hasSecretPasswordVisa: boolean;
+    hasSecretKey: boolean;
+    hasWebhookSecret: boolean;
+    isConfigured: boolean;
+    operatorAvailability?: {
+      AIRTEL_MONEY: boolean;
+      MOOV_MONEY: boolean;
+      VISA_MASTERCARD: boolean;
+    };
+    isLive: boolean;
+    updatedAt?: string | null;
+    updatedBy?: string | null;
+    version?: number;
+    webhookUrl?: string;
+  }>({
+    operationAccountCode: '',
+    operationAccountCodeAirtel: '',
+    operationAccountCodeMoov: '',
+    operationAccountCodeVisa: '',
+    codeUrlPayment: '',
+    codeUrlStatus: '',
+    codeUrlSecret: '',
+    codeUrlLink: '',
+    callbackUrlCode: '',
+    successRedirectionUrlCode: '',
+    failedRedirectionUrlCode: '',
+    secretPassword: '',
+    secretPasswordAirtel: '',
+    secretPasswordMoov: '',
+    secretPasswordVisa: '',
+    secretKey: '',
+    hasSecretPassword: false,
+    hasSecretPasswordAirtel: false,
+    hasSecretPasswordMoov: false,
+    hasSecretPasswordVisa: false,
+    hasSecretKey: false,
+    hasWebhookSecret: false,
+    isConfigured: false,
+    isLive: false,
+  });
+
+  const [isSavingMypvit, setIsSavingMypvit] = useState(false);
+  const [mypvitSaveSuccess, setMypvitSaveSuccess] = useState(false);
+  const [showMypvitPassword, setShowMypvitPassword] = useState(false);
+  const [showMypvitSecretKey, setShowMypvitSecretKey] = useState(false);
+  const [showMypvitOperatorPasswords, setShowMypvitOperatorPasswords] = useState(false);
+  const [rotatedMypvitWebhookUrl, setRotatedMypvitWebhookUrl] = useState<string | null>(null);
+  const [isRotatingMypvitSecret, setIsRotatingMypvitSecret] = useState(false);
+  const [copiedMypvitWebhook, setCopiedMypvitWebhook] = useState(false);
+
+  // Tests Sandbox myPvit (Validation Passage en Production : 2 succès + 2 échecs)
+  const [sandboxOperator, setSandboxOperator] = useState<'AIRTEL_MONEY' | 'MOOV_MONEY' | 'VISA_MASTERCARD'>('AIRTEL_MONEY');
+  const [sandboxPhone, setSandboxPhone] = useState('');
+  const [sandboxRunning, setSandboxRunning] = useState<'SUCCESS' | 'FAILED' | null>(null);
+  const [sandboxCheckingRef, setSandboxCheckingRef] = useState<string | null>(null);
+  const [sandboxError, setSandboxError] = useState<string | null>(null);
+  const [sandboxLocalTests, setSandboxLocalTests] = useState<Array<{
+    reference: string;
+    transactionId?: string;
+    amount: number;
+    operator: string;
+    expectedScenario: 'SUCCESS' | 'FAILED';
+    status: string;
+    message?: string;
+    createdAt: string;
+  }>>([]);
+  const sandboxUnsubsRef = useRef<Record<string, () => void>>({});
+
+  useEffect(() => {
+    return () => {
+      Object.values(sandboxUnsubsRef.current).forEach((unsub) => {
+        try { unsub(); } catch {}
+      });
+      sandboxUnsubsRef.current = {};
+    };
+  }, []);
+
+  const mergedSandboxTests = useMemo(() => {
+    const byRef = new Map<string, {
+      reference: string;
+      transactionId?: string;
+      amount: number;
+      operator: string;
+      expectedScenario: 'SUCCESS' | 'FAILED';
+      status: string;
+      message?: string;
+      createdAt: string;
+    }>();
+
+    payments
+      .filter((p) => p?.isSandboxTest === true || p?.productId === 'SANDBOX_TEST')
+      .forEach((p) => {
+        const ref = String(p.reference || p.id || '');
+        if (!ref) return;
+        byRef.set(ref, {
+          reference: ref,
+          transactionId: p.mypvitTransactionId || '',
+          amount: Number(p.amount) || 0,
+          operator: String(p.operator || 'AIRTEL_MONEY'),
+          expectedScenario: p.expectedScenario === 'FAILED' || Number(p.amount) > 1000 ? 'FAILED' : 'SUCCESS',
+          status: String(p.status || 'PENDING'),
+          message: p.errorReason || p.providerStatus || '',
+          createdAt: String(p.createdAt || ''),
+        });
+      });
+
+    sandboxLocalTests.forEach((t) => {
+      const existing = byRef.get(t.reference);
+      if (!existing) {
+        byRef.set(t.reference, t);
+      } else {
+        byRef.set(t.reference, {
+          ...t,
+          ...existing,
+          transactionId: existing.transactionId || t.transactionId,
+          message: existing.message || t.message,
+        });
+      }
+    });
+
+    return Array.from(byRef.values()).sort((a, b) =>
+      String(b.createdAt).localeCompare(String(a.createdAt))
+    );
+  }, [payments, sandboxLocalTests]);
+
+  const sandboxSuccessCount = mergedSandboxTests.filter((t) => t.status === 'SUCCESS').length;
+  const sandboxFailedCount = mergedSandboxTests.filter(
+    (t) => t.status === 'FAILED' && Boolean(t.transactionId)
+  ).length;
+
+  const handleRunSandboxTest = async (scenario: 'SUCCESS' | 'FAILED') => {
+    if (!isSuper || sandboxRunning) return;
+    setSandboxError(null);
+    const digits = sandboxPhone.replace(/\D/g, '');
+    if (sandboxOperator !== 'VISA_MASTERCARD' && digits.length < 8) {
+      setSandboxError('Saisissez un numéro de téléphone gabonais valide à 8 chiffres (ex: 074000000 ou 062000000).');
+      return;
+    }
+
+    setSandboxRunning(scenario);
+    try {
+      const runTest = httpsCallable<any, any>(functions, 'testMyPvitSandboxPayment');
+      const amount = scenario === 'SUCCESS' ? 500 : 1500;
+      const res = await runTest({
+        scenario,
+        operator: sandboxOperator,
+        phoneNumber: sandboxOperator === 'VISA_MASTERCARD' ? undefined : sandboxPhone,
+        amount,
+      });
+      const data = res.data || {};
+      if (data.checkoutUrl) {
+        try {
+          window.open(String(data.checkoutUrl), '_blank', 'noopener,noreferrer');
+        } catch {
+          // Ignore popup blocker
+        }
+      }
+      const ref = String(data.reference || '');
+      if (ref) {
+        setSandboxLocalTests((prev) => [
+          {
+            reference: ref,
+            transactionId: data.transactionId || '',
+            amount: Number(data.amount) || amount,
+            operator: data.operator || sandboxOperator,
+            expectedScenario: scenario,
+            status: data.status || 'PENDING',
+            message: data.message || '',
+            createdAt: new Date().toISOString(),
+          },
+          ...prev.filter((item) => item.reference !== ref),
+        ]);
+
+        if (!sandboxUnsubsRef.current[ref]) {
+          sandboxUnsubsRef.current[ref] = onSnapshot(doc(db, 'payments', ref), (snap) => {
+            if (!snap.exists()) return;
+            const d = snap.data() || {};
+            setSandboxLocalTests((prev) =>
+              prev.map((item) =>
+                item.reference === ref
+                  ? {
+                      ...item,
+                      status: String(d.status || item.status),
+                      transactionId: d.mypvitTransactionId || item.transactionId,
+                      message: d.errorReason || d.providerStatus || item.message,
+                    }
+                  : item
+              )
+            );
+          });
+        }
+      }
+    } catch (err: any) {
+      setSandboxError(err?.message || 'Erreur lors du lancement du test Sandbox myPvit.');
+    } finally {
+      setSandboxRunning(null);
+    }
+  };
+
+  const handleCheckSandboxStatus = async (reference: string) => {
+    if (!isSuper || sandboxCheckingRef) return;
+    setSandboxCheckingRef(reference);
+    try {
+      const checkFn = httpsCallable<{ reference: string }, any>(functions, 'checkPaymentStatus');
+      const res = await checkFn({ reference });
+      const d = res.data || {};
+      setSandboxLocalTests((prev) =>
+        prev.map((item) =>
+          item.reference === reference
+            ? {
+                ...item,
+                status: String(d.status || item.status),
+                transactionId: d.transactionId || item.transactionId,
+                message: d.failureReason || d.message || d.providerStatus || item.message,
+              }
+            : item
+        )
+      );
+    } catch (err: any) {
+      setSandboxError(err?.message || 'Erreur lors de la vérification du statut Sandbox.');
+    } finally {
+      setSandboxCheckingRef(null);
+    }
+  };
+
   const [gatewayConfig, setGatewayConfig] = useState<{
     clientId: string;
     clientSecret: string;
@@ -251,7 +562,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     password: string;
     error: string | null;
     loading: boolean;
-    pendingPayload?: { rotateWebhookSecret?: boolean } | null;
+    pendingPayload?: {
+      rotateWebhookSecret?: boolean;
+      rotateMypvitWebhookSecret?: boolean;
+      target?: 'mypvit' | 'singpay' | 'gateway';
+      nextDefaultGateway?: 'mypvit' | 'singpay';
+    } | null;
   }>({
     isOpen: false,
     password: '',
@@ -273,6 +589,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       const getCfg = httpsCallable<void, any>(functions, 'getGatewayConfig');
       const res = await getCfg();
       const data = res.data || {};
+      const activeGw: 'mypvit' | 'singpay' =
+        data.defaultGateway === 'singpay' ? 'singpay' : 'mypvit';
+      setDefaultGateway(activeGw);
+      if (activeGw === 'singpay') {
+        setShowSingPayLegacy(true);
+      }
+
+      if (data.mypvit) {
+        const mp = data.mypvit;
+        setMypvitConfig((prev) => ({
+          ...prev,
+          operationAccountCode: mp.operationAccountCode || '',
+          operationAccountCodeAirtel: mp.operationAccountCodeAirtel || '',
+          operationAccountCodeMoov: mp.operationAccountCodeMoov || '',
+          operationAccountCodeVisa: mp.operationAccountCodeVisa || '',
+          codeUrlPayment: mp.codeUrlPayment || '',
+          codeUrlStatus: mp.codeUrlStatus || '',
+          codeUrlSecret: mp.codeUrlSecret || '',
+          codeUrlLink: mp.codeUrlLink || '',
+          callbackUrlCode: mp.callbackUrlCode || '',
+          successRedirectionUrlCode: mp.successRedirectionUrlCode || '',
+          failedRedirectionUrlCode: mp.failedRedirectionUrlCode || '',
+          secretPassword: '',
+          secretPasswordAirtel: '',
+          secretPasswordMoov: '',
+          secretPasswordVisa: '',
+          secretKey: '',
+          hasSecretPassword: Boolean(mp.hasSecretPassword),
+          hasSecretPasswordAirtel: Boolean(mp.hasSecretPasswordAirtel),
+          hasSecretPasswordMoov: Boolean(mp.hasSecretPasswordMoov),
+          hasSecretPasswordVisa: Boolean(mp.hasSecretPasswordVisa),
+          hasSecretKey: Boolean(mp.hasSecretKey),
+          hasWebhookSecret: Boolean(mp.hasWebhookSecret),
+          isConfigured: Boolean(mp.isConfigured),
+          operatorAvailability: mp.operatorAvailability || undefined,
+          isLive: mp.isLive === true,
+          updatedAt: mp.updatedAt || null,
+          updatedBy: mp.updatedBy || null,
+          version: mp.version || 1,
+          webhookUrl: mp.webhookUrl || '',
+        }));
+      }
+
       setGatewayConfig((prev) => ({
         ...prev,
         clientId: data.clientId || '',
@@ -307,6 +666,169 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }, [isSuper, activeTab]);
 
+  const executeSwitchDefaultGateway = async (nextGateway: 'mypvit' | 'singpay') => {
+    if (!isSuper || isSavingDefaultGateway) return;
+    setIsSavingDefaultGateway(true);
+    try {
+      const saveCfg = httpsCallable<any, any>(functions, 'saveGatewayConfig');
+      await withGlobalLoading(
+        saveCfg({ defaultGateway: nextGateway }),
+        `Activation de ${nextGateway === 'mypvit' ? 'myPvit' : 'SingPay'}...`
+      );
+      setDefaultGateway(nextGateway);
+      if (nextGateway === 'singpay') {
+        setShowSingPayLegacy(true);
+      }
+      await loadGatewayConfig();
+    } catch (err: any) {
+      const errMsg = err?.message || '';
+      if (errMsg.includes('reauth-required') || err?.code === 'failed-precondition') {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: null,
+          loading: false,
+          pendingPayload: { target: 'gateway', nextDefaultGateway: nextGateway },
+        });
+        return;
+      }
+      setAlertModalConfig({
+        isOpen: true,
+        type: 'error',
+        title: 'Erreur',
+        message: 'Impossible de changer la passerelle par défaut : ' + errMsg,
+      });
+    } finally {
+      setIsSavingDefaultGateway(false);
+    }
+  };
+
+  const executeSaveMyPvitConfig = async () => {
+    if (!isSuper) return;
+    setIsSavingMypvit(true);
+    try {
+      const saveCfg = httpsCallable<any, any>(functions, 'saveGatewayConfig');
+      const mpPayload: Record<string, unknown> = {
+        operationAccountCode: mypvitConfig.operationAccountCode.trim(),
+        operationAccountCodeAirtel: mypvitConfig.operationAccountCodeAirtel.trim(),
+        operationAccountCodeMoov: mypvitConfig.operationAccountCodeMoov.trim(),
+        operationAccountCodeVisa: mypvitConfig.operationAccountCodeVisa.trim(),
+        codeUrlPayment: mypvitConfig.codeUrlPayment.trim(),
+        codeUrlStatus: mypvitConfig.codeUrlStatus.trim(),
+        codeUrlSecret: mypvitConfig.codeUrlSecret.trim(),
+        codeUrlLink: mypvitConfig.codeUrlLink.trim(),
+        callbackUrlCode: mypvitConfig.callbackUrlCode.trim(),
+        successRedirectionUrlCode: mypvitConfig.successRedirectionUrlCode.trim(),
+        failedRedirectionUrlCode: mypvitConfig.failedRedirectionUrlCode.trim(),
+        isLive: mypvitConfig.isLive,
+      };
+      if (mypvitConfig.secretPassword.trim()) {
+        mpPayload.secretPassword = mypvitConfig.secretPassword.trim();
+      }
+      if (mypvitConfig.secretPasswordAirtel.trim()) {
+        mpPayload.secretPasswordAirtel = mypvitConfig.secretPasswordAirtel.trim();
+      }
+      if (mypvitConfig.secretPasswordMoov.trim()) {
+        mpPayload.secretPasswordMoov = mypvitConfig.secretPasswordMoov.trim();
+      }
+      if (mypvitConfig.secretPasswordVisa.trim()) {
+        mpPayload.secretPasswordVisa = mypvitConfig.secretPasswordVisa.trim();
+      }
+      if (mypvitConfig.secretKey.trim()) {
+        mpPayload.secretKey = mypvitConfig.secretKey.trim();
+      }
+
+      await withGlobalLoading(
+        saveCfg({ defaultGateway, mypvit: mpPayload }),
+        'Enregistrement myPvit...'
+      );
+      setMypvitSaveSuccess(true);
+      setTimeout(() => setMypvitSaveSuccess(false), 4000);
+      await loadGatewayConfig();
+    } catch (err: any) {
+      const errMsg = err?.message || '';
+      if (errMsg.includes('reauth-required') || err?.code === 'failed-precondition') {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: null,
+          loading: false,
+          pendingPayload: { target: 'mypvit' },
+        });
+        return;
+      }
+      setAlertModalConfig({
+        isOpen: true,
+        type: 'error',
+        title: 'Erreur',
+        message: "Erreur lors de l'enregistrement de la configuration myPvit: " + errMsg,
+      });
+    } finally {
+      setIsSavingMypvit(false);
+    }
+  };
+
+  const handleSaveMyPvitConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuper) {
+      setAlertModalConfig({
+        isOpen: true,
+        type: 'error',
+        title: 'Accès Refusé',
+        message: 'Seul le Super Administrateur est autorisé à configurer les clés myPvit.',
+      });
+      return;
+    }
+    await executeSaveMyPvitConfig();
+  };
+
+  const executeRotateMypvitWebhookSecret = async () => {
+    if (!isSuper) return;
+    setIsRotatingMypvitSecret(true);
+    try {
+      const saveCfg = httpsCallable<any, any>(functions, 'saveGatewayConfig');
+      const res = await saveCfg({ mypvit: { rotateWebhookSecret: true } });
+      if (res.data?.mypvitWebhookUrl) {
+        setRotatedMypvitWebhookUrl(res.data.mypvitWebhookUrl);
+      }
+      await loadGatewayConfig();
+    } catch (err: any) {
+      if (err?.message?.includes('reauth') || err?.code === 'unauthenticated' || err?.code === 'failed-precondition') {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: 'Re-authentification requise pour effectuer la rotation du secret webhook myPvit.',
+          loading: false,
+          pendingPayload: { rotateMypvitWebhookSecret: true },
+        });
+      } else {
+        setAlertModalConfig({
+          isOpen: true,
+          type: 'error',
+          title: 'Erreur',
+          message: 'Impossible de régénérer le secret webhook myPvit : ' + (err?.message || ''),
+        });
+      }
+    } finally {
+      setIsRotatingMypvitSecret(false);
+    }
+  };
+
+  const handleRotateMypvitWebhookSecret = () => {
+    if (!isSuper) return;
+    setAlertModalConfig({
+      isOpen: true,
+      type: 'confirm',
+      title: 'Régénérer le secret de Callback myPvit ?',
+      message: 'Attention : cette action invalidera immédiatement l’ancien secret. Mettez à jour l’URL générée dans votre tableau de bord myPvit (section URLs Callback) après rotation. Confirmez-vous ?',
+      confirmLabel: 'Régénérer',
+      cancelLabel: 'Annuler',
+      onConfirm: () => {
+        executeRotateMypvitWebhookSecret();
+      },
+    });
+  };
+
   const executeSaveGatewayConfig = async () => {
     setIsSavingGateway(true);
     try {
@@ -338,7 +860,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           password: '',
           error: null,
           loading: false,
-          pendingPayload: null,
+          pendingPayload: { target: 'singpay' },
         });
         return;
       }
@@ -405,6 +927,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       setReauthModal({ isOpen: false, password: '', error: null, loading: false, pendingPayload: null });
       if (pending?.rotateWebhookSecret) {
         await executeRotateWebhookSecret();
+      } else if (pending?.rotateMypvitWebhookSecret) {
+        await executeRotateMypvitWebhookSecret();
+      } else if (pending?.target === 'gateway' && pending.nextDefaultGateway) {
+        await executeSwitchDefaultGateway(pending.nextDefaultGateway);
+      } else if (pending?.target === 'mypvit') {
+        await executeSaveMyPvitConfig();
       } else {
         await executeSaveGatewayConfig();
       }
@@ -429,13 +957,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       await loadGatewayConfig();
     } catch (err: any) {
       if (err?.message?.includes('reauthentification') || err?.code === 'unauthenticated' || err?.code === 'failed-precondition') {
-        setReauthModal((prev) => ({
+        setReauthModal({
           isOpen: true,
           password: '',
           error: 'Re-authentification requise pour effectuer la rotation du secret.',
           loading: false,
           pendingPayload: { rotateWebhookSecret: true },
-        }));
+        });
       } else {
         setAlertModalConfig({
           isOpen: true,
@@ -467,6 +995,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   useEffect(() => {
     if (activeTab !== 'PAYMENTS') {
       setRotatedWebhookUrl(null);
+      setRotatedMypvitWebhookUrl(null);
     }
   }, [activeTab]);
 
@@ -1229,6 +1758,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             )}
 
+            {isSuper && (
+              <button
+                type="button"
+                onClick={handleToggleComingSoon}
+                disabled={isTogglingComingSoon}
+                className={`px-3.5 py-2.5 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer shadow-sm border disabled:opacity-60 disabled:cursor-not-allowed ${
+                  comingSoonMode
+                    ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-amber-300'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 border-slate-700'
+                }`}
+                title={
+                  comingSoonMode
+                    ? 'Cliquer pour désactiver le mode « Bientôt en ligne » et rouvrir le site public'
+                    : 'Cliquer pour fermer le site public et afficher la page « Bientôt en ligne »'
+                }
+              >
+                {isTogglingComingSoon ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : comingSoonMode ? (
+                  <Lock className="w-4 h-4 text-slate-950" />
+                ) : (
+                  <Globe className="w-4 h-4 text-emerald-400" />
+                )}
+                <span>{comingSoonMode ? 'Bientôt en ligne' : 'Site Public'}</span>
+                <span
+                  className={`text-[9px] px-1.5 py-0.5 rounded-full font-black uppercase ${
+                    comingSoonMode ? 'bg-slate-950 text-amber-300' : 'bg-emerald-600 text-white'
+                  }`}
+                >
+                  {comingSoonMode ? 'ON' : 'LIVE'}
+                </span>
+              </button>
+            )}
+
             <button
               onClick={onSwitchToFrontend}
               className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold transition-all shadow-md flex items-center gap-2 cursor-pointer"
@@ -1353,33 +1916,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             )}
           </button>
 
-          {/* TAB 6: PASSERELLE SINGPAY (SUPER ADMIN UNIQUEMENT) */}
-          {isSuper && (
-            <button
-              onClick={() => setActiveTab('PAYMENTS')}
-              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 border cursor-pointer ${
-                activeTab === 'PAYMENTS'
-                  ? 'bg-blue-600 text-white border-blue-500 shadow-md'
-                  : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border-slate-800'
-              }`}
-            >
-              <Smartphone className="w-4 h-4" />
-              <span>Passerelle SingPay</span>
-              <span className={`text-[10px] font-black px-1.5 py-0.2 rounded-full ${
-                gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret) && gatewayConfig.isLive
-                  ? 'bg-emerald-400 text-slate-950'
-                  : gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret)
-                  ? 'bg-slate-300 text-slate-900'
-                  : 'bg-amber-400 text-slate-950 animate-pulse'
-              }`}>
-                {gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret)
-                  ? gatewayConfig.isLive
-                    ? 'Passerelle Active'
-                    : 'En pause'
-                  : 'À configurer'}
-              </span>
-            </button>
-          )}
+          {/* TAB 6: PASSERELLE DE PAIEMENT (MYPVIT PAR DÉFAUT + SINGPAY) */}
+          {isSuper && (() => {
+            const isMypvitDefault = defaultGateway === 'mypvit';
+            const activeConfigured = isMypvitDefault
+              ? mypvitConfig.isConfigured
+              : Boolean(gatewayConfig.clientId && (gatewayConfig.hasClientSecret || gatewayConfig.clientSecret));
+            const activeLive = isMypvitDefault ? mypvitConfig.isLive : gatewayConfig.isLive;
+            return (
+              <button
+                onClick={() => setActiveTab('PAYMENTS')}
+                className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 border cursor-pointer ${
+                  activeTab === 'PAYMENTS'
+                    ? 'bg-blue-600 text-white border-blue-500 shadow-md'
+                    : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border-slate-800'
+                }`}
+              >
+                <Smartphone className="w-4 h-4" />
+                <span>Passerelle {isMypvitDefault ? 'myPvit' : 'SingPay'}</span>
+                <span className={`text-[10px] font-black px-1.5 py-0.2 rounded-full ${
+                  activeConfigured && activeLive
+                    ? 'bg-emerald-400 text-slate-950'
+                    : activeConfigured
+                    ? 'bg-slate-300 text-slate-900'
+                    : 'bg-amber-400 text-slate-950 animate-pulse'
+                }`}>
+                  {activeConfigured
+                    ? activeLive
+                      ? 'Passerelle Active'
+                      : 'En pause'
+                    : 'À configurer'}
+                </span>
+              </button>
+            );
+          })()}
 
           {/* TAB 7: AUTHENTIFICATION SMS INFOBIP (SUPER ADMIN UNIQUEMENT) */}
           {isSuper && (
@@ -1397,6 +1967,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* BANNIÈRE SUPER ADMIN : MODE BIENTÔT EN LIGNE ACTIF */}
+      {isSuper && comingSoonMode && (
+        <div className="bg-gradient-to-r from-amber-500/15 via-amber-400/10 to-slate-900 border-2 border-amber-400/60 rounded-2xl px-5 py-4 shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-amber-400 text-slate-950 shrink-0">
+              <Lock className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-black uppercase tracking-wider text-amber-900 bg-amber-300 px-2 py-0.5 rounded-full">
+                  Mode « Bientôt en ligne » actif
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm font-semibold text-slate-800 mt-1">
+                Le site public affiche actuellement la page d’attente à tous les visiteurs.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleToggleComingSoon}
+            disabled={isTogglingComingSoon}
+            className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-black transition-all cursor-pointer shrink-0 disabled:opacity-60"
+          >
+            {isTogglingComingSoon ? 'Mise à jour...' : 'Mettre le site en ligne'}
+          </button>
+        </div>
+      )}
 
       {/* POINT 4: NOTIFICATION SUPER ADMIN EN CAS DE DÉPASSEMENT DES QUOTAS DU PLAN GRATUIT FIREBASE */}
       {isSuper && quotaComparison.isAnyQuotaExceeded && (
@@ -3542,92 +4141,870 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* VIEW 6: PASSERELLE DE PAIEMENT SINGPAY GABON (SUPER ADMIN UNIQUEMENT) */}
+      {/* VIEW 6: PASSERELLE DE PAIEMENT MYPVIT (PAR DÉFAUT) + REPLI SINGPAY */}
       {activeTab === 'PAYMENTS' && isSuper && (
         <div className="space-y-6">
-          {/* Header */}
-          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-4">
+          {/* Header & Sélecteur de passerelle par défaut */}
+          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-5">
             <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="bg-blue-100 text-blue-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-sm">
                     Passerelle Officielle Gabon
                   </span>
-                  {gatewayConfig.clientId && gatewayConfig.hasClientSecret && gatewayConfig.walletId && (gatewayConfig.hasDisbursementId || gatewayConfig.disbursementId) ? (
+                  <span className="bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-sm">
+                    Défaut : {defaultGateway === 'mypvit' ? 'myPvit' : 'SingPay'}
+                  </span>
+                  {defaultGateway === 'mypvit' ? (
+                    mypvitConfig.isConfigured ? (
+                      mypvitConfig.isLive ? (
+                        <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
+                          myPvit Actif (Airtel & Moov)
+                        </span>
+                      ) : (
+                        <span className="bg-slate-200 text-slate-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300">
+                          myPvit en pause
+                        </span>
+                      )
+                    ) : (
+                      <span className="bg-amber-100 text-amber-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-amber-300">
+                        Configuration myPvit requise
+                      </span>
+                    )
+                  ) : gatewayConfig.clientId && gatewayConfig.hasClientSecret && gatewayConfig.walletId && (gatewayConfig.hasDisbursementId || gatewayConfig.disbursementId) ? (
                     gatewayConfig.isLive ? (
                       <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
                         <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
-                        Passerelle Active (Airtel & Moov)
+                        SingPay Actif (Repli)
                       </span>
                     ) : (
-                      <span className="bg-slate-200 text-slate-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300 flex items-center gap-1">
-                        Passerelle en pause
+                      <span className="bg-slate-200 text-slate-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300">
+                        SingPay en pause
                       </span>
                     )
                   ) : (
-                    <span className="bg-slate-100 text-slate-600 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300 flex items-center gap-1">
-                      Configuration requise
+                    <span className="bg-slate-100 text-slate-600 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300">
+                      Configuration SingPay requise
                     </span>
                   )}
                 </div>
                 <h2 className="text-xl sm:text-2xl font-black text-slate-900 mt-2">
-                  Passerelle de Paiement SingPay Gabon
+                  Passerelle de Paiement Gabon — myPvit & SingPay
                 </h2>
                 <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                  Intégration directe de l'API SingPay pour le prélèvement USSD Push sur mobile (Airtel Money et Moov Money selon l'activation ci-dessous).
+                  <strong>myPvit</strong> est la passerelle par défaut pour les paiements Mobile Money USSD Push (<strong>Airtel Money</strong> et <strong>Moov Money</strong>, frais opérateur à la charge du client). SingPay reste conservé en passerelle secondaire / réconciliation historique.
                 </p>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 shrink-0">
                 <a
-                  href="https://client.singpay.ga/doc/reference/index.html"
+                  href="https://docs.mypvit.pro/fr"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="px-4 py-2.5 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 shrink-0 cursor-pointer"
+                  className="px-4 py-2.5 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer"
                 >
-                  <span>Documentation SingPay</span>
+                  <span>Documentation myPvit</span>
                   <ExternalLink className="w-3.5 h-3.5" />
                 </a>
               </div>
             </div>
 
-            {/* Status Alert Banner */}
-            {gatewayConfig.clientId && gatewayConfig.hasClientSecret && gatewayConfig.walletId && (gatewayConfig.hasDisbursementId || gatewayConfig.disbursementId) ? (
+            {/* Sélecteur de passerelle par défaut */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isSavingDefaultGateway}
+                onClick={() => {
+                  if (defaultGateway !== 'mypvit') {
+                    executeSwitchDefaultGateway('mypvit');
+                  }
+                }}
+                className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                  defaultGateway === 'mypvit'
+                    ? 'bg-blue-50 border-blue-500 ring-2 ring-blue-500/20'
+                    : 'bg-slate-50 border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-sm text-slate-900">myPvit (Par défaut)</span>
+                  <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                    defaultGateway === 'mypvit'
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}>
+                    {defaultGateway === 'mypvit' ? 'Sélectionné' : 'Activer'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Airtel Money + Moov Money via USSD Push REST v2 (<code>owner_charge: CUSTOMER</code>).
+                </p>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSavingDefaultGateway}
+                onClick={() => {
+                  if (defaultGateway !== 'singpay') {
+                    executeSwitchDefaultGateway('singpay');
+                  }
+                }}
+                className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                  defaultGateway === 'singpay'
+                    ? 'bg-indigo-50 border-indigo-500 ring-2 ring-indigo-500/20'
+                    : 'bg-slate-50 border-slate-200 hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-sm text-slate-900">SingPay (Secondaire / Repli)</span>
+                  <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                    defaultGateway === 'singpay'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-200 text-slate-600'
+                  }`}>
+                    {defaultGateway === 'singpay' ? 'Sélectionné' : 'Basculer'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Passerelle historique SingPay Gabon (Airtel Money uniquement, Moov en standby).
+                </p>
+              </button>
+            </div>
+
+            {/* Status Alert Banner myPvit */}
+            {mypvitConfig.isConfigured ? (
               <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-xs text-emerald-900 flex items-start gap-3">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                <div className="space-y-1">
-                  <p className="font-extrabold text-emerald-950">Passerelle SingPay opérationnelle</p>
+                <div className="space-y-1.5">
+                  <p className="font-extrabold text-emerald-950">Passerelle myPvit configurée</p>
                   <p className="text-emerald-800 leading-relaxed text-[11px]">
-                    Les identifiants API sont enregistrés de façon confidentielle sur le serveur.
-                    Wallet de reversement (<code className="text-emerald-900">disbursement</code>) :{' '}
-                    <strong className="font-mono">{gatewayConfig.disbursementId || '••••••••'}</strong>.
+                    Callback : <strong className="font-mono">{mypvitConfig.callbackUrlCode}</strong> ·
+                    Auth : <strong>{mypvitConfig.codeUrlSecret && mypvitConfig.hasSecretPassword ? 'Renouvellement auto (/renew-secret)' : 'Clé X-Secret statique'}</strong>
                   </p>
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      mypvitConfig.operatorAvailability?.AIRTEL_MONEY
+                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                        : 'bg-slate-100 text-slate-500 border-slate-200'
+                    }`}>
+                      Airtel Money : {mypvitConfig.operatorAvailability?.AIRTEL_MONEY ? 'Actif' : 'Non configuré'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      mypvitConfig.operatorAvailability?.MOOV_MONEY
+                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                        : 'bg-slate-100 text-slate-500 border-slate-200'
+                    }`}>
+                      Moov Money : {mypvitConfig.operatorAvailability?.MOOV_MONEY ? 'Actif' : 'Non configuré'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      mypvitConfig.operatorAvailability?.VISA_MASTERCARD
+                        ? 'bg-indigo-100 text-indigo-900 border-indigo-300'
+                        : 'bg-slate-100 text-slate-500 border-slate-200'
+                    }`}>
+                      Visa / Mastercard : {mypvitConfig.operatorAvailability?.VISA_MASTERCARD ? 'Actif' : 'Incomplet'}
+                    </span>
+                  </div>
                 </div>
               </div>
             ) : (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <p className="font-extrabold text-amber-950">Identifiants API SingPay requis</p>
+                  <p className="font-extrabold text-amber-950">Identifiants API myPvit requis</p>
                   <p className="text-amber-800 leading-relaxed text-[11px]">
-                    Renseignez vos clés fournies par SingPay (Client ID, Client Secret et Wallet ID) ci-dessous pour activer les transactions réelles sur l'application.
+                    Renseignez votre code de compte d'opération (<code>ACC_...</code>), vos codes d'URL (paiement, statut, secret), votre code callback et votre mot de passe API (ou clé X-Secret) ci-dessous.
                   </p>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Form Card */}
+          {/* Formulaire myPvit */}
           <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-100 gap-2">
               <div>
-                <h3 className="font-extrabold text-slate-900 text-base">Configuration des Clés API SingPay</h3>
-                <p className="text-xs text-slate-500">Ces clés sont stockées dans un document fermé et utilisées exclusivement par le serveur Cloud Functions.</p>
+                <h3 className="font-extrabold text-slate-900 text-base">Configuration des Clés API myPvit</h3>
+                <p className="text-xs text-slate-500">Stockage sécurisé dans <code>private_config/mypvit</code>, accessible uniquement côté serveur Cloud Functions.</p>
               </div>
               <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full">
-                {gatewayConfig.updatedAt ? `Dernière modification : ${new Date(gatewayConfig.updatedAt).toLocaleDateString('fr-FR')} par ${gatewayConfig.updatedBy ? gatewayConfig.updatedBy.slice(0, 8) : 'Super Admin'}` : 'Configuration initiale'}
+                {mypvitConfig.updatedAt ? `Dernière modification : ${new Date(mypvitConfig.updatedAt).toLocaleDateString('fr-FR')} par ${mypvitConfig.updatedBy ? mypvitConfig.updatedBy.slice(0, 8) : 'Super Admin'}` : 'Configuration initiale'}
               </span>
             </div>
+
+            {/* Section Callback URL myPvit */}
+            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <span className="text-xs font-bold text-slate-800 block">URL de Callback myPvit</span>
+                  <span className="text-[11px] text-slate-500">À enregistrer dans votre tableau de bord myPvit (URLs ➔ +Url type Callback) pour obtenir votre <code>callback_url_code</code>.</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={isRotatingMypvitSecret}
+                  onClick={handleRotateMypvitWebhookSecret}
+                  className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer self-start sm:self-auto"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRotatingMypvitSecret ? 'animate-spin' : ''}`} />
+                  <span>Régénérer le secret</span>
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={mypvitConfig.webhookUrl || ''}
+                  className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono text-slate-700 select-all"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (mypvitConfig.webhookUrl) {
+                      navigator.clipboard.writeText(mypvitConfig.webhookUrl)
+                        .then(() => {
+                          setCopiedMypvitWebhook(true);
+                          setTimeout(() => setCopiedMypvitWebhook(false), 2000);
+                        })
+                        .catch((err) => console.warn('Erreur écriture presse-papier:', err));
+                    }
+                  }}
+                  className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold shrink-0 cursor-pointer"
+                >
+                  {copiedMypvitWebhook ? 'Copié !' : 'Copier'}
+                </button>
+              </div>
+              {rotatedMypvitWebhookUrl && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-1.5">
+                  <p className="text-xs font-bold text-amber-900">
+                    Nouveau secret myPvit généré ! Copiez l'URL complète ci-dessous (affichée une seule fois) :
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={rotatedMypvitWebhookUrl}
+                      className="w-full bg-white border border-amber-300 rounded-xl px-3 py-2 text-xs font-mono text-amber-950 select-all"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(rotatedMypvitWebhookUrl)
+                          .then(() => {
+                            setCopiedMypvitWebhook(true);
+                            setTimeout(() => setCopiedMypvitWebhook(false), 2000);
+                          })
+                          .catch((err) => console.warn('Erreur écriture presse-papier:', err));
+                      }}
+                      className="px-3 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold shrink-0 cursor-pointer"
+                    >
+                      Copier
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleSaveMyPvitConfig} className="space-y-5">
+              {/* Section Comptes d'opération par opérateur */}
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <div>
+                    <h4 className="text-xs font-extrabold text-slate-800 uppercase tracking-wider">
+                      Comptes d'opération myPvit (<code className="text-blue-600 lowercase">ACC_...</code>) par opérateur
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      En Production, chaque opérateur dispose de son propre code <code>ACC_...</code> dans votre console PVit. Chaque moyen de paiement s'active automatiquement côté client dès que ses identifiants sont renseignés.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {/* Compte Airtel Money */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Compte Airtel Money (Production)
+                      </label>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        mypvitConfig.operationAccountCodeAirtel.trim() || mypvitConfig.operationAccountCode.trim()
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}>
+                        {mypvitConfig.operationAccountCodeAirtel.trim() || mypvitConfig.operationAccountCode.trim() ? 'Actif' : 'Inactif'}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={mypvitConfig.operationAccountCodeAirtel}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, operationAccountCodeAirtel: e.target.value })}
+                      placeholder="Ex: ACC_6B2472CD8F0DC"
+                      className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-xs font-mono text-slate-900 focus:ring-2 focus:ring-red-500 focus:outline-hidden"
+                    />
+                  </div>
+
+                  {/* Compte Moov Money */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Compte Moov Money (Production)
+                      </label>
+                      {(() => {
+                        const hasAnyPerOp = Boolean(
+                          mypvitConfig.operationAccountCodeAirtel.trim() ||
+                            mypvitConfig.operationAccountCodeMoov.trim() ||
+                            mypvitConfig.operationAccountCodeVisa.trim()
+                        );
+                        const moovReady = Boolean(
+                          mypvitConfig.operationAccountCodeMoov.trim() ||
+                            (!hasAnyPerOp && mypvitConfig.operationAccountCode.trim())
+                        );
+                        return (
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            moovReady ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                          }`}>
+                            {moovReady ? 'Actif' : 'Inactif'}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    <input
+                      type="text"
+                      value={mypvitConfig.operationAccountCodeMoov}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, operationAccountCodeMoov: e.target.value })}
+                      placeholder="Ex: ACC_MOOV_XXXXXX"
+                      className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-xs font-mono text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                    />
+                  </div>
+
+                  {/* Compte Visa / Mastercard */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Compte Visa / Mastercard (Production)
+                      </label>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        mypvitConfig.operationAccountCodeVisa.trim() &&
+                        mypvitConfig.codeUrlLink.trim() &&
+                        mypvitConfig.successRedirectionUrlCode.trim() &&
+                        mypvitConfig.failedRedirectionUrlCode.trim()
+                          ? 'bg-indigo-100 text-indigo-800'
+                          : 'bg-slate-200 text-slate-600'
+                      }`}>
+                        {mypvitConfig.operationAccountCodeVisa.trim() &&
+                        mypvitConfig.codeUrlLink.trim() &&
+                        mypvitConfig.successRedirectionUrlCode.trim() &&
+                        mypvitConfig.failedRedirectionUrlCode.trim()
+                          ? 'Actif'
+                          : 'Incomplet'}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={mypvitConfig.operationAccountCodeVisa}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, operationAccountCodeVisa: e.target.value })}
+                      placeholder="Ex: ACC_VISA_XXXXXX"
+                      className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-xs font-mono text-slate-900 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                    />
+                    <span className="text-[10px] text-slate-400">Requiert aussi le Code URL Link et les 2 codes de redirection ci-dessous.</span>
+                  </div>
+
+                  {/* Compte Sandbox / Repli générique */}
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Compte Sandbox / Repli générique (Optionnel)
+                    </label>
+                    <input
+                      type="text"
+                      value={mypvitConfig.operationAccountCode}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, operationAccountCode: e.target.value })}
+                      placeholder="Ex: ACC_6B0EA55EDC179 (laisser vide si comptes prod dédiés)"
+                      className="w-full bg-white border border-slate-300 rounded-xl px-3.5 py-2 text-xs font-mono text-slate-900 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                    />
+                    <span className="text-[10px] text-slate-400">Utilisé comme compte de repli si un opérateur n'a pas de code spécifique (ex: compte TEST).</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                {/* Callback URL Code */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code Callback URL (<code className="text-blue-600 lowercase">callback_url_code</code>)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.callbackUrlCode}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, callbackUrlCode: e.target.value })}
+                    placeholder="Ex: CB_XXXXXXXX"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Code attribué par myPvit après enregistrement de l'URL de callback ci-dessus.</span>
+                </div>
+
+                {/* Code URL Link (Visa / Mastercard) */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Link (<code className="text-indigo-600 lowercase">code_url_link</code> — Carte bancaire)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.codeUrlLink}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, codeUrlLink: e.target.value })}
+                    placeholder="Ex: JFRUVAF6ISRHKD79 ou /JFRUVAF6ISRHKD79/link"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Endpoint LINK de votre console myPvit pour les paiements Visa / Mastercard.</span>
+                </div>
+
+                {/* Code URL Redirection Succès */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Redirection Succès (Visa / Mastercard)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.successRedirectionUrlCode}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, successRedirectionUrlCode: e.target.value })}
+                    placeholder="Ex: SUCC_XXXXXX"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Ex. d'URL à enregistrer sur myPvit : <code>https://bizboosterstore.com/?payment=success</code> (n'importe quelle URL HTTPS de votre site fonctionne).</span>
+                </div>
+
+                {/* Code URL Redirection Échec */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Redirection Échec (Visa / Mastercard)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.failedRedirectionUrlCode}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, failedRedirectionUrlCode: e.target.value })}
+                    placeholder="Ex: FAIL_XXXXXX"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Ex. d'URL à enregistrer sur myPvit : <code>https://bizboosterstore.com/?payment=failed</code> (n'importe quelle URL HTTPS de votre site fonctionne).</span>
+                </div>
+
+                {/* Code URL Paiement */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Paiement (<code className="text-blue-600 lowercase">code_url_payment</code>)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.codeUrlPayment}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, codeUrlPayment: e.target.value })}
+                    placeholder="Ex: AZLPKK2PHOMR8R9D ou /v2/AZLPKK2PHOMR8R9D/rest"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Code ou chemin complet REST paiement copié depuis votre console myPvit.</span>
+                </div>
+
+                {/* Code URL Statut */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Statut (<code className="text-blue-600 lowercase">code_url_status</code>)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.codeUrlStatus}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, codeUrlStatus: e.target.value })}
+                    placeholder="Ex: YNIPGRDR5E600BAS ou /YNIPGRDR5E600BAS/status"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Code ou chemin complet CHECK STATUS depuis votre console myPvit.</span>
+                </div>
+
+                {/* Code URL Secret */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Code URL Renew-Secret (<code className="text-blue-600 lowercase">code_url_secret</code>)
+                  </label>
+                  <input
+                    type="text"
+                    value={mypvitConfig.codeUrlSecret}
+                    onChange={(e) => setMypvitConfig({ ...mypvitConfig, codeUrlSecret: e.target.value })}
+                    placeholder="Ex: E398AEQ2VJK0KDZQ ou /E398AEQ2VJK0KDZQ/renew-secret"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                  />
+                  <span className="text-[10px] text-slate-400">Compatible v1 et v2 (renouvellement automatique de X-Secret).</span>
+                </div>
+
+                {/* Mot de passe API Renew-Secret */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Mot de passe API (<code className="text-blue-600 lowercase">renew-secret</code>)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showMypvitPassword ? 'text' : 'password'}
+                      value={mypvitConfig.secretPassword}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, secretPassword: e.target.value })}
+                      placeholder={mypvitConfig.hasSecretPassword ? 'Laisser vide pour conserver ••••••••' : 'Mot de passe API configuré sur myPvit'}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-3.5 pr-10 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMypvitPassword(!showMypvitPassword)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title={showMypvitPassword ? 'Masquer' : 'Afficher'}
+                    >
+                      {showMypvitPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    {mypvitConfig.hasSecretPassword ? 'Mot de passe enregistré. Laisser vide pour le conserver.' : 'Permet au serveur de renouveler X-Secret automatiquement.'}
+                  </span>
+                </div>
+
+                {/* Clé X-Secret Statique (optionnelle / repli) */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Clé X-Secret (Optionnel si Renew-Secret actif)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showMypvitSecretKey ? 'text' : 'password'}
+                      value={mypvitConfig.secretKey}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, secretKey: e.target.value })}
+                      placeholder={mypvitConfig.hasSecretKey ? 'Laisser vide pour conserver ••••' : 'sk_live_... (si saisie manuelle)'}
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl pl-3.5 pr-10 py-2.5 text-xs font-mono text-slate-900 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowMypvitSecretKey(!showMypvitSecretKey)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title={showMypvitSecretKey ? 'Masquer' : 'Afficher'}
+                    >
+                      {showMypvitSecretKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    {mypvitConfig.hasSecretKey ? 'Clé secrète enregistrée. Laisser vide pour la conserver.' : 'Utilisée directement en en-tête X-Secret si Renew-Secret n’est pas configuré.'}
+                  </span>
+                </div>
+
+                {/* Interrupteur Paiements myPvit actifs */}
+                <div className="space-y-1.5 flex flex-col justify-center">
+                  <span className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
+                    État des Paiements myPvit
+                  </span>
+                  <label className="relative inline-flex items-center cursor-pointer w-fit">
+                    <input
+                      type="checkbox"
+                      checked={mypvitConfig.isLive}
+                      onChange={(e) => setMypvitConfig({ ...mypvitConfig, isLive: e.target.checked })}
+                      className="sr-only peer"
+                    />
+                    <div className="relative shrink-0 w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:shadow-xs after:transition-all peer-checked:bg-emerald-600"></div>
+                    <span className="ml-3 text-xs font-extrabold text-slate-800">
+                      {mypvitConfig.isLive ? 'Paiements myPvit actifs' : 'Paiements myPvit suspendus'}
+                    </span>
+                  </label>
+                  <span className="text-[10px] text-slate-400">
+                    {mypvitConfig.isLive
+                      ? 'Les paiements myPvit sont activés (enregistrez pour appliquer).'
+                      : 'Activez cet interrupteur puis enregistrez pour autoriser les paiements myPvit.'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Section optionnelle : mots de passe API par opérateur */}
+              <div className="border border-slate-200 rounded-2xl overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowMypvitOperatorPasswords(!showMypvitOperatorPasswords)}
+                  className="w-full px-4 py-2.5 bg-slate-50 hover:bg-slate-100 flex items-center justify-between text-xs font-bold text-slate-700 cursor-pointer"
+                >
+                  <span>Mots de passe API spécifiques par opérateur (optionnel — par défaut partagé ci-dessus)</span>
+                  <ChevronDown className={`w-4 h-4 transition-transform ${showMypvitOperatorPasswords ? 'rotate-180' : ''}`} />
+                </button>
+                {showMypvitOperatorPasswords && (
+                  <div className="p-4 bg-white grid grid-cols-1 md:grid-cols-3 gap-4 border-t border-slate-200">
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700">Mot de passe Airtel</label>
+                      <input
+                        type="password"
+                        value={mypvitConfig.secretPasswordAirtel}
+                        onChange={(e) => setMypvitConfig({ ...mypvitConfig, secretPasswordAirtel: e.target.value })}
+                        placeholder={mypvitConfig.hasSecretPasswordAirtel ? 'Enregistré (laisser vide)' : 'Utilise le mot de passe principal'}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono text-slate-900"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700">Mot de passe Moov</label>
+                      <input
+                        type="password"
+                        value={mypvitConfig.secretPasswordMoov}
+                        onChange={(e) => setMypvitConfig({ ...mypvitConfig, secretPasswordMoov: e.target.value })}
+                        placeholder={mypvitConfig.hasSecretPasswordMoov ? 'Enregistré (laisser vide)' : 'Utilise le mot de passe principal'}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono text-slate-900"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[11px] font-bold text-slate-700">Mot de passe Visa / Mastercard</label>
+                      <input
+                        type="password"
+                        value={mypvitConfig.secretPasswordVisa}
+                        onChange={(e) => setMypvitConfig({ ...mypvitConfig, secretPasswordVisa: e.target.value })}
+                        placeholder={mypvitConfig.hasSecretPasswordVisa ? 'Enregistré (laisser vide)' : 'Utilise le mot de passe principal'}
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono text-slate-900"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-center justify-between pt-4 border-t border-slate-100 gap-3">
+                <div>
+                  {mypvitSaveSuccess && (
+                    <span className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      Configuration myPvit enregistrée avec succès dans Firebase !
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSavingMypvit}
+                  className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-md transition-all flex items-center gap-2 cursor-pointer w-full sm:w-auto justify-center"
+                >
+                  {isSavingMypvit ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  <span>{isSavingMypvit ? 'Enregistrement...' : 'Enregistrer la configuration myPvit'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          {/* Tests Sandbox myPvit (Validation Passage en Production) */}
+          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+              <div>
+                <h3 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
+                  <FlaskConical className="w-4 h-4 text-indigo-600" />
+                  <span>Tests Sandbox myPvit (Passage en Production)</span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Pour débloquer le mode Production sur myPvit, effectuez au moins <strong>2 succès</strong> (montant ≤ 1 000 FCFA) et <strong>2 échecs</strong> (montant &gt; 1 000 FCFA) avec réponse callback valide depuis votre compte test.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className={`text-[11px] font-black px-2.5 py-1 rounded-full border ${
+                  sandboxSuccessCount >= 2
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                }`}>
+                  Succès : {Math.min(sandboxSuccessCount, 2)} / 2{sandboxSuccessCount > 2 ? ` (${sandboxSuccessCount})` : ''}
+                </span>
+                <span className={`text-[11px] font-black px-2.5 py-1 rounded-full border ${
+                  sandboxFailedCount >= 2
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                }`}>
+                  Échecs : {Math.min(sandboxFailedCount, 2)} / 2{sandboxFailedCount > 2 ? ` (${sandboxFailedCount})` : ''}
+                </span>
+              </div>
+            </div>
+
+            {!mypvitConfig.isConfigured && (
+              <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-xs text-amber-900 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>Enregistrez d'abord vos identifiants myPvit ci-dessus avant de lancer les tests Sandbox.</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  Opérateur de test
+                </label>
+                <select
+                  value={sandboxOperator}
+                  onChange={(e) => setSandboxOperator(e.target.value as 'AIRTEL_MONEY' | 'MOOV_MONEY' | 'VISA_MASTERCARD')}
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                >
+                  <option value="AIRTEL_MONEY">Airtel Money (074 / 076 / 077)</option>
+                  <option value="MOOV_MONEY">Moov Money (060 / 062 / 065 / 066)</option>
+                  <option value="VISA_MASTERCARD">Visa / Mastercard (/link)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                  {sandboxOperator === 'VISA_MASTERCARD' ? 'Numéro client (optionnel)' : 'Numéro de test (+241)'}
+                </label>
+                <input
+                  type="tel"
+                  value={sandboxPhone}
+                  onChange={(e) => {
+                    setSandboxPhone(e.target.value);
+                    setSandboxError(null);
+                  }}
+                  placeholder={
+                    sandboxOperator === 'AIRTEL_MONEY'
+                      ? 'Ex: 074000000'
+                      : sandboxOperator === 'VISA_MASTERCARD'
+                        ? 'Optionnel pour carte bancaire'
+                        : 'Ex: 062000000'
+                  }
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={!mypvitConfig.isConfigured || sandboxRunning !== null}
+                  onClick={() => handleRunSandboxTest('SUCCESS')}
+                  className="flex-1 px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {sandboxRunning === 'SUCCESS' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>Test Succès (500 F)</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!mypvitConfig.isConfigured || sandboxRunning !== null}
+                  onClick={() => handleRunSandboxTest('FAILED')}
+                  className="flex-1 px-3.5 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {sandboxRunning === 'FAILED' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>Test Échec (1 500 F)</span>
+                </button>
+              </div>
+            </div>
+
+            {sandboxError && (
+              <div className="bg-red-50 border border-red-200 rounded-xl p-3 text-xs font-semibold text-red-800 flex items-center gap-2">
+                <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{sandboxError}</span>
+              </div>
+            )}
+
+            {mergedSandboxTests.length > 0 && (
+              <div className="overflow-x-auto border border-slate-200 rounded-2xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 text-[10px] uppercase">
+                    <tr>
+                      <th className="py-2 px-3">Référence</th>
+                      <th className="py-2 px-3">ID myPvit</th>
+                      <th className="py-2 px-3">Scénario / Montant</th>
+                      <th className="py-2 px-3">Statut</th>
+                      <th className="py-2 px-3 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {mergedSandboxTests.slice(0, 10).map((t) => (
+                      <tr key={t.reference} className="hover:bg-slate-50/70">
+                        <td className="py-2 px-3 font-mono font-bold text-slate-800">{t.reference}</td>
+                        <td className="py-2 px-3 font-mono text-slate-600">{t.transactionId || '—'}</td>
+                        <td className="py-2 px-3">
+                          <span className="font-bold text-slate-800">{formatFCFA(t.amount)}</span>
+                          <span className="ml-1.5 text-[10px] text-slate-500">({t.expectedScenario})</span>
+                        </td>
+                        <td className="py-2 px-3">
+                          <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
+                            t.status === 'SUCCESS'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : t.status === 'FAILED'
+                              ? 'bg-rose-100 text-rose-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}>
+                            {t.status}
+                          </span>
+                          {t.message && (
+                            <span className="block text-[10px] text-slate-500 truncate max-w-[220px] mt-0.5">
+                              {t.message}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right">
+                          <button
+                            type="button"
+                            disabled={sandboxCheckingRef === t.reference}
+                            onClick={() => handleCheckSandboxStatus(t.reference)}
+                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${sandboxCheckingRef === t.reference ? 'animate-spin' : ''}`} />
+                            <span>Vérifier</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Section repliable : Configuration SingPay (Secondaire / Repli) */}
+          <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between pb-4 border-b border-slate-100 gap-2">
+              <div>
+                <h3 className="font-extrabold text-slate-900 text-base flex items-center gap-2">
+                  <span>Configuration SingPay (Passerelle de repli)</span>
+                  <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">
+                    {defaultGateway === 'singpay' ? 'Active' : 'Secondaire'}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500">Conservée pour bascule de secours ou suivi des transactions SingPay existantes.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href="https://client.singpay.ga/doc/reference/index.html"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5"
+                >
+                  <span>Doc SingPay</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setShowSingPayLegacy(!showSingPayLegacy)}
+                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  {showSingPayLegacy ? 'Masquer SingPay' : 'Configurer SingPay'}
+                </button>
+              </div>
+            </div>
+
+            {showSingPayLegacy && (
+              <div className="space-y-6">
+                {gatewayConfig.clientId && gatewayConfig.hasClientSecret && gatewayConfig.walletId && (gatewayConfig.hasDisbursementId || gatewayConfig.disbursementId) ? (
+                  <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 text-xs text-emerald-900 flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-extrabold text-emerald-950">Passerelle SingPay prête</p>
+                      <p className="text-emerald-800 leading-relaxed text-[11px]">
+                        Wallet de reversement (<code className="text-emerald-900">disbursement</code>) :{' '}
+                        <strong className="font-mono">{gatewayConfig.disbursementId || '••••••••'}</strong>.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900 flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-extrabold text-amber-950">Identifiants API SingPay incomplets</p>
+                      <p className="text-amber-800 leading-relaxed text-[11px]">
+                        Renseignez Client ID, Client Secret, Wallet ID et Disbursement ID si vous souhaitez activer SingPay en secours.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
             {/* Section Webhook */}
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
@@ -3793,14 +5170,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <span className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-2">
                     État des Paiements
                   </span>
-                  <label className="inline-flex items-center cursor-pointer">
+                  <label className="relative inline-flex items-center cursor-pointer w-fit">
                     <input
                       type="checkbox"
                       checked={gatewayConfig.isLive}
                       onChange={(e) => setGatewayConfig({ ...gatewayConfig, isLive: e.target.checked })}
                       className="sr-only peer"
                     />
-                    <div className="w-11 h-6 bg-slate-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-emerald-600"></div>
+                    <div className="relative shrink-0 w-11 h-6 bg-slate-300 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:shadow-xs after:transition-all peer-checked:bg-emerald-600"></div>
                     <span className="ml-3 text-xs font-extrabold text-slate-800">
                       {gatewayConfig.isLive ? 'Paiements actifs' : 'Paiements suspendus'}
                     </span>
@@ -3834,31 +5211,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
               </div>
             </form>
+              </div>
+            )}
           </div>
 
           {/* Technical Architecture Details */}
           <div className="bg-slate-900 text-white rounded-3xl p-6 sm:p-8 border border-slate-800 shadow-sm space-y-4">
             <h3 className="font-extrabold text-base flex items-center gap-2 text-white">
               <Lock className="w-5 h-5 text-blue-400" />
-              <span>Architecture de Sécurité SingPay Gabon</span>
+              <span>Architecture de Sécurité des Passerelles (myPvit & SingPay)</span>
             </h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-300">
               <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/60 space-y-1.5">
-                <span className="font-bold text-blue-300 block">1. Document Fermé au Navigateur</span>
+                <span className="font-bold text-blue-300 block">1. Documents Fermés au Navigateur</span>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Les identifiants API et secrets de reversement sont stockés dans le document privé Firestore <code>private_config/singpay</code>, inaccessible aux clients web et uniquement géré par le SDK Admin côté Cloud Functions.
+                  Les identifiants API sont stockés dans les documents privés Firestore <code>private_config/mypvit</code>, <code>private_config/singpay</code> et <code>private_config/gateway</code>, inaccessibles aux clients web et gérés côté Cloud Functions.
                 </p>
               </div>
               <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/60 space-y-1.5">
                 <span className="font-bold text-emerald-300 block">2. Journalisation d'Audit & Reconnexion</span>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Chaque modification de clés ou d'identifiant de portefeuille génère un enregistrement immuable dans <code>gateway_audit</code> (identifiants masqués, jamais de secret) et exige une session connectée depuis moins de 10 minutes.
+                  Chaque modification de clés ou de passerelle génère un enregistrement immuable dans <code>gateway_audit</code> (jamais de secret) et exige une session connectée depuis moins de 10 minutes.
                 </p>
               </div>
               <div className="bg-slate-800/80 p-4 rounded-2xl border border-slate-700/60 space-y-1.5">
-                <span className="font-bold text-purple-300 block">3. Masquage Strict & Validation</span>
+                <span className="font-bold text-purple-300 block">3. Rotation X-Secret & Contrôle Montant</span>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Le Client Secret ne revient jamais à l'écran du navigateur une fois enregistré. L'ID de reversement (<code>disbursement</code>) est strictement validé (alphanumérique, tirets et underscores autorisés).
+                  Les secrets myPvit (<code>renew-secret</code> / <code>X-Secret</code>) et SingPay ne reviennent jamais au navigateur. Chaque callback est confirmé par requête GET serveur et contrôle strict du montant.
                 </p>
               </div>
             </div>
@@ -3927,7 +5306,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <span>Paiements nécessitant une vérification manuelle ({needsReviewPayments.length})</span>
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Transactions arrivées en fin de tentatives automatiques SingPay sans confirmation définitive.
+                  Transactions arrivées en fin de tentatives automatiques (myPvit / SingPay) sans confirmation définitive.
                 </p>
               </div>
               <span className="text-[11px] font-bold text-slate-500">

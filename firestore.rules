@@ -228,11 +228,11 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------------
-    // SETTINGS (liste blanche stricte : public_config lisible par tous, system_config super-admin only en écriture)
+    // SETTINGS (liste blanche stricte : public_config lisible par tous, écriture Super Admin uniquement)
     // ---------------------------------------------------------------
     match /settings/{settingId} {
       allow read: if settingId == 'public_config' || (settingId == 'system_config' && isAdmin());
-      allow write: if (settingId == 'public_config' && isAdmin())
+      allow write: if (settingId == 'public_config' && isSuperAdmin())
                    || (settingId == 'system_config' && isSuperAdmin());
     }
 
