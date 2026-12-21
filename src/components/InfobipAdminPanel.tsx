@@ -14,6 +14,7 @@ import {
   Wand2,
   Loader2,
   X,
+  Globe,
 } from 'lucide-react';
 import { EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { auth } from '../services/firebase';
@@ -22,11 +23,20 @@ import {
   saveInfobipAdminConfig,
   setupInfobip2faResources,
   testInfobipOtpSend,
+  getSecurityAdminConfig,
+  saveSecurityAdminConfig,
   InfobipAdminConfig,
   SaveInfobipAdminConfigParams,
   TestInfobipOtpResponse,
+  SecurityAdminConfig,
 } from '../services/infobipAuth';
-import { COUNTRIES, SupportedCountry } from '../utils/phone';
+import { syncAppCheckRuntime } from '../utils/appCheck';
+import {
+  COUNTRIES,
+  DEFAULT_ALLOWED_AUTH_COUNTRIES,
+  SupportedCountry,
+  sanitizeAllowedAuthCountries,
+} from '../utils/phone';
 import { showToast } from './ui/Toast';
 
 interface InfobipAdminPanelProps {
@@ -75,25 +85,46 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
     details?: TestInfobipOtpResponse;
   } | null>(null);
 
+  // App Check (Fraud Defense / reCAPTCHA Enterprise), Web Push VAPID & Pays d'authentification
+  const [appCheckEnabled, setAppCheckEnabled] = useState(false);
+  const [appCheckSiteKey, setAppCheckSiteKey] = useState('');
+  const [fcmVapidKey, setFcmVapidKey] = useState('');
+  const [allowedAuthCountries, setAllowedAuthCountries] = useState<SupportedCountry[]>([
+    ...DEFAULT_ALLOWED_AUTH_COUNTRIES,
+  ]);
+  const [isSavingAppCheck, setIsSavingAppCheck] = useState(false);
+  const [appCheckSuccess, setAppCheckSuccess] = useState<string | null>(null);
+
   const [reauthModal, setReauthModal] = useState<{
     isOpen: boolean;
     password: string;
     error: string | null;
     loading: boolean;
-    pendingPayload: SaveInfobipAdminConfigParams | null;
+    pendingAction:
+      | { type: 'infobip'; payload: SaveInfobipAdminConfigParams }
+      | { type: 'appcheck'; payload: SecurityAdminConfig }
+      | null;
   }>({
     isOpen: false,
     password: '',
     error: null,
     loading: false,
-    pendingPayload: null,
+    pendingAction: null,
   });
 
   const loadConfig = useCallback(async () => {
     if (!isSuper) return;
     setIsLoading(true);
     try {
-      const data = await getInfobipAdminConfig();
+      const [data, secData] = await Promise.all([
+        getInfobipAdminConfig(),
+        getSecurityAdminConfig().catch(() => ({
+          appCheckEnabled: false,
+          appCheckSiteKey: '',
+          fcmVapidKey: '',
+          allowedAuthCountries: [...DEFAULT_ALLOWED_AUTH_COUNTRIES],
+        })),
+      ]);
       setConfig(data);
       setInputBaseUrl(data.baseUrl || '');
       setInputApplicationId(data.applicationId || '');
@@ -103,6 +134,10 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       setPinLength(data.pinLength === 4 ? 4 : 6);
       setIsLive(data.isLive ?? true);
       setInputApiKey('');
+      setAppCheckEnabled(secData.appCheckEnabled === true);
+      setAppCheckSiteKey(secData.appCheckSiteKey || '');
+      setFcmVapidKey(secData.fcmVapidKey || '');
+      setAllowedAuthCountries(sanitizeAllowedAuthCountries(secData.allowedAuthCountries));
     } catch (err: any) {
       console.warn('Erreur chargement configuration Infobip:', err);
     } finally {
@@ -131,7 +166,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
           password: '',
           error: null,
           loading: false,
-          pendingPayload: payload,
+          pendingAction: { type: 'infobip', payload },
         });
         return;
       }
@@ -143,6 +178,72 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const executeSaveAppCheck = async (payload: SecurityAdminConfig) => {
+    setIsSavingAppCheck(true);
+    setAppCheckSuccess(null);
+    try {
+      const res = await saveSecurityAdminConfig(payload);
+      setAppCheckEnabled(res.appCheckEnabled);
+      setAppCheckSiteKey(res.appCheckSiteKey);
+      if (typeof res.fcmVapidKey === 'string') {
+        setFcmVapidKey(res.fcmVapidKey);
+      }
+      if (Array.isArray(res.allowedAuthCountries)) {
+        setAllowedAuthCountries(sanitizeAllowedAuthCountries(res.allowedAuthCountries));
+      }
+      syncAppCheckRuntime(auth.app, res.appCheckEnabled, res.appCheckSiteKey);
+      setAppCheckSuccess(
+        res.appCheckEnabled
+          ? 'App Check, Web Push et pays d\'authentification enregistrés (App Check actif).'
+          : 'Configuration App Check, Web Push et pays d\'authentification enregistrée (App Check désactivé).'
+      );
+      setTimeout(() => setAppCheckSuccess(null), 5000);
+    } catch (err: any) {
+      const msg = err?.message || "Impossible d'enregistrer App Check.";
+      if (msg.includes('reauth-required')) {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: null,
+          loading: false,
+          pendingAction: { type: 'appcheck', payload },
+        });
+        return;
+      }
+      if (onShowAlert) {
+        onShowAlert(msg, 'error', 'Configuration App Check');
+      } else {
+        showToast(msg, 'error');
+      }
+    } finally {
+      setIsSavingAppCheck(false);
+    }
+  };
+
+  const handleToggleAuthCountry = (code: SupportedCountry) => {
+    setAllowedAuthCountries((prev) => {
+      if (prev.includes(code)) {
+        if (prev.length <= 1) {
+          showToast("Au moins un pays d'authentification doit rester activé.", 'info');
+          return prev;
+        }
+        return prev.filter((c) => c !== code);
+      }
+      return [...prev, code];
+    });
+  };
+
+  const handleSaveAppCheck = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuper) return;
+    await executeSaveAppCheck({
+      appCheckEnabled,
+      appCheckSiteKey: appCheckSiteKey.trim(),
+      fcmVapidKey: fcmVapidKey.trim(),
+      allowedAuthCountries,
+    });
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -191,16 +292,18 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       const cred = EmailAuthProvider.credential(email, reauthModal.password);
       await reauthenticateWithCredential(auth.currentUser, cred);
       await auth.currentUser.getIdToken(true);
-      const pending = reauthModal.pendingPayload;
+      const pending = reauthModal.pendingAction;
       setReauthModal({
         isOpen: false,
         password: '',
         error: null,
         loading: false,
-        pendingPayload: null,
+        pendingAction: null,
       });
-      if (pending) {
-        await executeSaveConfig(pending);
+      if (pending?.type === 'infobip') {
+        await executeSaveConfig(pending.payload);
+      } else if (pending?.type === 'appcheck') {
+        await executeSaveAppCheck(pending.payload);
       }
     } catch (err: any) {
       setReauthModal((prev) => ({
@@ -275,7 +378,8 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-sm">
-                Vérification OTP SMS (7 pays)
+                Vérification OTP SMS ({allowedAuthCountries.length}{' '}
+                {allowedAuthCountries.length > 1 ? 'pays actifs' : 'pays actif'})
               </span>
               {isConfigured ? (
                 <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
@@ -298,7 +402,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
               Passerelle SMS Infobip 2FA
             </h2>
             <p className="text-xs text-slate-500 mt-1">
-              Authentification par SMS uniquement (WhatsApp désactivé) pour le Gabon (+241 : Airtel Gabon & Moov Africa Gabon) et les 6 autres pays autorisés.
+              Authentification par SMS uniquement (WhatsApp désactivé). Par défaut seul le Gabon (+241 : Airtel Gabon & Moov Africa Gabon) est visible à la connexion ; le Super Admin peut activer d'autres pays ci-dessous.
             </p>
           </div>
 
@@ -628,7 +732,172 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
         </form>
       </div>
 
-      {/* 4. Rappel d'architecture & Sécurité */}
+      {/* 4. Protection anti-robot App Check / Fraud Defense (reCAPTCHA Enterprise) */}
+      <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
+            <div>
+              <h3 className="font-extrabold text-slate-900 text-base">
+                Firebase App Check · Fraud Defense (reCAPTCHA Enterprise)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Protège l'envoi des SMS OTP contre les bots (désactivé par défaut tant que vous n'activez pas l'interrupteur avec votre Site Key).
+              </p>
+            </div>
+          </div>
+          <span
+            className={`text-[10px] font-black uppercase px-2.5 py-1 rounded-full border self-start sm:self-auto ${
+              appCheckEnabled && appCheckSiteKey
+                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                : 'bg-slate-100 text-slate-600 border-slate-200'
+            }`}
+          >
+            {appCheckEnabled && appCheckSiteKey ? 'Actif (Enforced)' : 'Désactivé (OFF)'}
+          </span>
+        </div>
+
+        {appCheckSuccess && (
+          <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs p-3.5 rounded-xl flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{appCheckSuccess}</span>
+          </div>
+        )}
+
+        <form onSubmit={handleSaveAppCheck} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Site Key reCAPTCHA Enterprise (Clé publique)
+              </label>
+              <input
+                type="text"
+                value={appCheckSiteKey}
+                onChange={(e) => setAppCheckSiteKey(e.target.value)}
+                placeholder="Ex: 6LcXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+                className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+              />
+              <span className="text-[10px] text-slate-400">
+                Clé publique fournie par Google Cloud reCAPTCHA Enterprise / Firebase App Check.
+              </span>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-4">
+              <div>
+                <p className="text-xs font-extrabold text-slate-900">
+                  Exiger App Check sur les envois OTP SMS
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Laissez désactivé (OFF) jusqu'à ce que votre Site Key soit enregistrée ci-contre.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={appCheckEnabled}
+                onClick={() => setAppCheckEnabled((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
+                  appCheckEnabled ? 'bg-emerald-600' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ${
+                    appCheckEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                Clé publique Web Push VAPID (FCM)
+              </label>
+              <span
+                className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${
+                  fcmVapidKey.trim()
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-slate-100 text-slate-500 border-slate-200'
+                }`}
+              >
+                {fcmVapidKey.trim() ? 'Push navigateur actif' : 'Push inactif (optionnel)'}
+              </span>
+            </div>
+            <input
+              type="text"
+              value={fcmVapidKey}
+              onChange={(e) => setFcmVapidKey(e.target.value)}
+              placeholder="Collez la clé publique VAPID (Firebase Console → Project Settings → Cloud Messaging → Web Push certificates)"
+              className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+            />
+            <span className="text-[10px] text-slate-500 block">
+              Où la trouver : <strong>Console Firebase → Paramètres du projet (roue crantée) → Cloud Messaging → Certificats Web Push → Générer une paire de clés</strong>. Tant que ce champ est vide, seules les notifications in-app sont délivrées.
+            </span>
+          </div>
+
+          <div className="space-y-3 pt-4 border-t border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Globe className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    Pays d'authentification visibles (Connexion Espace Annonceur)
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Par défaut, seul le Gabon (+241) est visible et autorisé côté serveur. Cochez les pays à afficher dans la fenêtre de connexion/inscription.
+                  </p>
+                </div>
+              </div>
+              <span className="text-[10px] font-black uppercase px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                {allowedAuthCountries.length} {allowedAuthCountries.length > 1 ? 'pays actifs' : 'pays actif'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+              {(Object.keys(COUNTRIES) as SupportedCountry[]).map((code) => {
+                const info = COUNTRIES[code];
+                const isChecked = allowedAuthCountries.includes(code);
+                return (
+                  <label
+                    key={code}
+                    className={`flex items-center gap-2.5 p-3 rounded-xl border text-xs font-bold transition-all cursor-pointer select-none ${
+                      isChecked
+                        ? 'bg-emerald-50 border-emerald-400 text-emerald-950 shadow-2xs'
+                        : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onChange={() => handleToggleAuthCountry(code)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                    />
+                    <span className="text-base leading-none">{info.flag}</span>
+                    <span className="min-w-0 truncate">
+                      {info.name}{' '}
+                      <span className="text-[10px] font-semibold text-slate-500">({info.dialCode})</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={isSavingAppCheck}
+              className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-sm cursor-pointer flex items-center gap-2"
+            >
+              {isSavingAppCheck ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+              <span>{isSavingAppCheck ? 'Enregistrement...' : 'Enregistrer sécurité, push & pays'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* 5. Rappel d'architecture & Sécurité */}
       <div className="bg-slate-900 text-white rounded-3xl p-6 sm:p-8 space-y-4">
         <div className="flex items-center gap-2">
           <ShieldCheck className="w-5 h-5 text-emerald-400" />
@@ -675,7 +944,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
                     password: '',
                     error: null,
                     loading: false,
-                    pendingPayload: null,
+                    pendingAction: null,
                   })
                 }
                 className="p-1 rounded-lg hover:bg-white/10 text-white cursor-pointer"
@@ -686,7 +955,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
             </div>
             <form onSubmit={handleReauthSubmit} className="p-5 space-y-4">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Votre connexion Super Administrateur date de plus de 10 minutes. Saisissez votre mot de passe pour confirmer la modification de la configuration Infobip.
+                Votre connexion Super Administrateur date de plus de 10 minutes. Saisissez votre mot de passe pour confirmer cette modification de sécurité.
               </p>
               {reauthModal.error && (
                 <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 font-semibold">
@@ -718,7 +987,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
                       password: '',
                       error: null,
                       loading: false,
-                      pendingPayload: null,
+                      pendingAction: null,
                     })
                   }
                   className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"

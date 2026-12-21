@@ -174,3 +174,45 @@ export async function testInfobipOtpSend(params: TestInfobipOtpParams): Promise<
   const res = await withGlobalLoading(fn(params), 'Envoi du SMS de test...');
   return res.data;
 }
+
+export interface SecurityAdminConfig {
+  appCheckEnabled: boolean;
+  appCheckSiteKey: string;
+  fcmVapidKey?: string;
+  allowedAuthCountries?: string[];
+}
+
+/**
+ * Récupère la configuration Firebase App Check, la clé Web Push VAPID et les pays d'authentification autorisés (Super Admin uniquement).
+ */
+export async function getSecurityAdminConfig(): Promise<SecurityAdminConfig> {
+  const fn = httpsCallable<void, SecurityAdminConfig>(functions, 'getSecurityAdminConfig');
+  const res = await fn();
+  return res.data;
+}
+
+/**
+ * Met à jour App Check, la clé publique Web Push VAPID et les pays d'authentification autorisés (Super Admin uniquement).
+ */
+export async function saveSecurityAdminConfig(
+  params: SecurityAdminConfig
+): Promise<{
+  success: boolean;
+  appCheckEnabled: boolean;
+  appCheckSiteKey: string;
+  fcmVapidKey?: string;
+  allowedAuthCountries?: string[];
+}> {
+  const fn = httpsCallable<
+    SecurityAdminConfig,
+    {
+      success: boolean;
+      appCheckEnabled: boolean;
+      appCheckSiteKey: string;
+      fcmVapidKey?: string;
+      allowedAuthCountries?: string[];
+    }
+  >(functions, 'saveSecurityAdminConfig');
+  const res = await withGlobalLoading(fn(params), 'Enregistrement sécurité & pays...');
+  return res.data;
+}

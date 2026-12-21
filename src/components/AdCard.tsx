@@ -10,7 +10,12 @@ import {
   Calendar,
   AlertCircle,
   Camera,
+  Building2,
+  ExternalLink,
 } from 'lucide-react';
+import { getAdContactPhones, sanitizeHttpsUrl } from '../utils/privateDocs';
+import { isTestAd } from '../utils/ads';
+import { getTierBadgeConfig, trackAdContactClick } from '../utils/clickTracking';
 import { Ad } from '../types';
 import {
   formatAdPrice,
@@ -62,9 +67,14 @@ const AdCardComponent: React.FC<AdCardProps> = ({
     onSelectAd(ad);
   };
 
+  const isDemoAd = isTestAd(ad);
+  const primaryPhone = isDemoAd ? '' : getAdContactPhones(ad)[0] || '';
+  const portalHref = isDemoAd ? null : sanitizeHttpsUrl(ad.applicationPortalUrl);
+
   const handleWhatsAppClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const url = getWhatsAppUrl(ad.contactPhone || '', ad.title || 'Annonce');
+    trackAdContactClick(ad.id, 'WHATSAPP');
+    const url = primaryPhone ? getWhatsAppUrl(primaryPhone, ad.title || 'Annonce') : '';
     if (url) {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
@@ -72,8 +82,9 @@ const AdCardComponent: React.FC<AdCardProps> = ({
 
   const handleCallClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (ad.contactPhone) {
-      window.location.href = `tel:${ad.contactPhone}`;
+    trackAdContactClick(ad.id, 'PHONE');
+    if (primaryPhone) {
+      window.location.href = `tel:${primaryPhone}`;
     }
   };
 
@@ -137,6 +148,16 @@ const AdCardComponent: React.FC<AdCardProps> = ({
 
       {/* 1. Photo container: 16:10 aspect ratio */}
       <div className="relative aspect-16/10 bg-slate-100 overflow-hidden">
+        {(() => {
+          const tierRibbon = getTierBadgeConfig(ad);
+          return tierRibbon ? (
+            <div
+              className={`absolute top-0 left-0 z-20 pointer-events-none px-2.5 py-1 rounded-br-xl text-[10px] font-black uppercase tracking-wider shadow-sm ${tierRibbon.ribbonClassName}`}
+            >
+              {tierRibbon.label}
+            </div>
+          ) : null;
+        })()}
         <ResponsiveImage
           thumbUrl={hasPhotos ? ad.thumbUrl : undefined}
           mediumUrl={hasPhotos ? ad.mediumUrl : undefined}
@@ -147,9 +168,13 @@ const AdCardComponent: React.FC<AdCardProps> = ({
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
         />
 
-        {/* Overlay Top-Left: Transaction Badge */}
+        {/* Overlay: Transaction Badge (shifts to bottom-left when a tier ribbon occupies top-left) */}
         {!isNecrologie && !isAvisRecherche && transactionBadge.label && (
-          <div className="absolute top-2.5 left-2.5 z-10 pointer-events-none">
+          <div
+            className={`absolute left-2.5 z-10 pointer-events-none ${
+              getTierBadgeConfig(ad) ? 'bottom-2.5' : 'top-2.5'
+            }`}
+          >
             <span className="bg-white/95 backdrop-blur-xs text-slate-900 text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-full shadow-sm border border-slate-200/60">
               {transactionBadge.label}
             </span>
@@ -211,16 +236,16 @@ const AdCardComponent: React.FC<AdCardProps> = ({
               </div>
             )}
 
-            {/* Badges in body (Sponsorisée / VIP) */}
-            <div className="flex items-center gap-1.5 shrink-0">
+            {/* Badges in body (VIP / Entreprise) */}
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+              {ad.isEmployerVerified && (
+                <Pill variant="neutral" icon={<Building2 className="w-3 h-3 text-indigo-700" />}>
+                  Entreprise
+                </Pill>
+              )}
               {isVip && (
                 <Pill variant="vip" icon={<Crown className="w-3 h-3 text-amber-950" />}>
                   VIP
-                </Pill>
-              )}
-              {isBoosted && (
-                <Pill variant="warning">
-                  Sponsorisée
                 </Pill>
               )}
             </div>
@@ -282,9 +307,41 @@ const AdCardComponent: React.FC<AdCardProps> = ({
           </div>
         </div>
 
-        {/* 3. Actions: WhatsApp button (flex 1, 48px high) + 48px square call button */}
+        {/* 3. Actions: Portal link / WhatsApp button + call button */}
         <div className="pt-2 flex items-center gap-2">
-          {ad.hasWhatsapp !== false ? (
+          {isDemoAd ? (
+            ad.isEmployerVerified ? (
+              <div className="flex-1 min-h-[48px] bg-slate-100 text-slate-600 font-bold text-xs px-4 py-2.5 rounded-xl flex items-center justify-center gap-2">
+                <span>Voir l'annonce</span>
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCardClick();
+                  }}
+                  className="flex-1 min-h-[48px] bg-emerald-700 hover:bg-emerald-600 active:bg-emerald-800 text-white font-bold text-sm px-4 py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+                >
+                  <MessageCircle className="w-5 h-5 text-white" />
+                  <span>WhatsApp</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleCardClick();
+                  }}
+                  aria-label={`Appeler ${ad.contactName || "l'annonceur"}`}
+                  title="Appeler par téléphone"
+                  className="w-12 h-12 min-h-[48px] min-w-[48px] rounded-xl bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-800 border border-slate-200 flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                >
+                  <Phone className="w-5 h-5 text-slate-700" />
+                </button>
+              </>
+            )
+          ) : primaryPhone && ad.hasWhatsapp !== false ? (
             <button
               type="button"
               onClick={handleWhatsAppClick}
@@ -293,13 +350,27 @@ const AdCardComponent: React.FC<AdCardProps> = ({
               <MessageCircle className="w-5 h-5 text-white" />
               <span>WhatsApp</span>
             </button>
+          ) : portalHref ? (
+            <a
+              href={portalHref}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              onClick={(e) => {
+                e.stopPropagation();
+                trackAdContactClick(ad.id, 'PORTAL');
+              }}
+              className="flex-1 min-h-[48px] bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm px-4 py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+            >
+              <ExternalLink className="w-4 h-4 text-white" />
+              <span>Portail / Postuler</span>
+            </a>
           ) : (
-            <div className="flex-1 min-h-[48px] bg-slate-100 text-slate-600 font-bold text-sm px-4 py-2.5 rounded-xl flex items-center justify-center gap-2">
-              <span>Contact direct</span>
+            <div className="flex-1 min-h-[48px] bg-slate-100 text-slate-600 font-bold text-xs px-4 py-2.5 rounded-xl flex items-center justify-center gap-2">
+              <span>{ad.isEmployerVerified ? "Voir l'annonce" : 'Contact direct'}</span>
             </div>
           )}
 
-          {ad.contactPhone && (
+          {!isDemoAd && primaryPhone && (
             <button
               type="button"
               onClick={handleCallClick}
@@ -323,5 +394,15 @@ export const AdCard = React.memo(
     prev.ad.status === next.ad.status &&
     prev.ad.viewsCount === next.ad.viewsCount &&
     prev.ad.expiresAt === next.ad.expiresAt &&
+    prev.ad.isFeatured === next.ad.isFeatured &&
+    prev.ad.featuredUntil === next.ad.featuredUntil &&
+    prev.ad.featuredAt === next.ad.featuredAt &&
+    prev.ad.isOwnerVip === next.ad.isOwnerVip &&
+    prev.ad.isOwnerVerified === next.ad.isOwnerVerified &&
+    prev.ad.isEmployerVerified === next.ad.isEmployerVerified &&
+    prev.ad.ownerTier === next.ad.ownerTier &&
+    prev.ad.price === next.ad.price &&
+    prev.ad.title === next.ad.title &&
+    prev.ad.updatedAt === next.ad.updatedAt &&
     prev.isFavorite === next.isFavorite
 );

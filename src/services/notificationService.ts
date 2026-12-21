@@ -1,7 +1,26 @@
-import { doc, writeBatch, arrayUnion } from 'firebase/firestore';
-import { db } from './firebase';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
+import { db, functions } from './firebase';
+import {
+  AlertSubscription,
+  AlertSubscriptionFilters,
+  UserNotificationItem,
+} from '../types';
 
 const LOCAL_STORAGE_PREFIX = 'bizbooster_seen_notifications_';
+const MAX_LOCAL_CACHE = 150;
 
 export interface PersistedNotificationLog {
   id: string;
@@ -16,8 +35,7 @@ export interface PersistedNotificationLog {
 }
 
 /**
- * Générateur partagé et déterministe d'identifiant de notification de rejet (B-09).
- * Évite les collisions silencieuses si moderatedAt est identique ou absent.
+ * Générateur déterministe d'identifiant de notification de rejet (rétrocompatibilité tests).
  */
 export function rejectionNotifId(ad: {
   id: string;
@@ -29,10 +47,6 @@ export function rejectionNotifId(ad: {
   return `rej_${ad.id}_${timestamp}`;
 }
 
-/**
- * Récupération synchrone immédiate du cache local (0ms, aucun délai de promesse)
- * Garantit qu'aucun rechargement de page ne rejoue une notification déjà vue.
- */
 export function getLocalSeenNotificationIds(userId: string): Set<string> {
   const seenSet = new Set<string>();
   if (!userId) return seenSet;
@@ -44,15 +58,12 @@ export function getLocalSeenNotificationIds(userId: string): Set<string> {
         parsed.forEach((id) => seenSet.add(String(id)));
       }
     }
-  } catch (err) {
-    console.warn('[NotificationService] Erreur lecture sync localStorage:', err);
+  } catch {
+    // ignore storage errors
   }
   return seenSet;
 }
 
-/**
- * Enregistrement synchrone immédiat dans le cache local (atomique, instantané).
- */
 export function markNotificationAsSeenLocally(userId: string, notifId: string): void {
   if (!userId || !notifId) return;
   try {
@@ -63,77 +74,206 @@ export function markNotificationAsSeenLocally(userId: string, notifId: string): 
       try {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) ids = parsed;
-      } catch {}
+      } catch {
+        ids = [];
+      }
     }
     if (!ids.includes(notifId)) {
-      ids.push(notifId);
+      ids = [...ids, notifId].slice(-MAX_LOCAL_CACHE);
       localStorage.setItem(key, JSON.stringify(ids));
     }
-  } catch (err) {
-    console.warn('[NotificationService] Erreur écriture synchrone locale:', err);
+  } catch {
+    // ignore storage errors
   }
 }
 
 /**
- * Persistance unique à l'affichage en 1 seul batch atomique (B-06, Étape 2.3).
- * Effectue au plus 2 écritures (1 update users + 1 set user_notifications).
+ * Souscription temps réel aux notifications serveur (source unique de vérité).
+ */
+export function subscribeUserNotifications(
+  userId: string,
+  onUpdate: (items: UserNotificationItem[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(
+    collection(db, 'user_notifications'),
+    where('userId', '==', userId),
+    orderBy('timestamp', 'desc'),
+    limit(40)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<UserNotificationItem, 'id'>),
+        id: d.id,
+      }));
+      onUpdate(items);
+    },
+    (err) => {
+      console.warn('[NotificationService] Listener user_notifications:', err);
+      onError?.(err);
+    }
+  );
+}
+
+/**
+ * Marque UNE notification comme lue (aucune suppression utilisateur autorisée).
+ */
+export async function markUserNotificationRead(docId: string): Promise<void> {
+  if (!docId) return;
+  await updateDoc(doc(db, 'user_notifications', docId), {
+    isRead: true,
+    readAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Marque toutes les notifications non lues de l'utilisateur comme lues.
+ * Utilise un writeBatch Firestore direct (compatible avec firestore.rules et instantané),
+ * avec repli sur la Cloud Function si nécessaire.
+ */
+export async function markAllUserNotificationsRead(
+  userId?: string,
+  notificationIds?: string[]
+): Promise<number> {
+  const nowIso = new Date().toISOString();
+  if (Array.isArray(notificationIds) && notificationIds.length > 0) {
+    let updated = 0;
+    for (let i = 0; i < notificationIds.length; i += 400) {
+      const chunk = notificationIds.slice(i, i + 400);
+      const batch = writeBatch(db);
+      chunk.forEach((id) => {
+        batch.update(doc(db, 'user_notifications', id), { isRead: true, readAt: nowIso });
+      });
+      await batch.commit();
+      updated += chunk.length;
+    }
+    return updated;
+  }
+
+  if (userId) {
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'user_notifications'),
+          where('userId', '==', userId),
+          limit(400)
+        )
+      );
+      const unreadDocs = snap.docs.filter((d) => d.data()?.isRead !== true);
+      if (unreadDocs.length === 0) return 0;
+      const batch = writeBatch(db);
+      unreadDocs.forEach((d) => {
+        batch.update(d.ref, { isRead: true, readAt: nowIso });
+      });
+      await batch.commit();
+      return unreadDocs.length;
+    } catch (clientErr) {
+      console.warn('[NotificationService] Batch client markAllRead fallback:', clientErr);
+    }
+  }
+
+  const fn = httpsCallable<void, { updated: number }>(functions, 'markAllNotificationsRead');
+  const res = await fn();
+  return Number(res.data?.updated || 0);
+}
+
+/**
+ * Supprime définitivement une notification appartenant à l'utilisateur connecté.
+ */
+export async function deleteUserNotification(docId: string): Promise<void> {
+  if (!docId) return;
+  await deleteDoc(doc(db, 'user_notifications', docId));
+}
+
+/**
+ * Supprime définitivement toutes les notifications de l'utilisateur connecté.
+ */
+export async function deleteAllUserNotifications(userId: string): Promise<number> {
+  if (!userId) return 0;
+  let totalDeleted = 0;
+  while (true) {
+    const snap = await getDocs(
+      query(
+        collection(db, 'user_notifications'),
+        where('userId', '==', userId),
+        limit(400)
+      )
+    );
+    if (snap.empty) break;
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    totalDeleted += snap.size;
+    if (snap.size < 400) break;
+  }
+  return totalDeleted;
+}
+
+/**
+ * Souscription aux alertes catégories / recherches de l'utilisateur.
+ */
+export function subscribeAlertSubscriptions(
+  userId: string,
+  onUpdate: (subs: AlertSubscription[]) => void
+): () => void {
+  const q = query(
+    collection(db, 'alert_subscriptions'),
+    where('userId', '==', userId),
+    orderBy('createdAt', 'desc'),
+    limit(20)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const subs = snap.docs.map((d) => ({
+        ...(d.data() as Omit<AlertSubscription, 'id'>),
+        id: d.id,
+      }));
+      onUpdate(subs);
+    },
+    (err) => console.warn('[NotificationService] Listener alert_subscriptions:', err)
+  );
+}
+
+export async function upsertAlertSubscriptionApi(params: {
+  id?: string;
+  label: string;
+  filters: AlertSubscriptionFilters;
+  isActive?: boolean;
+  pushEnabled?: boolean;
+}): Promise<{ id: string; success: boolean }> {
+  const fn = httpsCallable<typeof params, { id: string; success: boolean }>(
+    functions,
+    'upsertAlertSubscription'
+  );
+  const res = await fn(params);
+  return res.data;
+}
+
+export async function deleteAlertSubscriptionApi(id: string): Promise<void> {
+  const fn = httpsCallable<{ id: string }, { success: boolean }>(
+    functions,
+    'deleteAlertSubscription'
+  );
+  await fn({ id });
+}
+
+/**
+ * Compatibilité héritée : ne tente plus de forger ni d'écraser user_notifications.
  */
 export async function persistSeenOnce(
   userId: string,
-  notif: {
-    id: string;
-    type: string;
-    title: string;
-    message: string;
-    adId?: string | null;
-  }
+  notif: { id: string }
 ): Promise<void> {
   if (!userId || !notif.id) return;
-
-  // 1. Sauvegarde locale synchrone immédiate
   markNotificationAsSeenLocally(userId, notif.id);
-
-  // 2. Persistance atomique unique en 1 seul batch Firestore
-  try {
-    const batch = writeBatch(db);
-    const userRef = doc(db, 'users', userId);
-    batch.update(userRef, {
-      seenNotificationIds: arrayUnion(notif.id),
-    });
-
-    const logDocRef = doc(db, 'user_notifications', `${userId}_${notif.id}`);
-    batch.set(logDocRef, {
-      id: notif.id,
-      notifId: notif.id,
-      userId,
-      type: notif.type,
-      title: notif.title,
-      message: notif.message,
-      adId: notif.adId || null,
-      dispatchedAt: new Date().toISOString(),
-      timestamp: Date.now(),
-      status: 'DISPATCHED',
-    });
-
-    await batch.commit();
-  } catch (err: any) {
-    // Si permission-denied (règle anti-falsification) ou échec réseau temporaire, consigner
-    console.warn('[NotificationService] Persistance Firestore batch note:', err?.message || err);
-  }
 }
 
-/**
- * Alias conservé pour rétrocompatibilité
- */
 export async function saveDispatchedNotification(
   userId: string,
-  notif: {
-    id: string;
-    type: string;
-    title: string;
-    message: string;
-    adId?: string;
-  }
+  notif: { id: string }
 ): Promise<void> {
   return persistSeenOnce(userId, notif);
 }

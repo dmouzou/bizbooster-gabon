@@ -1,5 +1,6 @@
 import React from 'react';
-import { MapPin, MessageCircle, ShieldCheck, Heart } from 'lucide-react';
+import { MapPin, MessageCircle, ShieldCheck, Heart, Building2 } from 'lucide-react';
+import { getTierBadgeConfig, trackAdContactClick } from '../utils/clickTracking';
 import { Ad } from '../types';
 import {
   formatAdPrice,
@@ -10,6 +11,7 @@ import {
   isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
+import { isTestAd } from '../utils/ads';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
 import { ResponsiveImage } from './ui/ResponsiveImage';
 import { Pill } from './ui/Pill';
@@ -42,6 +44,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
 
   const handleWhatsApp = (e: React.MouseEvent) => {
     e.stopPropagation();
+    trackAdContactClick(ad.id, 'WHATSAPP');
     const url = getWhatsAppUrl(ad.contactPhone || '', ad.title || 'Annonce');
     if (url) {
       window.open(url, '_blank', 'noopener,noreferrer');
@@ -75,6 +78,16 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
     >
       {/* 104x104 px square thumbnail */}
       <div className="w-[104px] h-[104px] shrink-0 rounded-xl overflow-hidden relative bg-slate-100">
+        {(() => {
+          const tierRibbon = getTierBadgeConfig(ad);
+          return tierRibbon ? (
+            <div
+              className={`absolute top-0 left-0 z-10 pointer-events-none px-1.5 py-0.5 rounded-br-lg text-[9px] font-black uppercase tracking-wider shadow-sm ${tierRibbon.ribbonClassName}`}
+            >
+              {tierRibbon.label}
+            </div>
+          ) : null;
+        })()}
         <ResponsiveImage
           thumbUrl={ad.images?.length ? ad.thumbUrl : undefined}
           mediumUrl={ad.images?.length ? ad.mediumUrl : undefined}
@@ -89,7 +102,9 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
             type="button"
             onClick={handleFavoriteClick}
             aria-label={isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
-            className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950 text-white flex items-center justify-center transition-transform active:scale-90"
+            className={`absolute left-1.5 w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950 text-white flex items-center justify-center transition-transform active:scale-90 ${
+              getTierBadgeConfig(ad) ? 'bottom-1.5' : 'top-1.5'
+            }`}
           >
             <Heart
               className={`w-3.5 h-3.5 ${
@@ -132,11 +147,6 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
               )}
             </div>
 
-            {isBoosted && (
-              <Pill variant="warning" className="shrink-0 text-[10px]">
-                Sponsorisée
-              </Pill>
-            )}
           </div>
 
           {/* Title: 14/700, 2 lines */}
@@ -150,15 +160,20 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
           <div className="flex items-center gap-1.5 min-w-0">
             <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <span className="text-xs text-slate-500 truncate">{locationText}</span>
-            {isVerified && (
+            {ad.isEmployerVerified ? (
+              <span className="ml-1 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold shrink-0">
+                <Building2 className="w-2.5 h-2.5" />
+                Entreprise
+              </span>
+            ) : isVerified ? (
               <Pill variant="verified" icon={<ShieldCheck className="w-3 h-3 text-emerald-700" />} className="ml-1 shrink-0">
                 Vérifié
               </Pill>
-            )}
+            ) : null}
           </div>
 
           {/* 44x44 px WhatsApp Icon Button */}
-          {ad.hasWhatsapp !== false && (
+          {!isTestAd(ad) && ad.contactPhone && ad.hasWhatsapp !== false && (
             <IconButton
               aria-label="Contacter sur WhatsApp"
               variant="ghost"
@@ -180,6 +195,16 @@ export const AdCardCompact = React.memo(
     prev.ad.id === next.ad.id &&
     prev.ad.status === next.ad.status &&
     prev.ad.viewsCount === next.ad.viewsCount &&
+    prev.ad.isFeatured === next.ad.isFeatured &&
+    prev.ad.featuredUntil === next.ad.featuredUntil &&
+    prev.ad.featuredAt === next.ad.featuredAt &&
+    prev.ad.isOwnerVip === next.ad.isOwnerVip &&
+    prev.ad.isOwnerVerified === next.ad.isOwnerVerified &&
+    prev.ad.isEmployerVerified === next.ad.isEmployerVerified &&
+    prev.ad.ownerTier === next.ad.ownerTier &&
+    prev.ad.price === next.ad.price &&
+    prev.ad.title === next.ad.title &&
+    prev.ad.updatedAt === next.ad.updatedAt &&
     prev.isFavorite === next.isFavorite
 );
 

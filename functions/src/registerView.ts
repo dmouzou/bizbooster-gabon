@@ -1,13 +1,14 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { createHash } from "crypto";
+import { ALLOWED_CORS_ORIGINS, extractClientIp } from "./securityHelpers";
 
 /**
  * registerView durci (Annexe C, S-05, C-03, Étape 3.2 & 3.3)
- * - Identité d'affichage indépendante du client (req.auth.uid sinon hash de l'adresse IP)
- * - Dédoublonnage 24h par clé SHA-256 et date du jour
+ * - Identité d'affichage indépendante du client (req.auth.uid sinon hash de l'IP client réelle)
+ * - Dédoublonnage 24h glissantes par clé SHA-256
  * - Exclusion stricte des vues du propriétaire de l'annonce
- * - Déplacement de l'incrément vers `ad_counters/{adId}` pour supprimer la diffusion de lecture aux visiteurs du catalogue
+ * - Incrément dans `ad_counters/{adId}` avec drapeau `needsSync: true`
  */
 export const registerView = onCall(
   {
@@ -15,7 +16,7 @@ export const registerView = onCall(
     maxInstances: 20,
     memory: "256MiB" as const,
     timeoutSeconds: 15,
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
   },
   async (req) => {
     const adId = String(req.data?.adId ?? "");
@@ -23,13 +24,13 @@ export const registerView = onCall(
       throw new HttpsError("invalid-argument", "Identifiant d annonce invalide.");
     }
 
-    // Identité que le client ne contrôle pas : uid authentifié sinon adresse IP
-    const who = req.auth?.uid ?? req.rawRequest?.ip ?? "unknown";
+    // Identité que le client ne contrôle pas : uid authentifié sinon IP réelle via proxy
+    const who = req.auth?.uid ?? extractClientIp(req.rawRequest);
     const key = createHash("sha256").update(who).digest("hex").slice(0, 24);
-    const day = new Date().toISOString().slice(0, 10);
+    const bucket24h = Math.floor(Date.now() / 86400000);
 
     const db = getFirestore();
-    const viewRef = db.doc(`ad_views/${adId}_${key}_${day}`);
+    const viewRef = db.doc(`ad_views/${adId}_${key}_${bucket24h}`);
     const adRef = db.doc(`ads/${adId}`);
     const counterRef = db.doc(`ad_counters/${adId}`);
 
@@ -42,7 +43,7 @@ export const registerView = onCall(
         return;
       }
 
-      // Vue déjà comptée pour cet utilisateur aujourd'hui ou consultation par le propriétaire
+      // Vue déjà comptée pour cet utilisateur dans les dernières 24h ou consultation par le propriétaire
       if (view.exists || ad.get("userId") === req.auth?.uid) {
         return;
       }
@@ -50,7 +51,11 @@ export const registerView = onCall(
       // B24: TTL Firestore de 30 jours pour purger automatiquement les documents ad_views
       const expireAt = new Date(Date.now() + 30 * 86400000);
       tx.set(viewRef, { adId, at: FieldValue.serverTimestamp(), expireAt });
-      tx.set(counterRef, { views: FieldValue.increment(1), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      tx.set(
+        counterRef,
+        { views: FieldValue.increment(1), updatedAt: FieldValue.serverTimestamp(), needsSync: true },
+        { merge: true }
+      );
       counted = true;
     });
 

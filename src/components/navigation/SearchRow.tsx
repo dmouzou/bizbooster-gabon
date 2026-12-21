@@ -38,6 +38,7 @@ export const SearchRow: React.FC<SearchRowProps> = ({
 }) => {
   const [internalValue, setInternalValue] = useState(value);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -46,18 +47,32 @@ export const SearchRow: React.FC<SearchRowProps> = ({
   }, [value]);
 
   useEffect(() => {
-    const handleOutsideClick = (event: MouseEvent) => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleOutsideClick = (event: MouseEvent | TouchEvent) => {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
         setIsDropdownOpen(false);
+        setActiveIndex(-1);
       }
     };
     document.addEventListener('mousedown', handleOutsideClick);
-    return () => document.removeEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('touchstart', handleOutsideClick, { passive: true });
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick);
+    };
   }, []);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextVal = e.target.value;
     setInternalValue(nextVal);
+    setActiveIndex(-1);
     setIsDropdownOpen(nextVal.trim().length > 0);
 
     if (debounceTimerRef.current) {
@@ -88,14 +103,29 @@ export const SearchRow: React.FC<SearchRowProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
+    const topAds = suggestions?.topAds || [];
+    if (e.key === 'ArrowDown' && isDropdownOpen && topAds.length > 0) {
       e.preventDefault();
+      setActiveIndex((prev) => (prev + 1) % topAds.length);
+    } else if (e.key === 'ArrowUp' && isDropdownOpen && topAds.length > 0) {
+      e.preventDefault();
+      setActiveIndex((prev) => (prev <= 0 ? topAds.length - 1 : prev - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (isDropdownOpen && activeIndex >= 0 && topAds[activeIndex]) {
+        setIsDropdownOpen(false);
+        setActiveIndex(-1);
+        onSelectSuggestionAd?.(topAds[activeIndex]);
+        return;
+      }
       handleTriggerSearch();
     } else if (e.key === 'Escape') {
       setIsDropdownOpen(false);
+      setActiveIndex(-1);
     }
   };
 
+  const isSyncing = internalValue.trim() !== value.trim();
   const showSuggestions =
     isDropdownOpen && internalValue.trim().length > 0 && Boolean(suggestions);
 
@@ -137,16 +167,16 @@ export const SearchRow: React.FC<SearchRowProps> = ({
           )}
         </div>
 
-        {/* Bouton Recherche connecté */}
+        {/* Bouton Recherche connecté (icône seule sur mobile pour libérer l'espace de saisie) */}
         <button
           type="button"
           onClick={handleTriggerSearch}
           aria-label="Recherche"
           id="search-row-submit-button"
-          className="h-12 min-h-[48px] px-3 sm:px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 text-white font-bold text-xs sm:text-sm flex items-center gap-1.5 shrink-0 shadow-2xs transition-colors cursor-pointer select-none"
+          className="h-12 w-12 sm:w-auto min-h-[48px] min-w-[48px] px-0 sm:px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:bg-emerald-900 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shrink-0 shadow-2xs transition-colors cursor-pointer select-none"
         >
-          <Search className="w-4 h-4 shrink-0" />
-          <span>Recherche</span>
+          <Search className="w-5 h-5 sm:w-4 sm:h-4 shrink-0" />
+          <span className="hidden sm:inline">Recherche</span>
         </button>
 
         {/* 48x48 px Filter button */}
@@ -178,9 +208,11 @@ export const SearchRow: React.FC<SearchRowProps> = ({
           {/* Summary + matching category shortcuts */}
           <div className="px-3.5 py-2.5 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-700">
-              {suggestions.totalMatches > 0
-                ? `${suggestions.totalMatches} annonce${suggestions.totalMatches > 1 ? 's' : ''} trouvée${suggestions.totalMatches > 1 ? 's' : ''} dans toutes les rubriques`
-                : `Aucun résultat pour « ${internalValue.trim()} »`}
+              {isSyncing
+                ? `Recherche pour « ${internalValue.trim()} »...`
+                : suggestions.totalMatches > 0
+                  ? `${suggestions.totalMatches} annonce${suggestions.totalMatches > 1 ? 's' : ''} trouvée${suggestions.totalMatches > 1 ? 's' : ''} dans toutes les rubriques`
+                  : `Aucun résultat pour « ${internalValue.trim()} »`}
             </span>
 
             {suggestions.matchingCategories.length > 0 && (
@@ -208,9 +240,9 @@ export const SearchRow: React.FC<SearchRowProps> = ({
           </div>
 
           {/* Top matching ads */}
-          {suggestions.topAds.length > 0 && (
+          {!isSyncing && suggestions.topAds.length > 0 && (
             <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
-              {suggestions.topAds.map((ad) => {
+              {suggestions.topAds.map((ad, idx) => {
                 const priceText = formatAdPrice(ad);
                 return (
                   <button
@@ -219,9 +251,12 @@ export const SearchRow: React.FC<SearchRowProps> = ({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       setIsDropdownOpen(false);
+                      setActiveIndex(-1);
                       onSelectSuggestionAd?.(ad);
                     }}
-                    className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors"
+                    className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
+                      idx === activeIndex ? 'bg-emerald-50' : 'hover:bg-slate-50'
+                    }`}
                   >
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold text-slate-900 truncate">{ad.title}</p>

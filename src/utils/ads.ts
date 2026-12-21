@@ -72,6 +72,7 @@ export function adBelongsToUser(ad: Ad, user: UserProfile): boolean {
  * Tables de poids et priorité des forfaits (I-03 partagé)
  */
 export const TIER_WEIGHTS: Record<string, number> = {
+  VIP: 4,
   BUSINESS: 4,
   ELITE: 3,
   PRO: 2,
@@ -79,7 +80,7 @@ export const TIER_WEIGHTS: Record<string, number> = {
 };
 
 export function isPriorityTier(tier?: string): boolean {
-  return tier === 'PRO' || tier === 'ELITE' || tier === 'BUSINESS';
+  return tier === 'VIP' || tier === 'PRO' || tier === 'ELITE' || tier === 'BUSINESS';
 }
 
 /**
@@ -156,12 +157,29 @@ export function isValidStorageUrl(url?: string): boolean {
  * Validation d'origine de médias (S-14, S8)
  * Autorise uniquement le bucket Storage du projet, les images data/blob locales,
  * et les illustrations locales `/illustrations/`.
+ * Pour les annonces de démonstration (`allowTestExternal = true`), autorise également
+ * les banques d'images web sécurisées HTTPS (Unsplash / Pexels).
  */
-export function isTrustedMediaUrl(url?: string): boolean {
+const TEST_EXTERNAL_IMAGE_HOSTS = new Set([
+  'images.unsplash.com',
+  'images.pexels.com',
+]);
+
+export function isTrustedMediaUrl(url?: string, allowTestExternal = false): boolean {
   if (!url || typeof url !== 'string') return false;
   if (url.startsWith('/illustrations/')) return true;
   if (url.startsWith('data:image/') && !url.startsWith('data:image/svg+xml')) return true;
   if (url.startsWith('blob:')) return true;
+  if (allowTestExternal) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' && TEST_EXTERNAL_IMAGE_HOSTS.has(parsed.hostname)) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
   return isValidStorageUrl(url);
 }
 
@@ -180,9 +198,11 @@ export const FORBIDDEN_AD_CREATE_KEYS = [
   'featuredPausedAt',
   'boostRequested',
   'withBoost',
+  'hasVideo',
   'ownerTier',
   'isOwnerVip',
   'isOwnerVerified',
+  'isEmployerVerified',
   'isVipCorner',
   'paidAmount',
   'paymentMethod',

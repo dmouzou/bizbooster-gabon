@@ -1,4 +1,4 @@
-import { Ad, MainCategory, SubscriptionTier, getTierPriority } from '../types';
+import { Ad, MainCategory, SubscriptionTier } from '../types';
 import { normalizeSearchText, scoreAdSearchRelevance } from './catalogSearchAndFilters';
 
 /**
@@ -67,13 +67,258 @@ export interface SpotlightInfo {
 
 export type TierRotationDetails = SpotlightInfo;
 
-const STORAGE_KEYS = {
-  CATEGORIES: 'bizbooster_user_cat_affinities',
-  LOCATIONS: 'bizbooster_user_loc_affinities',
-  HISTORY: 'bizbooster_user_view_history',
-  PREFERENCES: 'bizbooster_user_preferences',
-  INTERACTIONS_TODAY: 'bizbooster_interactions_today',
+interface MemoryPersonalizationState {
+  categories: Record<string, number>;
+  locations: Record<string, number>;
+  viewedAdIds: string[];
+  preferredCategories: string[];
+  preferredProvinces: string[];
+  interactionsToday: Record<string, boolean>;
+  categoryClicksToday: Record<string, boolean>;
+  lastLocalMutationAt: number;
+  lastDecayedAt: number;
+  userId: string | null;
+}
+
+const memoryState: MemoryPersonalizationState = {
+  categories: {},
+  locations: {},
+  viewedAdIds: [],
+  preferredCategories: [],
+  preferredProvinces: [],
+  interactionsToday: {},
+  categoryClicksToday: {},
+  lastLocalMutationAt: 0,
+  lastDecayedAt: 0,
+  userId: null,
 };
+
+const LOCAL_BROWSING_PREFS_KEY = 'bizbooster_browsing_prefs_v1';
+
+type BrowsingPrefsSnapshot = {
+  categories: Record<string, number>;
+  locations: Record<string, number>;
+  viewedAdIds: string[];
+  preferredCategories: string[];
+  preferredProvinces: string[];
+  updatedAtMs: number;
+};
+
+function readLocalBrowsingPrefs(): BrowsingPrefsSnapshot | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BROWSING_PREFS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<BrowsingPrefsSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      categories: parsed.categories && typeof parsed.categories === 'object' ? { ...parsed.categories } : {},
+      locations: parsed.locations && typeof parsed.locations === 'object' ? { ...parsed.locations } : {},
+      viewedAdIds: Array.isArray(parsed.viewedAdIds) ? parsed.viewedAdIds.filter((x) => typeof x === 'string') : [],
+      preferredCategories: Array.isArray(parsed.preferredCategories)
+        ? parsed.preferredCategories.filter((x) => typeof x === 'string')
+        : [],
+      preferredProvinces: Array.isArray(parsed.preferredProvinces)
+        ? parsed.preferredProvinces.filter((x) => typeof x === 'string')
+        : [],
+      updatedAtMs: Number(parsed.updatedAtMs) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalBrowsingPrefs(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const snapshot: BrowsingPrefsSnapshot = {
+      categories: { ...memoryState.categories },
+      locations: { ...memoryState.locations },
+      viewedAdIds: memoryState.viewedAdIds.slice(0, 50),
+      preferredCategories: [...memoryState.preferredCategories],
+      preferredProvinces: [...memoryState.preferredProvinces],
+      updatedAtMs: Date.now(),
+    };
+    window.localStorage.setItem(LOCAL_BROWSING_PREFS_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearLocalBrowsingPrefs(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LOCAL_BROWSING_PREFS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function getLocalBrowsingPrefsSummary(): {
+  preferredCategories: string[];
+  preferredProvinces: string[];
+  categories: Record<string, number>;
+  locations: Record<string, number>;
+  viewedAdIds: string[];
+} | null {
+  const local = readLocalBrowsingPrefs();
+  if (!local) return null;
+  return {
+    preferredCategories: local.preferredCategories,
+    preferredProvinces: local.preferredProvinces,
+    categories: local.categories,
+    locations: local.locations,
+    viewedAdIds: local.viewedAdIds,
+  };
+}
+
+type PersonalizationSyncCallback = (signals: {
+  categories: Record<string, number>;
+  locations: Record<string, number>;
+  viewedAdIds: string[];
+}) => void;
+
+let onPersonalizationSync: PersonalizationSyncCallback | null = null;
+
+export function setPersonalizationSyncCallback(cb: PersonalizationSyncCallback | null): void {
+  onPersonalizationSync = cb;
+}
+
+export function hydratePersonalizationFromUser(user?: {
+  id?: string;
+  preferences?: { preferredCategories?: string[]; preferredProvinces?: string[] };
+  personalizationSignals?: {
+    categories?: Record<string, number>;
+    locations?: Record<string, number>;
+    viewedAdIds?: string[];
+  };
+} | null): void {
+  if (!user || !user.id) {
+    const local = readLocalBrowsingPrefs();
+    memoryState.userId = null;
+    memoryState.categories = local?.categories || {};
+    memoryState.locations = local?.locations || {};
+    memoryState.viewedAdIds = local?.viewedAdIds || [];
+    memoryState.preferredCategories = local?.preferredCategories || [];
+    memoryState.preferredProvinces = local?.preferredProvinces || [];
+    memoryState.interactionsToday = {};
+    memoryState.categoryClicksToday = {};
+    memoryState.lastLocalMutationAt = 0;
+    memoryState.lastDecayedAt = 0;
+    return;
+  }
+
+  // Éviter d'écraser des clics locaux récents pendant la fenêtre de debounce Firestore (1200ms)
+  if (memoryState.userId === user.id && Date.now() - memoryState.lastLocalMutationAt < 2500) {
+    return;
+  }
+
+  const isFreshLogin = memoryState.userId !== user.id;
+  if (isFreshLogin) {
+    memoryState.interactionsToday = {};
+    memoryState.categoryClicksToday = {};
+  }
+
+  const nowMs = Date.now();
+  const rawCats = { ...(user.personalizationSignals?.categories || {}) };
+  const rawLocs = { ...(user.personalizationSignals?.locations || {}) };
+  // Décroissance sur 14 jours si horodatage présent
+  const prevUpdated = Number((user.personalizationSignals as any)?.updatedAtMs || 0);
+  if (prevUpdated > 0 && nowMs > prevUpdated) {
+    const daysElapsed = (nowMs - prevUpdated) / 86400000;
+    const decay = Math.pow(0.5, daysElapsed / 14);
+    if (decay < 0.99) {
+      for (const k of Object.keys(rawCats)) {
+        const next = Math.round(rawCats[k] * decay * 100) / 100;
+        if (next < 0.1) delete rawCats[k];
+        else rawCats[k] = next;
+      }
+      for (const k of Object.keys(rawLocs)) {
+        const next = Math.round(rawLocs[k] * decay * 100) / 100;
+        if (next < 0.1) delete rawLocs[k];
+        else rawLocs[k] = next;
+      }
+    }
+  }
+
+  const local = isFreshLogin ? readLocalBrowsingPrefs() : null;
+  let mergedAny = false;
+
+  if (local) {
+    for (const [k, v] of Object.entries(local.categories)) {
+      const val = Number(v) || 0;
+      if (val > 0 && (rawCats[k] || 0) < val) {
+        rawCats[k] = Math.round(((rawCats[k] || 0) + val) * 100) / 100;
+        mergedAny = true;
+      }
+    }
+    for (const [k, v] of Object.entries(local.locations)) {
+      const val = Number(v) || 0;
+      if (val > 0 && (rawLocs[k] || 0) < val) {
+        rawLocs[k] = Math.round(((rawLocs[k] || 0) + val) * 100) / 100;
+        mergedAny = true;
+      }
+    }
+  }
+
+  const serverViewed = Array.isArray(user.personalizationSignals?.viewedAdIds)
+    ? [...user.personalizationSignals!.viewedAdIds]
+    : [];
+  const mergedViewed = Array.from(
+    new Set([...(local?.viewedAdIds || []), ...serverViewed])
+  ).slice(0, 50);
+  if (local && mergedViewed.length > serverViewed.length) mergedAny = true;
+
+  const serverPrefCats = Array.isArray(user.preferences?.preferredCategories)
+    ? [...user.preferences!.preferredCategories]
+    : [];
+  const serverPrefProvs = Array.isArray(user.preferences?.preferredProvinces)
+    ? [...user.preferences!.preferredProvinces]
+    : [];
+  const mergedPrefCats = Array.from(
+    new Set([...serverPrefCats, ...(local?.preferredCategories || [])])
+  );
+  const mergedPrefProvs = Array.from(
+    new Set([...serverPrefProvs, ...(local?.preferredProvinces || [])])
+  );
+
+  memoryState.userId = user.id;
+  memoryState.categories = rawCats;
+  memoryState.locations = rawLocs;
+  memoryState.lastDecayedAt = nowMs;
+  memoryState.viewedAdIds = mergedViewed;
+  memoryState.preferredCategories = mergedPrefCats;
+  memoryState.preferredProvinces = mergedPrefProvs;
+
+  if (local) {
+    // Sauvegarder les signaux fusionnés côté serveur sans écraser les préférences existantes
+    if (mergedAny && onPersonalizationSync) {
+      memoryState.lastLocalMutationAt = nowMs;
+      onPersonalizationSync({
+        categories: { ...rawCats },
+        locations: { ...rawLocs },
+        viewedAdIds: [...mergedViewed],
+        updatedAtMs: nowMs,
+      } as any);
+    }
+    writeLocalBrowsingPrefs();
+  }
+}
+
+export function setInMemorySelectedPreferences(prefs: {
+  preferredCategories?: string[];
+  preferredProvinces?: string[];
+}): void {
+  const nextCats = Array.isArray(prefs.preferredCategories)
+    ? [...prefs.preferredCategories]
+    : [];
+  const nextProvs = Array.isArray(prefs.preferredProvinces)
+    ? [...prefs.preferredProvinces]
+    : [];
+  memoryState.preferredCategories = nextCats;
+  memoryState.preferredProvinces = nextProvs;
+  writeLocalBrowsingPrefs();
+}
 
 /**
  * Fonction de hachage 32-bit rapide, déterministe et uniforme (FNV-1a variant).
@@ -120,58 +365,46 @@ export function isAdBoostFeatured(ad: Ad, now: number = Date.now()): boolean {
  * Business & VIP : 10 créneaux (100% du temps)
  * Fonction pure.
  */
-export function getSpotlightSlots(ad: Ad, now: number = Date.now()): SpotlightInfo {
+export function getSpotlightSlots(
+  ad: Ad,
+  now: number = Date.now(),
+  config: RankingConfig = DEFAULT_RANKING_CONFIG
+): SpotlightInfo {
   const tier = getAdEffectiveTier(ad);
-  const TWO_HOURS_MS = 2 * 60 * 60 * 1000; // 120 minutes
-  const SLOT_DURATION_MS = 12 * 60 * 1000; // 12 minutes
-  const TOTAL_SLOTS = 10;
+  const TWO_HOURS_MS = config.windowDurationMs || 2 * 60 * 60 * 1000;
+  const SLOT_DURATION_MS = config.slotDurationMs || 12 * 60 * 1000;
+  const TOTAL_SLOTS = Math.max(1, config.totalSlots || 10);
 
   const epoch = Math.floor(now / TWO_HOURS_MS);
   const currentSlot = Math.floor((now % TWO_HOURS_MS) / SLOT_DURATION_MS);
   const h = hashString(`${ad.id || 'ad'}:${epoch}`);
 
+  const configuredFreq = Math.max(
+    1,
+    Math.min(TOTAL_SLOTS, config.tierFrequencies?.[tier] ?? DEFAULT_RANKING_CONFIG.tierFrequencies[tier] ?? 1)
+  );
+
   let activeSlots: number[] = [];
-  let frequencyPer2Hours = 1;
-
-  switch (tier) {
-    case 'VIP':
-    case 'BUSINESS':
-      frequencyPer2Hours = 10;
-      activeSlots = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-      break;
-
-    case 'ELITE': {
-      frequencyPer2Hours = 6;
-      const offset = h % TOTAL_SLOTS;
-      const grid = [0, 1, 2, 3, 4, 5].map((i) => Math.round((i * 10) / 6));
-      activeSlots = Array.from(new Set(grid.map((g) => (g + offset) % TOTAL_SLOTS))).sort((a, b) => a - b);
-      break;
+  if (configuredFreq >= TOTAL_SLOTS) {
+    activeSlots = Array.from({ length: TOTAL_SLOTS }, (_, i) => i);
+  } else {
+    const offset = h % TOTAL_SLOTS;
+    const rawSet = new Set<number>();
+    for (let i = 0; i < configuredFreq; i++) {
+      rawSet.add((Math.round((i * TOTAL_SLOTS) / configuredFreq) + offset) % TOTAL_SLOTS);
     }
-
-    case 'PRO': {
-      frequencyPer2Hours = 2;
-      const p = h % 5;
-      activeSlots = [p, p + 5].sort((a, b) => a - b);
-      break;
-    }
-
-    case 'STANDARD':
-    default: {
-      frequencyPer2Hours = 1;
-      activeSlots = [h % TOTAL_SLOTS];
-      break;
-    }
+    activeSlots = Array.from(rawSet).sort((a, b) => a - b);
   }
 
   const isSpotlightActive = activeSlots.includes(currentSlot);
 
   return {
     tier,
-    frequencyPer2Hours,
-    dutyCyclePercent: (frequencyPer2Hours / TOTAL_SLOTS) * 100,
+    frequencyPer2Hours: activeSlots.length,
+    dutyCyclePercent: (activeSlots.length / TOTAL_SLOTS) * 100,
     totalSlots: TOTAL_SLOTS,
     currentSlot,
-    slotDurationMinutes: 12,
+    slotDurationMinutes: Math.round(SLOT_DURATION_MS / 60000),
     isSpotlightActive,
     activeSlots,
   };
@@ -192,51 +425,55 @@ export function isAdSpotlightActive(ad: Ad, now: number = Date.now()): boolean {
 export function computeOrganicScore(
   ad: Ad,
   ctx: RankingContext,
-  favCatSet: Set<string>
+  favCatSet: Set<string>,
+  favIdSet?: Set<string>,
+  viewedIdSet?: Set<string>
 ): number {
   let score = 0;
 
-  // 1. Fraîcheur : décroissance exponentielle (demi-vie ~ 7 jours = 168h)
-  const pubTime = new Date(ad.publishedAt || 0).getTime();
+  // 1. Fraîcheur : vraie demi-vie de 7 jours (168h / ln(2) ≈ 242.37h)
+  const pubTime = new Date(ad.publishedAt || ad.createdAt || 0).getTime() || 0;
   const ageHours = Math.max(0, (ctx.now - pubTime) / 3600000);
-  const recencyScore = 100 * Math.exp(-ageHours / 168);
+  const recencyScore = 100 * Math.exp((-ageHours * Math.LN2) / 168);
   score += recencyScore;
 
-  // 2. Affinités implicites de catégories et lieux
+  // 2. Personnalisation non-recherche strictement plafonnée à +40 pts (résistance aux bulles)
+  let personalBonus = 0;
   const catViews = ctx.signals.categoryAffinities[ad.mainCategory] || 0;
-  score += Math.min(catViews * 4, 30);
+  personalBonus += Math.min(catViews * 2, 10);
 
   if (ad.location?.province) {
     const provViews = ctx.signals.locationAffinities[ad.location.province] || 0;
-    score += Math.min(provViews * 2, 15);
+    personalBonus += Math.min(provViews * 1, 5);
   }
   if (ad.location?.city) {
     const cityViews = ctx.signals.locationAffinities[ad.location.city] || 0;
-    score += Math.min(cityViews * 3, 20);
+    personalBonus += Math.min(cityViews * 1.5, 6);
   }
-
-  // 3. Préférences explicites enregistrées
   if (ctx.signals.preferredCategories.includes(ad.mainCategory)) {
-    score += 35;
+    personalBonus += 10;
   }
   if (ad.location?.province && ctx.signals.preferredProvinces.includes(ad.location.province)) {
-    score += 20;
+    personalBonus += 5;
   }
-
-  // 4. Favoris
   if (favCatSet.has(ad.mainCategory)) {
-    score += 25;
+    personalBonus += 4;
   }
-  if (ctx.favoriteIds.includes(ad.id)) {
-    score += 40;
+  score += Math.min(personalBonus, 40);
+
+  // 3. Annonce déjà mise en favori (léger rappel)
+  const isFav = favIdSet ? favIdSet.has(ad.id) : ctx.favoriteIds.includes(ad.id);
+  if (isFav) {
+    score += 10;
   }
 
-  // 5. Pénalité pour annonces déjà consultées
-  if (ctx.signals.viewedAdIds.includes(ad.id)) {
-    score -= 30;
+  // 4. Pénalité pour annonces déjà consultées
+  const isViewed = viewedIdSet ? viewedIdSet.has(ad.id) : ctx.signals.viewedAdIds.includes(ad.id);
+  if (isViewed) {
+    score -= 25;
   }
 
-  // 6. Pertinence de recherche si active (insensible aux accents et champs structurés)
+  // 5. Pertinence de recherche si active
   if (ctx.searchQuery && ctx.searchQuery.trim()) {
     score += scoreAdSearchRelevance(ad, ctx.searchQuery);
   }
@@ -245,233 +482,273 @@ export function computeOrganicScore(
 }
 
 /**
- * Algorithme principal de classement (rankAds).
- * Entrelacement équitable et borné :
- * - Niveau 1 : Boost payant actif
- * - Niveau 2 : Spotlight dans son créneau
- * - Niveau 3 : Flux organique
- * Bloc de tête borné à au plus 30% des 20 premières positions (max 6), max 2 par annonceur.
- * Technique decorate-sort : calcul des scores en Map avant le tri (< 50ms sur 2000 annonces).
- * Fonction pure.
+ * Applique une contrainte de diversité vendeur par fenêtre glissante sur tout le flux :
+ * max 1 annonce par vendeur dans toute fenêtre de 5 positions consécutives,
+ * et max 2 dans le top 12 (relâché proprement s'il ne reste aucun autre vendeur).
+ */
+function applySlidingWindowSellerDiversity(orderedAds: Ad[]): Ad[] {
+  if (orderedAds.length <= 2) return orderedAds;
+  const remaining = [...orderedAds];
+  const result: Ad[] = [];
+  const top12SellerCount = new Map<string, number>();
+
+  while (remaining.length > 0) {
+    const pos = result.length;
+    const recentWindow = new Set<string>();
+    for (let i = Math.max(0, pos - 4); i < pos; i++) {
+      const uid = result[i].userId;
+      if (uid) recentWindow.add(uid);
+    }
+
+    let pickedIdx = -1;
+    // Passage 1 : respecter fenêtre glissante de 5 + plafond de 2 dans top 12
+    for (let i = 0; i < remaining.length; i++) {
+      const seller = remaining[i].userId;
+      if (!seller) {
+        pickedIdx = i;
+        break;
+      }
+      const inRecent = recentWindow.has(seller);
+      const hitsTop12Cap = pos < 12 && (top12SellerCount.get(seller) || 0) >= 2;
+      if (!inRecent && !hitsTop12Cap) {
+        pickedIdx = i;
+        break;
+      }
+    }
+
+    // Passage 2 : si seul le plafond top12 bloque, respecter la fenêtre de 5
+    if (pickedIdx === -1) {
+      for (let i = 0; i < remaining.length; i++) {
+        const seller = remaining[i].userId;
+        if (!seller || !recentWindow.has(seller)) {
+          pickedIdx = i;
+          break;
+        }
+      }
+    }
+
+    // Passage 3 : repli ordonné s'il ne reste qu'un seul vendeur
+    if (pickedIdx === -1) pickedIdx = 0;
+
+    const [chosen] = remaining.splice(pickedIdx, 1);
+    result.push(chosen);
+    if (pos < 12 && chosen.userId) {
+      top12SellerCount.set(chosen.userId, (top12SellerCount.get(chosen.userId) || 0) + 1);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Algorithme équitable de classement (rankAds) :
+ * - VIP et BUSINESS partagent exactement le même rang (piscine unifiée à tirage uniforme)
+ * - Boosts payants plafonnés à max 30% du bloc de tête (rotations sur 12 min si excédent)
+ * - Rotation stratifiée sans inversion de palier : Top (VIP=BUSINESS) -> ELITE -> PRO -> STANDARD
+ * - Recherche : pertinence stricte d'abord (boost/tier/perso départagent à pertinence égale)
+ * - Diversité vendeur sur tout le flux (max 1 / 5 positions, max 2 / top 12)
  */
 export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
   if (!ads || ads.length === 0) return [];
 
   const config = ctx.config || DEFAULT_RANKING_CONFIG;
-  const TWO_HOURS_MS = config.windowDurationMs;
-  const SLOT_DURATION_MS = config.slotDurationMs;
+  const TWO_HOURS_MS = config.windowDurationMs || 2 * 60 * 60 * 1000;
+  const SLOT_DURATION_MS = config.slotDurationMs || 12 * 60 * 1000;
   const epoch = Math.floor(ctx.now / TWO_HOURS_MS);
   const slot = Math.floor((ctx.now % TWO_HOURS_MS) / SLOT_DURATION_MS);
 
-  // Ensemble des catégories favorites
+  const favIdSet = new Set(ctx.favoriteIds || []);
+  const viewedIdSet = new Set(ctx.signals.viewedAdIds || []);
+  const adById = new Map<string, Ad>();
+  for (const ad of ads) adById.set(ad.id, ad);
+
   const favCatSet = new Set<string>();
-  if (ctx.favoriteIds && ctx.favoriteIds.length > 0) {
-    for (const id of ctx.favoriteIds) {
-      const found = ads.find((a) => a.id === id);
-      if (found?.mainCategory) favCatSet.add(found.mainCategory);
-    }
+  for (const id of favIdSet) {
+    const found = adById.get(id);
+    if (found?.mainCategory) favCatSet.add(found.mainCategory);
   }
 
-  // Decorate : calcul unique des scores organiques avant le tri
   const scoreMap = new Map<string, number>();
+  const relevanceMap = new Map<string, number>();
+  const q = ctx.searchQuery ? normalizeSearchText(ctx.searchQuery) : '';
+
   for (const ad of ads) {
-    scoreMap.set(ad.id, computeOrganicScore(ad, ctx, favCatSet));
+    scoreMap.set(ad.id, computeOrganicScore(ad, ctx, favCatSet, favIdSet, viewedIdSet));
+    if (q) relevanceMap.set(ad.id, scoreAdSearchRelevance(ad, ctx.searchQuery!));
   }
 
-  // Séparation en niveaux
+  // Mode Recherche : la pertinence prime STRICTEMENT (boost/palier départagent à tranche égale)
+  if (q) {
+    const bucketOf = (ad: Ad): number => {
+      if (normalizeSearchText(ad.title || '') === q) return 4;
+      const rel = relevanceMap.get(ad.id) || 0;
+      if (rel >= 650) return 3;
+      if (rel >= 240) return 2;
+      if (rel > 0) return 1;
+      return 0;
+    };
+    const sortedSearch = [...ads].sort((a, b) => {
+      const bDiff = bucketOf(b) - bucketOf(a);
+      if (bDiff !== 0) return bDiff;
+      const rDiff = (relevanceMap.get(b.id) || 0) - (relevanceMap.get(a.id) || 0);
+      if (Math.abs(rDiff) >= 100) return rDiff;
+      const boostDiff = (isAdBoostFeatured(b, ctx.now) ? 1 : 0) - (isAdBoostFeatured(a, ctx.now) ? 1 : 0);
+      if (boostDiff !== 0) return boostDiff;
+      const sDiff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+      if (sDiff !== 0) return sDiff;
+      const tA = new Date(a.publishedAt || a.createdAt || 0).getTime() || 0;
+      const tB = new Date(b.publishedAt || b.createdAt || 0).getTime() || 0;
+      return tB - tA;
+    });
+    return applySlidingWindowSellerDiversity(sortedSearch);
+  }
+
+  // Séparation en niveaux (sans recherche)
   const level1Boosted: Ad[] = [];
   const level2Spotlight: Ad[] = [];
-  const level3Organic: Ad[] = [];
 
   for (const ad of ads) {
     if (isAdBoostFeatured(ad, ctx.now)) {
       level1Boosted.push(ad);
-    } else if (getSpotlightSlots(ad, ctx.now).isSpotlightActive) {
+    } else if (getSpotlightSlots(ad, ctx.now, config).isSpotlightActive) {
       level2Spotlight.push(ad);
-    } else {
-      level3Organic.push(ad);
     }
   }
 
-  // Niveau 1 : Tri par ancienneté du boost (le plus récent en premier), départage par score
+  // Niveau 1 : boosts avec décroissance de fraîcheur (demi-vie 72h), sans bruit qui inverse l'ancienneté
+  const getBoostWeight = (ad: Ad) => {
+    const startMs = new Date(ad.featuredAt || ad.publishedAt || ad.createdAt || 0).getTime() || 0;
+    const ageHours = Math.max(0, (ctx.now - startMs) / 3600000);
+    return Math.exp((-ageHours * Math.LN2) / 72);
+  };
   level1Boosted.sort((a, b) => {
-    // Si recherche active avec forte pertinence organique, la pertinence prime
-    if (ctx.searchQuery) {
-      const sA = scoreMap.get(a.id) || 0;
-      const sB = scoreMap.get(b.id) || 0;
-      if (Math.abs(sB - sA) > 150) return sB - sA;
-    }
-    const tA = new Date(a.featuredAt || a.publishedAt || 0).getTime();
-    const tB = new Date(b.featuredAt || b.publishedAt || 0).getTime();
-    if (tB !== tA) return tB - tA;
-    return (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+    const wDiff = getBoostWeight(b) - getBoostWeight(a);
+    if (Math.abs(wDiff) > 1e-9) return wDiff;
+    const sDiff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+    if (sDiff !== 0) return sDiff;
+    return hashString(`${b.id}:${epoch}:${slot}`) - hashString(`${a.id}:${epoch}:${slot}`);
   });
 
-  // Niveau 2 : Équité par tirage pseudo-aléatoire hash(adId:epoch:slot), départage par score
+  // Niveau 2 : VIP et BUSINESS fusionnés à égalité parfaite (zero inversion)
   const getLottery = (ad: Ad) => hashString(`${ad.id}:${epoch}:${slot}`);
-  const tierBands: Record<EffectiveAdTier, Ad[]> = {
-    VIP: [],
-    BUSINESS: [],
-    ELITE: [],
-    PRO: [],
-    STANDARD: [],
-  };
+  const sortBand = (list: Ad[]) =>
+    list.sort((a, b) => {
+      const lDiff = getLottery(b) - getLottery(a);
+      if (lDiff !== 0) return lDiff;
+      return (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+    });
+
+  const topTierSpotlight: Ad[] = []; // VIP + BUSINESS à égalité
+  const eliteSpotlight: Ad[] = [];
+  const proSpotlight: Ad[] = [];
+  const standardSpotlight: Ad[] = [];
 
   for (const ad of level2Spotlight) {
     const t = getAdEffectiveTier(ad);
-    tierBands[t].push(ad);
+    if (t === 'VIP' || t === 'BUSINESS') topTierSpotlight.push(ad);
+    else if (t === 'ELITE') eliteSpotlight.push(ad);
+    else if (t === 'PRO') proSpotlight.push(ad);
+    else standardSpotlight.push(ad);
   }
+  sortBand(topTierSpotlight);
+  sortBand(eliteSpotlight);
+  sortBand(proSpotlight);
+  sortBand(standardSpotlight);
 
-  const sortBand = (list: Ad[]) => {
-    list.sort((a, b) => {
-      const lA = getLottery(a);
-      const lB = getLottery(b);
-      if (lB !== lA) return lB - lA;
-      return (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
-    });
-  };
-
-  sortBand(tierBands.VIP);
-  sortBand(tierBands.BUSINESS);
-  sortBand(tierBands.ELITE);
-  sortBand(tierBands.PRO);
-  sortBand(tierBands.STANDARD);
-
-  // Construction du bloc de tête borné (≤ 30% du top 20, max 6, max 2 par userId)
+  // Bloc de tête borné : ≤ 30% des 20 premiers (max 6)
+  // Boosts payants plafonnés à max 30% du bloc de tête (ex: max 2 sur 6 -> 4 créneaux réservés spotlight/organique)
   const topPageSize = Math.min(20, ads.length);
   const maxHeadSize = Math.min(
     config.headBlockSizeMax,
     Math.max(1, Math.floor(topPageSize * config.headBlockRatio))
   );
+  const maxBoostsInHead = Math.max(1, Math.floor(maxHeadSize * 0.34));
 
   const headBlock: Ad[] = [];
   const headAdIds = new Set<string>();
-  const userHeadCount: Record<string, number> = {};
+  const userHeadCount = new Map<string, number>();
 
   const tryAddToHead = (ad: Ad): boolean => {
     if (headBlock.length >= maxHeadSize) return false;
-    const uid = ad.userId || 'anon';
-    if ((userHeadCount[uid] || 0) >= config.maxAdsPerAdvertiserInHead) {
+    const sellerKey = ad.userId || ad.id;
+    if ((userHeadCount.get(sellerKey) || 0) >= config.maxAdsPerAdvertiserInHead) {
       return false;
     }
     headBlock.push(ad);
     headAdIds.add(ad.id);
-    userHeadCount[uid] = (userHeadCount[uid] || 0) + 1;
+    userHeadCount.set(sellerKey, (userHeadCount.get(sellerKey) || 0) + 1);
     return true;
   };
 
-  const highTierSpotlight = [...tierBands.VIP, ...tierBands.BUSINESS];
-  const midTierSpotlight = [...tierBands.ELITE, ...tierBands.PRO];
-  const standardSpotlight = [...tierBands.STANDARD];
-
-  const q = ctx.searchQuery ? normalizeSearchText(ctx.searchQuery) : '';
-  const isExactSearchMatch = (ad: Ad) => q !== '' && normalizeSearchText(ad.title || '') === q;
-  const isPartialSearchMatch = (ad: Ad) => q !== '' && scoreAdSearchRelevance(ad, q) > 0;
-
-  if (q) {
-    // Phase 4.6 : Si une recherche est active, la pertinence prime sur le boost faible.
-    // Une correspondance exacte non boostée passe devant une annonce boostée non pertinente.
-    // 1. Annonces avec correspondance exacte (boostées ou non)
-    const exactMatches = ads.filter(isExactSearchMatch);
-    for (const ad of exactMatches) {
-      if (headBlock.length >= maxHeadSize) break;
-      tryAddToHead(ad);
-    }
-
-    // 2. Annonces boostées pertinentes
-    for (const ad of level1Boosted) {
-      if (headBlock.length >= maxHeadSize) break;
-      if (!headAdIds.has(ad.id) && isPartialSearchMatch(ad)) {
-        tryAddToHead(ad);
-      }
-    }
-
-    // 3. Annonces spotlight pertinentes
-    for (const ad of [...highTierSpotlight, ...midTierSpotlight, ...standardSpotlight]) {
-      if (headBlock.length >= maxHeadSize) break;
-      if (!headAdIds.has(ad.id) && isPartialSearchMatch(ad)) {
-        tryAddToHead(ad);
-      }
-    }
-
-    // 4. Boosts non pertinents
-    for (const ad of level1Boosted) {
-      if (headBlock.length >= maxHeadSize) break;
-      if (!headAdIds.has(ad.id)) {
-        tryAddToHead(ad);
-      }
-    }
-  } else {
-    // 1. Boosts payants prioritaires dans le bloc de tête
-    for (const ad of level1Boosted) {
-      if (headBlock.length >= maxHeadSize) break;
-      tryAddToHead(ad);
+  // Rotation des boosts uniquement si excédent > maxBoostsInHead (tous les boosts actifs tournent à tour de rôle)
+  let boostAdded = 0;
+  if (level1Boosted.length > 0) {
+    const offset = level1Boosted.length > maxBoostsInHead ? slot % level1Boosted.length : 0;
+    for (let i = 0; i < level1Boosted.length && boostAdded < maxBoostsInHead; i++) {
+      const candidate = level1Boosted[(i + offset) % level1Boosted.length];
+      if (tryAddToHead(candidate)) boostAdded++;
     }
   }
 
-  // 2. Entrelacement équitable des paliers en spotlight
-  // Garantit qu'un Standard ou Pro en spotlight ait une chance d'apparaître en tête
-  let hIdx = 0;
-  let mIdx = 0;
-  let sIdx = 0;
-
-  while (
-    headBlock.length < maxHeadSize &&
-    (hIdx < highTierSpotlight.length ||
-      mIdx < midTierSpotlight.length ||
-      sIdx < standardSpotlight.length)
-  ) {
-    if (hIdx < highTierSpotlight.length) {
-      tryAddToHead(highTierSpotlight[hIdx++]);
-    }
-    if (headBlock.length < maxHeadSize && mIdx < midTierSpotlight.length) {
-      tryAddToHead(midTierSpotlight[mIdx++]);
-    }
-    if (headBlock.length < maxHeadSize && sIdx < standardSpotlight.length) {
-      tryAddToHead(standardSpotlight[sIdx++]);
+  // Rotation stratifiée équitable sans inversion : Top (VIP=BUSINESS) -> ELITE -> PRO -> STANDARD
+  const lanes = [topTierSpotlight, eliteSpotlight, proSpotlight, standardSpotlight];
+  const laneIdx = [0, 0, 0, 0];
+  let progress = true;
+  while (headBlock.length < maxHeadSize && progress) {
+    progress = false;
+    for (let l = 0; l < lanes.length && headBlock.length < maxHeadSize; l++) {
+      while (laneIdx[l] < lanes[l].length) {
+        const candidate = lanes[l][laneIdx[l]++];
+        if (!headAdIds.has(candidate.id) && tryAddToHead(candidate)) {
+          progress = true;
+          break;
+        }
+      }
     }
   }
 
-  // 3. Toutes les annonces restantes tombent dans le flux organique
-  const remainingAds = ads.filter((ad) => !headAdIds.has(ad.id));
+  // Reste du flux : boosts excédentaires intercalés avec le flux organique trié par score
+  const remainingBoosts = level1Boosted.filter((ad) => !headAdIds.has(ad.id));
+  const remainingOrganic = ads
+    .filter((ad) => !headAdIds.has(ad.id) && !isAdBoostFeatured(ad, ctx.now))
+    .sort((a, b) => {
+      const sDiff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+      if (sDiff !== 0) return sDiff;
+      const tA = new Date(a.publishedAt || a.createdAt || 0).getTime() || 0;
+      const tB = new Date(b.publishedAt || b.createdAt || 0).getTime() || 0;
+      return tB - tA;
+    });
 
-  // Tri du flux restant par score organique
-  remainingAds.sort((a, b) => {
-    const sB = scoreMap.get(b.id) || 0;
-    const sA = scoreMap.get(a.id) || 0;
-    if (sB !== sA) return sB - sA;
-    return new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime();
-  });
+  // Intercaler les boosts excédentaires tous les 3 slots organiques pour éviter tout "effet falaise"
+  const tail: Ad[] = [];
+  let bIdx = 0;
+  let oIdx = 0;
+  while (oIdx < remainingOrganic.length || bIdx < remainingBoosts.length) {
+    if (bIdx < remainingBoosts.length && (tail.length % 4 === 1 || oIdx >= remainingOrganic.length)) {
+      tail.push(remainingBoosts[bIdx++]);
+    } else if (oIdx < remainingOrganic.length) {
+      tail.push(remainingOrganic[oIdx++]);
+    }
+  }
 
-  return [...headBlock, ...remainingAds];
+  return applySlidingWindowSellerDiversity([...headBlock, ...tail]);
 }
 
 /**
- * Mode "Plus récentes" (rankAdsRecent).
- * Même bloc de tête borné (boost / rotation), puis tri chronologique sur les annonces restantes.
- * Fonction pure.
+ * Mode "Plus récentes" (rankAdsRecent) : 100% strictement chronologique.
+ * En cas d'égalité exacte d'horodatage de lancement, l'annonce boostée passe devant.
  */
 export function rankAdsRecent(ads: Ad[], ctx: RankingContext): Ad[] {
   if (!ads || ads.length === 0) return [];
-
-  // Construit d'abord le classement complet pour obtenir le bloc de tête borné
-  const fullRanked = rankAds(ads, ctx);
-  const config = ctx.config || DEFAULT_RANKING_CONFIG;
-  const topPageSize = Math.min(20, ads.length);
-  const maxHeadSize = Math.min(
-    config.headBlockSizeMax,
-    Math.max(1, Math.floor(topPageSize * config.headBlockRatio))
-  );
-
-  const headBlock = fullRanked.slice(0, maxHeadSize);
-  const headIds = new Set(headBlock.map((a) => a.id));
-
-  const remaining = ads.filter((a) => !headIds.has(a.id));
-  remaining.sort(
-    (a, b) => new Date(b.publishedAt || 0).getTime() - new Date(a.publishedAt || 0).getTime()
-  );
-
-  return [...headBlock, ...remaining];
+  return [...ads].sort((a, b) => {
+    const tA = new Date(a.publishedAt || a.createdAt || 0).getTime() || 0;
+    const tB = new Date(b.publishedAt || b.createdAt || 0).getTime() || 0;
+    if (tB !== tA) return tB - tA;
+    const boostA = isAdBoostFeatured(a, ctx.now) ? 1 : 0;
+    const boostB = isAdBoostFeatured(b, ctx.now) ? 1 : 0;
+    if (boostB !== boostA) return boostB - boostA;
+    return (a.id || '').localeCompare(b.id || '');
+  });
 }
 
 /**
@@ -485,35 +762,21 @@ export function getUserPreferences(): {
   locations: Record<string, number>;
   viewedAdIds: string[];
 } {
-  try {
-    const catStr = localStorage.getItem(STORAGE_KEYS.CATEGORIES);
-    const locStr = localStorage.getItem(STORAGE_KEYS.LOCATIONS);
-    const histStr = localStorage.getItem(STORAGE_KEYS.HISTORY);
-    return {
-      categories: catStr ? JSON.parse(catStr) : {},
-      locations: locStr ? JSON.parse(locStr) : {},
-      viewedAdIds: histStr ? JSON.parse(histStr) : [],
-    };
-  } catch (_) {
-    return { categories: {}, locations: {}, viewedAdIds: [] };
-  }
+  return {
+    categories: { ...memoryState.categories },
+    locations: { ...memoryState.locations },
+    viewedAdIds: [...memoryState.viewedAdIds],
+  };
 }
 
 export function getUserSelectedPreferences(): {
   preferredCategories: string[];
   preferredProvinces: string[];
 } {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEYS.PREFERENCES);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        preferredCategories: parsed.preferredCategories || [],
-        preferredProvinces: parsed.preferredProvinces || [],
-      };
-    }
-  } catch (_) {}
-  return { preferredCategories: [], preferredProvinces: [] };
+  return {
+    preferredCategories: [...memoryState.preferredCategories],
+    preferredProvinces: [...memoryState.preferredProvinces],
+  };
 }
 
 /**
@@ -533,6 +796,7 @@ export function buildUserSignals(): UserSignals {
 
 /**
  * Enregistrement avec plafond quotidien par annonce (Phase 5.5).
+ * Stocké en mémoire et synchronisé vers Firestore uniquement pour les utilisateurs connectés.
  */
 export function recordAdInteraction(ad: Ad): void {
   try {
@@ -540,45 +804,40 @@ export function recordAdInteraction(ad: Ad): void {
     const today = new Date().toISOString().split('T')[0];
     const interactionKey = `${ad.id}_${today}`;
 
-    // Plafond d'une interaction par annonce et par jour + purge des jours anciens (U13)
-    let todayInteractions: Record<string, boolean> = {};
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.INTERACTIONS_TODAY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, boolean>;
-        for (const [k, v] of Object.entries(parsed)) {
-          if (k.endsWith(`_${today}`) && v) {
-            todayInteractions[k] = true;
-          }
-        }
+    for (const key of Object.keys(memoryState.interactionsToday)) {
+      if (!key.endsWith(`_${today}`)) {
+        delete memoryState.interactionsToday[key];
       }
-    } catch (_) {}
+    }
 
-    if (todayInteractions[interactionKey]) {
+    if (memoryState.interactionsToday[interactionKey]) {
       return;
     }
-    todayInteractions[interactionKey] = true;
-    try {
-      localStorage.setItem(STORAGE_KEYS.INTERACTIONS_TODAY, JSON.stringify(todayInteractions));
-    } catch (_) {}
+    memoryState.interactionsToday[interactionKey] = true;
 
-    const prefs = getUserPreferences();
     if (ad.mainCategory) {
-      prefs.categories[ad.mainCategory] = (prefs.categories[ad.mainCategory] || 0) + 1;
+      memoryState.categories[ad.mainCategory] = (memoryState.categories[ad.mainCategory] || 0) + 1;
     }
     if (ad.location?.province) {
-      prefs.locations[ad.location.province] = (prefs.locations[ad.location.province] || 0) + 1;
+      memoryState.locations[ad.location.province] = (memoryState.locations[ad.location.province] || 0) + 1;
     }
     if (ad.location?.city) {
-      prefs.locations[ad.location.city] = (prefs.locations[ad.location.city] || 0) + 1;
+      memoryState.locations[ad.location.city] = (memoryState.locations[ad.location.city] || 0) + 1;
     }
-    if (!prefs.viewedAdIds.includes(ad.id)) {
-      prefs.viewedAdIds = [ad.id, ...prefs.viewedAdIds].slice(0, 50);
+    if (!memoryState.viewedAdIds.includes(ad.id)) {
+      memoryState.viewedAdIds = [ad.id, ...memoryState.viewedAdIds].slice(0, 50);
     }
+    writeLocalBrowsingPrefs();
 
-    localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(prefs.categories));
-    localStorage.setItem(STORAGE_KEYS.LOCATIONS, JSON.stringify(prefs.locations));
-    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(prefs.viewedAdIds));
+    if (memoryState.userId && onPersonalizationSync) {
+      memoryState.lastLocalMutationAt = Date.now();
+      onPersonalizationSync({
+        categories: { ...memoryState.categories },
+        locations: { ...memoryState.locations },
+        viewedAdIds: [...memoryState.viewedAdIds],
+        updatedAtMs: memoryState.lastLocalMutationAt,
+      } as any);
+    }
   } catch (e) {
     console.warn('Could not record user interaction:', e);
   }
@@ -587,9 +846,25 @@ export function recordAdInteraction(ad: Ad): void {
 export function recordCategoryInterest(category: MainCategory | string): void {
   try {
     if (!category || category === 'ALL') return;
-    const prefs = getUserPreferences();
-    prefs.categories[category] = (prefs.categories[category] || 0) + 2;
-    localStorage.setItem(STORAGE_KEYS.CATEGORIES, JSON.stringify(prefs.categories));
+    const today = new Date().toISOString().split('T')[0];
+    const key = `${category}_${today}`;
+    for (const k of Object.keys(memoryState.categoryClicksToday)) {
+      if (!k.endsWith(`_${today}`)) delete memoryState.categoryClicksToday[k];
+    }
+    if (memoryState.categoryClicksToday[key]) return;
+    memoryState.categoryClicksToday[key] = true;
+
+    memoryState.categories[category] = (memoryState.categories[category] || 0) + 1;
+    memoryState.lastLocalMutationAt = Date.now();
+    writeLocalBrowsingPrefs();
+    if (memoryState.userId && onPersonalizationSync) {
+      onPersonalizationSync({
+        categories: { ...memoryState.categories },
+        locations: { ...memoryState.locations },
+        viewedAdIds: [...memoryState.viewedAdIds],
+        updatedAtMs: memoryState.lastLocalMutationAt,
+      } as any);
+    }
   } catch (e) {
     console.warn('Could not record category interest:', e);
   }
@@ -605,14 +880,7 @@ export function getUserFavoriteCategories(
   const catSet = new Set<string>();
   if (!allAds) return catSet;
 
-  let favIds = activeFavoriteIds;
-  if (!favIds) {
-    try {
-      const favRaw = localStorage.getItem('bizbooster_guest_favorites');
-      if (favRaw) favIds = JSON.parse(favRaw);
-    } catch (_) {}
-  }
-
+  const favIds = activeFavoriteIds;
   if (favIds && favIds.length > 0) {
     const idSet = new Set(favIds);
     for (const ad of allAds) {
@@ -694,7 +962,8 @@ export function sortAdsByPriceAsc(ads: Ad[]): Ad[] {
       !Number.isFinite(p) ||
       p <= 0 ||
       ad.mainCategory === 'NECROLOGIE' ||
-      ad.mainCategory === 'AVIS_DE_RECHERCHE'
+      ad.mainCategory === 'AVIS_DE_RECHERCHE' ||
+      ad.autresEmploisData?.subCategory === "Demandeur d'emploi"
     ) {
       zeroPrice.push(ad);
     } else {
@@ -702,7 +971,11 @@ export function sortAdsByPriceAsc(ads: Ad[]): Ad[] {
     }
   }
 
-  nonZero.sort((a, b) => normalizeAdPriceToMonthly(a) - normalizeAdPriceToMonthly(b));
+  nonZero.sort((a, b) => {
+    const pDiff = normalizeAdPriceToMonthly(a) - normalizeAdPriceToMonthly(b);
+    if (pDiff !== 0) return pDiff;
+    return (new Date(b.publishedAt || b.createdAt || 0).getTime() || 0) - (new Date(a.publishedAt || a.createdAt || 0).getTime() || 0);
+  });
   return [...nonZero, ...zeroPrice];
 }
 
@@ -716,7 +989,8 @@ export function sortAdsByPriceDesc(ads: Ad[]): Ad[] {
       !Number.isFinite(p) ||
       p <= 0 ||
       ad.mainCategory === 'NECROLOGIE' ||
-      ad.mainCategory === 'AVIS_DE_RECHERCHE'
+      ad.mainCategory === 'AVIS_DE_RECHERCHE' ||
+      ad.autresEmploisData?.subCategory === "Demandeur d'emploi"
     ) {
       zeroPrice.push(ad);
     } else {
@@ -724,6 +998,10 @@ export function sortAdsByPriceDesc(ads: Ad[]): Ad[] {
     }
   }
 
-  nonZero.sort((a, b) => normalizeAdPriceToMonthly(b) - normalizeAdPriceToMonthly(a));
+  nonZero.sort((a, b) => {
+    const pDiff = normalizeAdPriceToMonthly(b) - normalizeAdPriceToMonthly(a);
+    if (pDiff !== 0) return pDiff;
+    return (new Date(b.publishedAt || b.createdAt || 0).getTime() || 0) - (new Date(a.publishedAt || a.createdAt || 0).getTime() || 0);
+  });
   return [...nonZero, ...zeroPrice];
 }

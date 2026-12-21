@@ -436,8 +436,8 @@ describe('Firestore Security Rules (Phase 1)', () => {
     const normalDb = testEnv.authenticatedContext('user_notif_1').firestore();
     await assertFails(getDoc(doc(normalDb, 'settings', 'secret_internal_config')));
 
-    // 2. Création de notification par le propriétaire avec ID deterministe userId_notifId -> doit réussir
-    await assertSucceeds(
+    // 2. Création de notification par le propriétaire -> STRICTEMENT REFUSÉE (serveur uniquement)
+    await assertFails(
       setDoc(doc(normalDb, 'user_notifications', 'user_notif_1_notif_new'), {
         userId: 'user_notif_1',
         notifId: 'notif_new',
@@ -452,19 +452,25 @@ describe('Firestore Security Rules (Phase 1)', () => {
       })
     );
 
-    // 4. Tentative de suppression par le propriétaire -> doit échouer
+    // 4. Suppression par un tiers -> doit échouer ; suppression permanente par le propriétaire -> autorisée
+    const otherDb = testEnv.authenticatedContext('user_other_notif').firestore();
     await assertFails(
+      deleteDoc(doc(otherDb, 'user_notifications', 'user_notif_1_notif_abc'))
+    );
+    await assertSucceeds(
       deleteDoc(doc(normalDb, 'user_notifications', 'user_notif_1_notif_abc'))
     );
   });
 
-  // 11. Étape 1.5 : Rôles et custom claims (S-12)
-  it('un utilisateur avec custom claim ADMIN ou SUPER_ADMIN accède sans document users/{uid}', async () => {
+  // 11. Étape 1.5 : Rôles et custom claims (S-12) & séparation Admin / Super Admin
+  it('un utilisateur avec custom claim ADMIN accède sans doc users/{uid}, mais system_config exige SUPER_ADMIN', async () => {
     // admin_ghost n'a aucun document dans users
     const ghostAdminDb = testEnv.authenticatedContext('admin_ghost', { role: 'ADMIN' }).firestore();
-    await assertSucceeds(getDoc(doc(ghostAdminDb, 'settings', 'system_config')));
+    await assertFails(getDoc(doc(ghostAdminDb, 'settings', 'system_config')));
+    await assertSucceeds(getDoc(doc(ghostAdminDb, 'reports', 'nonexistent_report_id')));
 
     const ghostSuperAdminDb = testEnv.authenticatedContext('super_ghost', { role: 'SUPER_ADMIN' }).firestore();
+    await assertSucceeds(getDoc(doc(ghostSuperAdminDb, 'settings', 'system_config')));
     await assertSucceeds(getDoc(doc(ghostSuperAdminDb, 'system_counters', 'scalability_metrics')));
   });
 
@@ -751,6 +757,240 @@ describe('Firestore Security Rules (Phase 1)', () => {
         createdAt: new Date().toISOString(),
       })
     );
+  });
+
+  // 20. Durcissements Audit Sécurité : promo bienvenue, statut Employeur, téléphone, hasVideo, contactName KYC, ad_views
+  it('interdit la falsification des champs promo, employeur, téléphone, hasVideo, contactName vérifié et ad_views', async () => {
+    const uid = 'sec_user_1';
+    const userDb = testEnv.authenticatedContext(uid).firestore();
+    const userRef = doc(userDb, 'users', uid);
+
+    // 1. Création avec champs privilégiés promo/employeur/ban/téléphone -> refusée
+    await assertFails(
+      setDoc(userRef, {
+        role: 'USER',
+        name: 'Fraudeur Promo',
+        welcomePromoEligible: true,
+        welcomePromoRemainingAds: 99,
+      })
+    );
+    await assertFails(
+      setDoc(userRef, {
+        role: 'USER',
+        name: 'Faux Employeur',
+        isVerifiedEmployer: true,
+      })
+    );
+    await assertFails(
+      setDoc(userRef, {
+        role: 'USER',
+        name: 'Soumission Employeur Incomplète',
+        businessVerificationStatus: 'PENDING',
+      })
+    );
+
+    // Création légitime
+    await assertSucceeds(
+      setDoc(userRef, {
+        role: 'USER',
+        name: 'Utilisateur Légitime',
+      })
+    );
+
+    // Soumission Employeur complète -> autorisée si preuve + téléphone pro + adresse présents
+    await assertSucceeds(
+      updateDoc(userRef, {
+        accountType: 'EMPLOYER',
+        companyPhone: '+24107001122',
+        businessAddress: 'Boulevard Triomphal, Libreville',
+        businessProofType: 'RCCM',
+        businessProofUrl: `business_verifications/${uid}/rccm.pdf`,
+        businessVerificationStatus: 'PENDING',
+      })
+    );
+
+    // Tentative de falsification de téléphone, promo ou bannissement après création -> refusée
+    await assertFails(updateDoc(userRef, { contactPhone: '+24177999999' }));
+    await assertFails(updateDoc(userRef, { isBanned: false, bannedAt: null }));
+    await assertFails(updateDoc(userRef, { welcomePromoRemainingAds: 3 }));
+    await assertFails(updateDoc(userRef, { isVerifiedEmployer: true }));
+
+    // Préparation d'une annonce vérifiée KYC pour tester l'immuabilité de contactName, hasVideo et isEmployerVerified
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adb = ctx.firestore();
+      await setDoc(doc(adb, 'ads', 'ad_verified_lock_1'), {
+        userId: uid,
+        title: 'Annonce Vérifiée Test',
+        description: 'Description détaillée conforme aux règles.',
+        price: 15000,
+        status: 'ACTIVE',
+        isOwnerVerified: true,
+        contactName: 'Identité Vérifiée',
+        hasVideo: false,
+        isEmployerVerified: false,
+      });
+    });
+
+    const adRef = doc(userDb, 'ads', 'ad_verified_lock_1');
+    await assertFails(updateDoc(adRef, { hasVideo: true }));
+    await assertFails(updateDoc(adRef, { isEmployerVerified: true }));
+    await assertFails(updateDoc(adRef, { contactName: 'Usurpation Nom' }));
+
+    // ad_views est strictement fermé en écriture client
+    await assertFails(
+      setDoc(doc(userDb, 'ad_views', 'ad_verified_lock_1_fake'), {
+        adId: 'ad_verified_lock_1',
+        viewerUid: uid,
+      })
+    );
+  });
+
+  // 15. Notifications, Admin Inbox, Entreprises, Candidatures & nouvelles clés protégées
+  it('verrouille user_notifications, admin_notifications, alert_subscriptions, push_tokens, companies, job_applications et nouvelles clés protégées', async () => {
+    const ownerUid = 'notif_owner_1';
+    const otherUid = 'notif_other_2';
+    const recruiterUid = 'recruiter_3';
+    const adminUid = 'mod_admin_4';
+    const superUid = 'super_admin_5';
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const adb = ctx.firestore();
+      await setDoc(doc(adb, 'users', ownerUid), { role: 'USER', name: 'Owner' });
+      await setDoc(doc(adb, 'users', otherUid), { role: 'USER', name: 'Other' });
+      await setDoc(doc(adb, 'users', recruiterUid), {
+        role: 'USER',
+        name: 'Recruiter',
+        companyId: 'comp_1',
+        companyRole: 'RECRUITER',
+      });
+      await setDoc(doc(adb, 'users', adminUid), { role: 'ADMIN', name: 'Mod' });
+      await setDoc(doc(adb, 'users', superUid), { role: 'SUPER_ADMIN', name: 'Super' });
+
+      await setDoc(doc(adb, 'user_notifications', 'n1'), {
+        userId: ownerUid,
+        type: 'AD_VALIDATED',
+        title: 'Annonce publiée',
+        message: 'En ligne',
+        isRead: false,
+        timestamp: Date.now(),
+      });
+      await setDoc(doc(adb, 'admin_notifications', 'an_mod'), {
+        audience: 'ADMIN',
+        type: 'NEW_REPORT',
+        title: 'Signalement',
+        isRead: false,
+        timestamp: Date.now(),
+      });
+      await setDoc(doc(adb, 'admin_notifications', 'an_super'), {
+        audience: 'SUPER_ADMIN',
+        type: 'PAYMENT_NEEDS_REVIEW',
+        title: 'Paiement à vérifier',
+        isRead: false,
+        timestamp: Date.now(),
+      });
+      await setDoc(doc(adb, 'companies', 'comp_1'), {
+        ownerUid,
+        name: 'Gabon Tech SARL',
+        companyPhone: '+24107001122',
+        businessAddress: 'Libreville',
+        isPublic: true,
+        memberUids: [ownerUid, recruiterUid],
+      });
+      await setDoc(doc(adb, 'companies', 'comp_private'), {
+        ownerUid,
+        name: 'Private SARL',
+        isPublic: false,
+        memberUids: [ownerUid],
+      });
+      await setDoc(doc(adb, 'job_applications', 'app_1'), {
+        adId: 'ad_job_1',
+        companyId: 'comp_1',
+        employerOwnerUid: ownerUid,
+        candidateUid: otherUid,
+        status: 'NEW',
+      });
+      await setDoc(doc(adb, 'alert_subscriptions', 'al_1'), {
+        userId: ownerUid,
+        label: 'Toyota',
+        enabled: true,
+      });
+      await setDoc(doc(adb, 'ads', 'ad_lock_new'), {
+        userId: ownerUid,
+        title: 'Test clés',
+        status: 'PENDING_REVIEW',
+      });
+    });
+
+    const ownerDb = testEnv.authenticatedContext(ownerUid).firestore();
+    const otherDb = testEnv.authenticatedContext(otherUid).firestore();
+    const recruiterDb = testEnv.authenticatedContext(recruiterUid).firestore();
+    const adminDb = testEnv.authenticatedContext(adminUid, { role: 'ADMIN' }).firestore();
+    const superDb = testEnv.authenticatedContext(superUid, { role: 'SUPER_ADMIN' }).firestore();
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+
+    // user_notifications : create refusé, update limité à isRead bool + readAt, delete autorisé uniquement au propriétaire / super admin
+    await assertFails(
+      setDoc(doc(ownerDb, 'user_notifications', 'fake_n'), {
+        userId: ownerUid,
+        title: 'Spoof',
+        isRead: false,
+      })
+    );
+    await assertFails(deleteDoc(doc(recruiterDb, 'user_notifications', 'n1')));
+    await assertFails(updateDoc(doc(ownerDb, 'user_notifications', 'n1'), { isRead: 'yes' }));
+    await assertFails(updateDoc(doc(ownerDb, 'user_notifications', 'n1'), { title: 'Hacked' }));
+    await assertSucceeds(
+      updateDoc(doc(ownerDb, 'user_notifications', 'n1'), {
+        isRead: true,
+        readAt: new Date().toISOString(),
+      })
+    );
+    await assertSucceeds(deleteDoc(doc(ownerDb, 'user_notifications', 'n1')));
+
+    // seenNotificationIds et nouvelles clés privilégiées sur /users
+    await assertFails(updateDoc(doc(ownerDb, 'users', ownerUid), { seenNotificationIds: ['x'] }));
+    await assertFails(updateDoc(doc(ownerDb, 'users', ownerUid), { isVip: true }));
+    await assertFails(updateDoc(doc(ownerDb, 'users', ownerUid), { scheduledDowngradeTier: 'PRO' }));
+    await assertFails(updateDoc(doc(ownerDb, 'users', ownerUid), { companyId: 'comp_1' }));
+
+    // nouvelles clés verrouillées sur /ads
+    await assertFails(updateDoc(doc(ownerDb, 'ads', 'ad_lock_new'), { reviewPausedAt: '2026-01-01' }));
+    await assertFails(updateDoc(doc(ownerDb, 'ads', 'ad_lock_new'), { maxPhotos: 5 }));
+    await assertFails(updateDoc(doc(ownerDb, 'ads', 'ad_lock_new'), { paidVideo: true }));
+    await assertFails(updateDoc(doc(ownerDb, 'ads', 'ad_lock_new'), { isTest: false }));
+    await assertFails(updateDoc(doc(ownerDb, 'ads', 'ad_lock_new'), { companyId: 'comp_1' }));
+
+    // admin_notifications : ADMIN lit ADMIN only, SUPER_ADMIN lit tout, user bloqué
+    await assertFails(getDoc(doc(ownerDb, 'admin_notifications', 'an_mod')));
+    await assertSucceeds(getDoc(doc(adminDb, 'admin_notifications', 'an_mod')));
+    await assertFails(getDoc(doc(adminDb, 'admin_notifications', 'an_super')));
+    await assertSucceeds(getDoc(doc(superDb, 'admin_notifications', 'an_super')));
+    await assertSucceeds(updateDoc(doc(adminDb, 'admin_notifications', 'an_mod'), { isRead: true }));
+    await assertFails(setDoc(doc(superDb, 'admin_notifications', 'an_fake'), { audience: 'ADMIN' }));
+
+    // companies : lecture publique si isPublic==true, privé sinon, écriture client refusée
+    await assertSucceeds(getDoc(doc(anonDb, 'companies', 'comp_1')));
+    await assertFails(getDoc(doc(anonDb, 'companies', 'comp_private')));
+    await assertSucceeds(getDoc(doc(ownerDb, 'companies', 'comp_private')));
+    await assertFails(updateDoc(doc(ownerDb, 'companies', 'comp_1'), { name: 'Hacked' }));
+
+    // job_applications : lecture pour candidat + recruteur + admin, pas tiers
+    await assertSucceeds(getDoc(doc(otherDb, 'job_applications', 'app_1')));
+    await assertSucceeds(getDoc(doc(recruiterDb, 'job_applications', 'app_1')));
+    await assertFails(getDoc(doc(anonDb, 'job_applications', 'app_1')));
+    await assertFails(
+      setDoc(doc(otherDb, 'job_applications', 'app_fake'), {
+        companyId: 'comp_1',
+        candidateUid: otherUid,
+      })
+    );
+
+    // alert_subscriptions : owner read only, push_tokens & ad_click_events fermés
+    await assertSucceeds(getDoc(doc(ownerDb, 'alert_subscriptions', 'al_1')));
+    await assertFails(getDoc(doc(otherDb, 'alert_subscriptions', 'al_1')));
+    await assertFails(setDoc(doc(ownerDb, 'alert_subscriptions', 'al_fake'), { userId: ownerUid }));
+    await assertFails(setDoc(doc(ownerDb, 'push_tokens', 'tok_1'), { userId: ownerUid }));
+    await assertFails(setDoc(doc(ownerDb, 'ad_click_events', 'clk_1'), { adId: 'ad_1' }));
   });
 });
 

@@ -282,9 +282,12 @@ describe('Règles de sécurité Firestore (Phase 7)', () => {
       await assertFails(getDoc(doc(db, 'payments', 'BZB_PAY_777')));
     });
 
-    it('autorise un admin à lire le paiement', async () => {
-      const db = testEnv.authenticatedContext(adminUid, { role: 'ADMIN' }).firestore();
-      await assertSucceeds(getDoc(doc(db, 'payments', 'BZB_PAY_777')));
+    it('autorise un SUPER_ADMIN à lire le paiement mais bloque un modérateur ADMIN standard', async () => {
+      const modDb = testEnv.authenticatedContext(adminUid, { role: 'ADMIN' }).firestore();
+      await assertFails(getDoc(doc(modDb, 'payments', 'BZB_PAY_777')));
+
+      const superAdminDb = testEnv.authenticatedContext('super_admin_pay', { role: 'SUPER_ADMIN' }).firestore();
+      await assertSucceeds(getDoc(doc(superAdminDb, 'payments', 'BZB_PAY_777')));
     });
 
     it('refuse toute écriture client sur la collection payments', async () => {

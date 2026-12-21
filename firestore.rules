@@ -52,7 +52,36 @@ service cloud.firestore {
         'consumedFreeAdsCount',
         'activeBoosterPack',
         'activePack',
-        'idVerifiedAt'
+        'idVerifiedAt',
+        'welcomePromoEligible',
+        'welcomePromoRemainingAds',
+        'welcomePromoEvaluated',
+        'welcomePromoMaxAds',
+        'welcomePromoDiscountPercent',
+        'signupOrderNumber',
+        'promoUsageCounts',
+        'isBanned',
+        'bannedAt',
+        'banReason',
+        'bannedBy',
+        'verifiedName',
+        'idRejectionReason',
+        'idRejectedAt',
+        'isVerifiedEmployer',
+        'employerVerifiedAt',
+        'employerVerifiedBy',
+        'businessRejectionReason',
+        'businessRejectedAt',
+        'isVip',
+        'scheduledDowngradeTier',
+        'companyId',
+        'companyRole',
+        'companySlug',
+        'isEmployerBadgePaused',
+        'proofExpiresAt',
+        'proofGraceUntil',
+        'proofReminderSentFor',
+        'seenNotificationIds'
       ];
     }
 
@@ -63,12 +92,30 @@ service cloud.firestore {
         'featuredUntil',
         'featuredAt',
         'featuredPausedAt',
+        'reviewPausedAt',
+        'maxPhotos',
+        'paidVideo',
+        'isTest',
+        'reactivatedAt',
+        'resubmittedAt',
+        'searchKeywords',
+        'moderatedBy',
+        'rejectionReason',
         'boostRequested',
         'withBoost',
+        'hasVideo',
         'ownerTier',
         'isOwnerVip',
         'isOwnerVerified',
+        'isEmployerVerified',
         'isVipCorner',
+        'companyId',
+        'companySlug',
+        'companyName',
+        'companyLogoUrl',
+        'whatsappClicks',
+        'phoneClicks',
+        'portalClicks',
         'paidAmount',
         'paymentMethod',
         'transactionRef',
@@ -88,14 +135,32 @@ service cloud.firestore {
         'durationDays',
         'boostRequested',
         'withBoost',
+        'hasVideo',
+        'paidVideo',
+        'maxPhotos',
+        'isTest',
         'featuredPausedAt',
+        'reviewPausedAt',
+        'reactivatedAt',
+        'resubmittedAt',
+        'searchKeywords',
+        'moderatedBy',
+        'rejectionReason',
+        'companyId',
+        'companySlug',
+        'companyName',
+        'companyLogoUrl',
+        'whatsappClicks',
+        'phoneClicks',
+        'portalClicks',
         'paymentReference',
         'paidAmount',
         'isFeatured',
         'featuredAt',
         'featuredUntil',
         'expiresAt',
-        'status'
+        'status',
+        'isEmployerVerified'
       ];
     }
 
@@ -131,8 +196,16 @@ service cloud.firestore {
                     && !request.resource.data.keys().hasAny(['publishedAt', 'expiresAt', 'moderatedAt', 'moderationReason'])
                     && !request.resource.data.keys().hasAny(rankingKeys())
                     && request.resource.data.title is string && request.resource.data.title.size() <= 120
+                    && request.resource.data.get('description', '') is string
                     && request.resource.data.get('description', '').size() <= 4000
-                    && request.resource.data.get('price', 0) is number && request.resource.data.get('price', 0) >= 0;
+                    && request.resource.data.get('price', 0) is number && request.resource.data.get('price', 0) >= 0
+                    && request.resource.data.get('cvVisibility', 'SIGNED_IN') in ['SIGNED_IN', 'EMPLOYERS_ONLY', 'PUBLIC']
+                    && (!('contactPhones' in request.resource.data)
+                        || request.resource.data.contactPhones == null
+                        || (request.resource.data.contactPhones is list && request.resource.data.contactPhones.size() <= 3))
+                    && (!('applicationPortalUrl' in request.resource.data)
+                        || request.resource.data.applicationPortalUrl == null
+                        || (request.resource.data.applicationPortalUrl is string && request.resource.data.applicationPortalUrl.size() <= 500));
 
       // Mise à jour :
       // - Admin complet
@@ -146,10 +219,25 @@ service cloud.firestore {
                         && request.resource.data.status in ['PENDING_REVIEW', 'PENDING_PAYMENT']
                         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(ownerLockedKeys())
                         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(rankingKeys())
-                        && !touchesProtectedAdFields())
-                    // Synchronisation du nom de l'annonceur : seul contactName, sur n'importe quel statut
+                        && !touchesProtectedAdFields()
+                        && request.resource.data.title is string
+                        && request.resource.data.title.size() >= 1
+                        && request.resource.data.title.size() <= 120
+                        && request.resource.data.get('description', '') is string
+                        && request.resource.data.get('description', '').size() <= 4000
+                        && request.resource.data.get('price', 0) is number
+                        && request.resource.data.get('price', 0) >= 0
+                        && request.resource.data.get('cvVisibility', 'SIGNED_IN') in ['SIGNED_IN', 'EMPLOYERS_ONLY', 'PUBLIC']
+                        && (!('contactPhones' in request.resource.data)
+                            || request.resource.data.contactPhones == null
+                            || (request.resource.data.contactPhones is list && request.resource.data.contactPhones.size() <= 3))
+                        && (!('applicationPortalUrl' in request.resource.data)
+                            || request.resource.data.applicationPortalUrl == null
+                            || (request.resource.data.applicationPortalUrl is string && request.resource.data.applicationPortalUrl.size() <= 500)))
+                    // Synchronisation du nom de l'annonceur : seul contactName, uniquement si non verrouillé par KYC vérifié
                     || (isSignedIn()
                         && resource.data.userId == request.auth.uid
+                        && !resource.data.get('isOwnerVerified', false)
                         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['contactName'])
                         && request.resource.data.contactName is string
                         && request.resource.data.contactName.size() > 0
@@ -181,7 +269,15 @@ service cloud.firestore {
                     && request.resource.data.role == 'USER'
                     && !request.resource.data.keys().hasAny(privilegedKeys())
                     && !request.resource.data.keys().hasAny(['isKycVerified', 'isVerified', 'password', 'lastPasswordChangeDate'])
-                    && request.resource.data.get('idVerificationStatus', 'NOT_SUBMITTED') in ['NOT_SUBMITTED', 'PENDING'];
+                    && request.resource.data.get('idVerificationStatus', 'NOT_SUBMITTED') in ['NOT_SUBMITTED', 'PENDING']
+                    && request.resource.data.get('businessVerificationStatus', 'NOT_SUBMITTED') in ['NOT_SUBMITTED', 'PENDING']
+                    && (request.resource.data.get('businessVerificationStatus', 'NOT_SUBMITTED') != 'PENDING'
+                        || (request.resource.data.get('companyPhone', '') is string
+                            && request.resource.data.get('companyPhone', '').size() >= 8
+                            && request.resource.data.get('businessAddress', '') is string
+                            && request.resource.data.get('businessAddress', '').size() >= 5
+                            && request.resource.data.get('businessProofUrl', '') is string
+                            && request.resource.data.get('businessProofUrl', '').size() > 0));
 
       allow update: if isSuperAdmin()
                     || (isAdmin() && request.resource.data.diff(resource.data)
@@ -190,7 +286,7 @@ service cloud.firestore {
                         && request.resource.data.get('role', 'USER') == resource.data.get('role', 'USER')
                         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(privilegedKeys())
                         && !request.resource.data.diff(resource.data).affectedKeys()
-                            .hasAny(['isKycVerified', 'isVerified', 'isAdmin', 'isSuperAdmin', 'password', 'lastPasswordChangeDate'])
+                            .hasAny(['isKycVerified', 'isVerified', 'isAdmin', 'isSuperAdmin', 'password', 'lastPasswordChangeDate', 'phoneVerified'])
                         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['idVerificationStatus'])
                             || (request.resource.data.idVerificationStatus in ['NOT_SUBMITTED', 'PENDING']
                                 && (resource.data.get('idVerificationStatus', 'NOT_SUBMITTED') != 'VERIFIED'
@@ -198,8 +294,34 @@ service cloud.firestore {
                                         && request.resource.data.diff(resource.data).affectedKeys().hasAny(['idDocumentUrl'])))))
                         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['idDocumentUrl'])
                             || request.resource.data.get('idVerificationStatus', 'NOT_SUBMITTED') == 'PENDING')
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['businessVerificationStatus'])
+                            || (request.resource.data.businessVerificationStatus in ['NOT_SUBMITTED', 'PENDING']
+                                && (resource.data.get('businessVerificationStatus', 'NOT_SUBMITTED') != 'VERIFIED'
+                                    || (request.resource.data.businessVerificationStatus == 'PENDING'
+                                        && request.resource.data.diff(resource.data).affectedKeys().hasAny(['businessProofUrl'])))))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['businessProofUrl'])
+                            || request.resource.data.get('businessVerificationStatus', 'NOT_SUBMITTED') == 'PENDING')
                         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['phone'])
-                            || request.resource.data.phone == resource.data.get('phone', '')));
+                            || request.resource.data.phone == resource.data.get('phone', ''))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['contactPhone'])
+                            || request.resource.data.contactPhone == resource.data.get('contactPhone', ''))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['phoneNumber'])
+                            || request.resource.data.phoneNumber == resource.data.get('phoneNumber', ''))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['notificationPreferences'])
+                            || (request.resource.data.notificationPreferences is map
+                                && request.resource.data.notificationPreferences.get('browserPushEnabled', false) is bool))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['preferences'])
+                            || (request.resource.data.preferences is map
+                                && request.resource.data.preferences.size() <= 10
+                                && request.resource.data.preferences.get('preferredCategories', []) is list
+                                && request.resource.data.preferences.get('preferredCategories', []).size() <= 20
+                                && request.resource.data.preferences.get('preferredProvinces', []) is list
+                                && request.resource.data.preferences.get('preferredProvinces', []).size() <= 20))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['personalizationSignals'])
+                            || (request.resource.data.personalizationSignals is map
+                                && request.resource.data.personalizationSignals.size() <= 10
+                                && request.resource.data.personalizationSignals.get('viewedAdIds', []) is list
+                                && request.resource.data.personalizationSignals.get('viewedAdIds', []).size() <= 60)));
 
       allow delete: if isSuperAdmin();
     }
@@ -221,6 +343,22 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------------
+    // ACTIVITY LOGS (Journal holistique : tous les admins lisent les entrées non sensibles, Super Admin lit tout)
+    // ---------------------------------------------------------------
+    match /activity_logs/{logId} {
+      allow read: if isSuperAdmin() || (isAdmin() && resource.data.sensitive == false);
+      allow write: if false; // écrit exclusivement par les Cloud Functions
+    }
+
+    // ---------------------------------------------------------------
+    // PROMOTIONS & COUPONS (Gestion Super Admin uniquement, validation serveur)
+    // ---------------------------------------------------------------
+    match /promotions/{promoId} {
+      allow read: if isSuperAdmin();
+      allow write: if false; // écrit exclusivement par les Cloud Functions
+    }
+
+    // ---------------------------------------------------------------
     // SYSTEM COUNTERS (super admin uniquement)
     // ---------------------------------------------------------------
     match /system_counters/{counterId} {
@@ -228,10 +366,10 @@ service cloud.firestore {
     }
 
     // ---------------------------------------------------------------
-    // SETTINGS (liste blanche stricte : public_config lisible par tous, écriture Super Admin uniquement)
+    // SETTINGS (liste blanche stricte : public_config lisible par tous, system_config Super Admin uniquement)
     // ---------------------------------------------------------------
     match /settings/{settingId} {
-      allow read: if settingId == 'public_config' || (settingId == 'system_config' && isAdmin());
+      allow read: if settingId == 'public_config' || (settingId == 'system_config' && isSuperAdmin());
       allow write: if (settingId == 'public_config' && isSuperAdmin())
                    || (settingId == 'system_config' && isSuperAdmin());
     }
@@ -251,32 +389,128 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /sms_rate_limits/{id} {
+      allow read, write: if false;
+    }
+
+    match /sms_ip_rate_limits/{id} {
+      allow read, write: if false;
+    }
+
+    match /quote_rate_limits/{id} {
+      allow read, write: if false;
+    }
+
+    match /blocklist/{id} {
+      allow read, write: if false;
+    }
+
     match /gateway_audit/{id} {
       allow read: if isSuperAdmin();
       allow write: if false;
     }
 
     // ---------------------------------------------------------------
-    // USER NOTIFICATIONS (Système/admin en écriture, lu et acquitté par le propriétaire)
+    // USER NOTIFICATIONS (Écritures serveur uniquement ; lecture & marquage lu par le propriétaire)
     // ---------------------------------------------------------------
     match /user_notifications/{notifId} {
-      allow read: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if (isAdmin() && request.resource.data.userId is string)
-                    || (isSignedIn()
-                        && request.resource.data.userId == request.auth.uid
-                        && notifId == request.auth.uid + '_' + request.resource.data.get('notifId', ''));
-      allow update: if isAdmin()
-                    || (isSignedIn()
-                        && resource.data.userId == request.auth.uid
-                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']));
-      allow delete: if isAdmin();
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create: if false;
+      allow delete: if isSuperAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow update: if isSignedIn()
+                    && resource.data.userId == request.auth.uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt'])
+                    && request.resource.data.isRead is bool
+                    && (!('readAt' in request.resource.data)
+                        || request.resource.data.readAt == null
+                        || request.resource.data.readAt is string);
     }
 
     // ---------------------------------------------------------------
-    // PAYMENTS (Lecture propriétaire/admin, écritures client strictement interdites)
+    // ADMIN NOTIFICATIONS (Boîte de réception interne Admin / Super Admin)
+    // ---------------------------------------------------------------
+    match /admin_notifications/{notifId} {
+      allow read: if isSuperAdmin() || (isAdmin() && resource.data.get('audience', 'ADMIN') == 'ADMIN');
+      allow create, delete: if false;
+      allow update: if (isSuperAdmin() || (isAdmin() && resource.data.get('audience', 'ADMIN') == 'ADMIN'))
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt', 'readBy'])
+                    && request.resource.data.isRead is bool
+                    && (!('readAt' in request.resource.data)
+                        || request.resource.data.readAt == null
+                        || request.resource.data.readAt is string)
+                    && (!('readBy' in request.resource.data)
+                        || request.resource.data.readBy == null
+                        || request.resource.data.readBy is string);
+    }
+
+    // ---------------------------------------------------------------
+    // ALERT SUBSCRIPTIONS (Alertes par catégorie / recherche granulaire)
+    // ---------------------------------------------------------------
+    match /alert_subscriptions/{subId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
+      allow create, update, delete: if false; // géré par les Cloud Functions upsertAlertSubscription / deleteAlertSubscription
+    }
+
+    // ---------------------------------------------------------------
+    // PUSH TOKENS (FCM Web Push — strictement serveur)
+    // ---------------------------------------------------------------
+    match /push_tokens/{tokenId} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // COMPANIES (Pages vitrines publiques des Employeurs / Entreprises vérifiés)
+    // ---------------------------------------------------------------
+    match /companies/{companyId} {
+      allow read: if resource.data.get('isPublic', false) == true
+                  || isAdmin()
+                  || (isSignedIn()
+                      && (request.auth.uid == companyId
+                          || request.auth.uid in resource.data.get('memberUids', [])));
+      allow write: if false; // géré exclusivement par les Cloud Functions
+    }
+
+    // ---------------------------------------------------------------
+    // COMPANY INVITES (Invitations multi-recruteurs par téléphone vérifié)
+    // ---------------------------------------------------------------
+    match /company_invites/{inviteId} {
+      allow read: if isSuperAdmin()
+                  || (isSignedIn()
+                      && (resource.data.companyId == request.auth.uid
+                          || resource.data.inviteeUid == request.auth.uid
+                          || resource.data.invitedByUid == request.auth.uid));
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // JOB APPLICATIONS (Candidatures en 1 clic — réservées aux utilisateurs KYC vérifiés)
+    // ---------------------------------------------------------------
+    match /job_applications/{appId} {
+      allow read: if isSuperAdmin()
+                  || (isSignedIn()
+                      && (resource.data.get('candidateUid', '') == request.auth.uid
+                          || resource.data.get('employerOwnerUid', '') == request.auth.uid
+                          || (resource.data.get('companyId', '') is string
+                              && resource.data.get('companyId', '') != ''
+                              && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+                              && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('companyId', '') == resource.data.companyId
+                              && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('companyRole', '') in ['OWNER', 'RECRUITER'])));
+      allow write: if false; // géré exclusivement par submitJobApplication / updateApplicationStatus
+    }
+
+    // ---------------------------------------------------------------
+    // AD CLICK EVENTS (Dédoublonnage des clics contact / portail)
+    // ---------------------------------------------------------------
+    match /ad_click_events/{eventId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------------
+    // PAYMENTS (Lecture propriétaire/Super Admin uniquement, écritures client strictement interdites)
     // ---------------------------------------------------------------
     match /payments/{paymentId} {
-      allow read: if isAdmin()
+      allow read: if isSuperAdmin()
                   || (isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.uid == request.auth.uid));
       allow write: if false;
     }
@@ -285,7 +519,8 @@ service cloud.firestore {
     // AD VIEWS (Dédoublonnage des vues par tranche de 24h, Cloud Function registerView)
     // ---------------------------------------------------------------
     match /ad_views/{viewId} {
-      allow read, write: if isAdmin();
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // ---------------------------------------------------------------

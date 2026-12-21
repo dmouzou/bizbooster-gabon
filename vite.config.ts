@@ -45,7 +45,9 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+          globIgnores: ['**/firebase-messaging-sw.js'],
           navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/firebase-messaging-sw\.js/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/firebasestorage\.googleapis\.com\/.*$/,

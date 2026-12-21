@@ -27,10 +27,13 @@ import {
   Download,
   PartyPopper,
   ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import {
   Ad,
+  CvVisibility,
   MainCategory,
+  PriceUnit,
   TransactionType,
   PropertyType,
   RollingStockCategory,
@@ -44,6 +47,7 @@ import {
   TutoringSubject,
   TutoringLevel,
   TutoringAdKind,
+  UserProfile,
 } from '../types';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import {
@@ -64,35 +68,50 @@ import { EventDateTimePicker } from './EventDateTimePicker';
 import { validateEventSchedule } from '../utils/eventValidation';
 import { isBuildingSectorJobAd } from '../utils/formatters';
 import { withGlobalLoading } from '../utils/loadingManager';
+import {
+  CV_VISIBILITY_OPTIONS,
+  isValidPrivateDocumentRef,
+  resolveSignedDocumentUrl,
+  sanitizeHttpsUrl,
+  uploadPrivateDocument,
+} from '../utils/privateDocs';
 
 interface EditAdModalProps {
   isOpen: boolean;
   onClose: () => void;
   ad: Ad | null;
+  currentUser?: UserProfile | null;
   onSave: (adId: string, updatedFields: Partial<Ad>, wasActive: boolean, deletedKeys?: string[]) => Promise<void>;
 }
 
 interface EditAdModalContentProps {
   onClose: () => void;
   ad: Ad;
+  currentUser?: UserProfile | null;
   onSave: (adId: string, updatedFields: Partial<Ad>, wasActive: boolean, deletedKeys?: string[]) => Promise<void>;
 }
 
 const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
   onClose,
   ad,
+  currentUser,
   onSave,
 }) => {
   const wasActive = ad.status === 'ACTIVE';
   const isRejected = ad.status === 'REJECTED';
   const isEditable = ad.status === 'ACTIVE' || ad.status === 'PENDING_REVIEW' || ad.status === 'REJECTED';
+  const isEmployerVerified = Boolean(
+    ad.isEmployerVerified ||
+      currentUser?.isVerifiedEmployer ||
+      currentUser?.businessVerificationStatus === 'VERIFIED'
+  );
 
   // Form states
   const [title, setTitle] = useState(ad.title || '');
   const [description, setDescription] = useState(ad.description || '');
   const [price, setPrice] = useState(ad.price ? String(ad.price) : '');
   const [priceMax, setPriceMax] = useState(ad.priceMax ? String(ad.priceMax) : '');
-  const [priceUnit, setPriceUnit] = useState<'total' | 'mois' | 'jour' | 'heure' | 'trimestre' | 'an'>(
+  const [priceUnit, setPriceUnit] = useState<PriceUnit>(
     ad.priceUnit || 'total'
   );
   const [mainCategory, setMainCategory] = useState<MainCategory>(ad.mainCategory || 'IMMOBILIER');
@@ -168,10 +187,31 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
   const [autresEmploisProfession, setAutresEmploisProfession] = useState(ad.autresEmploisData?.profession || '');
   const [autresEmploisContractType, setAutresEmploisContractType] = useState(ad.autresEmploisData?.contractType || 'CDI');
   const [autresEmploisExperience, setAutresEmploisExperience] = useState(ad.autresEmploisData?.experienceYears || '');
-  const [cvUrl, setCvUrl] = useState(ad.cvUrl || ad.autresEmploisData?.cvUrl || '');
-  const [cvFileName, setCvFileName] = useState(ad.cvFileName || ad.autresEmploisData?.cvFileName || '');
-  const [cvFileType, setCvFileType] = useState(ad.cvFileType || ad.autresEmploisData?.cvFileType || '');
-  const [cvFileSize, setCvFileSize] = useState(ad.cvFileSize || ad.autresEmploisData?.cvFileSize || 0);
+  const [cvUrl, setCvUrl] = useState(
+    ad.cvUrl || ad.autresEmploisData?.cvUrl || ad.jobDocUrl || ad.autresEmploisData?.jobDocUrl || ''
+  );
+  const [cvFileName, setCvFileName] = useState(
+    ad.cvFileName ||
+      ad.autresEmploisData?.cvFileName ||
+      ad.jobDocFileName ||
+      ad.autresEmploisData?.jobDocFileName ||
+      ''
+  );
+  const [cvFileType, setCvFileType] = useState(
+    ad.cvFileType ||
+      ad.autresEmploisData?.cvFileType ||
+      ad.jobDocFileType ||
+      ad.autresEmploisData?.jobDocFileType ||
+      ''
+  );
+  const [cvFileSize, setCvFileSize] = useState(
+    ad.cvFileSize ||
+      ad.autresEmploisData?.cvFileSize ||
+      ad.jobDocFileSize ||
+      ad.autresEmploisData?.jobDocFileSize ||
+      0
+  );
+  const [cvVisibility, setCvVisibility] = useState<CvVisibility>(ad.cvVisibility || 'SIGNED_IN');
 
   // Location fields
   const [selectedProvinceName, setSelectedProvinceName] = useState(
@@ -187,6 +227,12 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
   // Contact fields
   const [contactName, setContactName] = useState(ad.contactName || '');
   const [contactPhone, setContactPhone] = useState(ad.contactPhone || '');
+  const [extraContactPhones, setExtraContactPhones] = useState<string[]>(() => {
+    const list = Array.isArray(ad.contactPhones) ? ad.contactPhones : [];
+    const primaryDigits = (ad.contactPhone || '').replace(/\D/g, '');
+    return list.filter((p) => p && p.replace(/\D/g, '') !== primaryDigits).slice(0, 2);
+  });
+  const [applicationPortalUrl, setApplicationPortalUrl] = useState(ad.applicationPortalUrl || '');
 
   // Media
   const [images, setImages] = useState<string[]>(ad.images || []);
@@ -246,15 +292,40 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       setAutresEmploisProfession(ad.autresEmploisData?.profession || '');
       setAutresEmploisContractType(ad.autresEmploisData?.contractType || 'CDI');
       setAutresEmploisExperience(ad.autresEmploisData?.experienceYears || '');
-      setCvUrl(ad.cvUrl || ad.autresEmploisData?.cvUrl || '');
-      setCvFileName(ad.cvFileName || ad.autresEmploisData?.cvFileName || '');
-      setCvFileType(ad.cvFileType || ad.autresEmploisData?.cvFileType || '');
-      setCvFileSize(ad.cvFileSize || ad.autresEmploisData?.cvFileSize || 0);
+      setCvUrl(
+        ad.cvUrl || ad.autresEmploisData?.cvUrl || ad.jobDocUrl || ad.autresEmploisData?.jobDocUrl || ''
+      );
+      setCvFileName(
+        ad.cvFileName ||
+          ad.autresEmploisData?.cvFileName ||
+          ad.jobDocFileName ||
+          ad.autresEmploisData?.jobDocFileName ||
+          ''
+      );
+      setCvFileType(
+        ad.cvFileType ||
+          ad.autresEmploisData?.cvFileType ||
+          ad.jobDocFileType ||
+          ad.autresEmploisData?.jobDocFileType ||
+          ''
+      );
+      setCvFileSize(
+        ad.cvFileSize ||
+          ad.autresEmploisData?.cvFileSize ||
+          ad.jobDocFileSize ||
+          ad.autresEmploisData?.jobDocFileSize ||
+          0
+      );
+      setCvVisibility(ad.cvVisibility || 'SIGNED_IN');
       setSelectedProvinceName(ad.location?.province || 'Estuaire');
       setSelectedCityName(ad.location?.city || 'Libreville');
       setSelectedNeighborhood(ad.location?.neighborhood || 'Centre');
       setContactName(ad.contactName || '');
       setContactPhone(ad.contactPhone || '');
+      const list = Array.isArray(ad.contactPhones) ? ad.contactPhones : [];
+      const primaryDigits = (ad.contactPhone || '').replace(/\D/g, '');
+      setExtraContactPhones(list.filter((p) => p && p.replace(/\D/g, '') !== primaryDigits).slice(0, 2));
+      setApplicationPortalUrl(ad.applicationPortalUrl || '');
       setImages(ad.images || []);
       setVideoUrl(ad.videoUrl || '');
       setErrorMsg(null);
@@ -343,14 +414,13 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       setErrorMsg(null);
       await withGlobalLoading(async () => {
         const sanitizedFilename = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const storagePath = `cvs/${auth.currentUser!.uid}/${Date.now()}_${sanitizedFilename}`;
-        const storageRef = ref(storage, storagePath);
-        await uploadBytes(storageRef, file, {
-          contentType: file.type || 'application/pdf',
-          cacheControl: 'private,max-age=3600',
-        });
-        const downloadUrl = await getDownloadURL(storageRef);
-        setCvUrl(downloadUrl);
+        const storagePath = await uploadPrivateDocument(
+          file,
+          'cvs',
+          auth.currentUser!.uid,
+          sanitizedFilename
+        );
+        setCvUrl(storagePath);
         setCvFileName(sanitizedFilename);
         setCvFileType(ext);
         setCvFileSize(file.size);
@@ -438,12 +508,54 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
       }
     }
 
-    if (!contactPhone.trim()) {
+    if (isEmployerVerified) {
+      if (contactPhone.trim()) {
+        const d = contactPhone.replace(/\D/g, '');
+        if (d.length < 8 || d.length > 15) {
+          setErrorMsg('Numéro principal invalide (8 à 15 chiffres, ou laissez vide).');
+          return;
+        }
+      }
+      const totalPhones =
+        (contactPhone.trim() ? 1 : 0) +
+        extraContactPhones.filter((p) => p.trim().length > 0).length;
+      if (totalPhones > 3) {
+        setErrorMsg("Vous pouvez associer au maximum 3 numéros de téléphone par annonce.");
+        return;
+      }
+      for (const extra of extraContactPhones) {
+        const c = extra.trim();
+        if (!c) continue;
+        const digits = c.replace(/\D/g, '');
+        if (digits.length < 8 || digits.length > 15) {
+          setErrorMsg(`Numéro supplémentaire invalide (${c}).`);
+          return;
+        }
+      }
+      if (applicationPortalUrl.trim() && !sanitizeHttpsUrl(applicationPortalUrl.trim())) {
+        setErrorMsg("Le portail de candidature doit être une URL HTTPS valide (https://...).");
+        return;
+      }
+    } else if (!contactPhone.trim()) {
       setErrorMsg('Le numéro de téléphone de contact (+241...) est requis.');
       return;
     }
 
-    const updatedData: Partial<Ad> = {
+      const allVerifiedPhones = isEmployerVerified
+        ? [
+            ...(contactPhone.trim() ? [toE164(contactPhone.trim())] : []),
+            ...extraContactPhones
+              .map((p) => p.trim())
+              .filter(Boolean)
+              .map((p) => toE164(p)),
+          ].slice(0, 3)
+        : [];
+      const cleanPortal =
+        isEmployerVerified && applicationPortalUrl.trim()
+          ? sanitizeHttpsUrl(applicationPortalUrl.trim()) || undefined
+          : undefined;
+
+      const updatedData: Partial<Ad> = {
       title: title.trim(),
       description: description.trim(),
       price: numPrice,
@@ -464,7 +576,12 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
         neighborhood: selectedNeighborhood,
       },
       contactName: contactName.trim() || 'Annonceur BizBooster',
-      contactPhone: toE164(contactPhone.trim()),
+      contactPhone: contactPhone.trim()
+        ? toE164(contactPhone.trim())
+        : allVerifiedPhones[0] || '',
+      contactPhones: isEmployerVerified && allVerifiedPhones.length > 0 ? allVerifiedPhones : undefined,
+      applicationPortalUrl: cleanPortal,
+      hasWhatsapp: Boolean(contactPhone.trim() || allVerifiedPhones.length > 0),
       images,
       videoUrl: videoUrl.trim() || undefined,
     };
@@ -537,11 +654,13 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
         jobDocFileType: !isSeeker ? (cvFileType || undefined) : undefined,
         jobDocFileSize: !isSeeker ? (cvFileSize || undefined) : undefined,
       };
-      updatedData.cvUrl = cvUrl || undefined;
-      updatedData.cvFileName = cvFileName || undefined;
-      updatedData.cvFileType = cvFileType || undefined;
-      updatedData.cvFileSize = cvFileSize || undefined;
-      if (!isSeeker) {
+      if (isSeeker) {
+        updatedData.cvUrl = cvUrl || undefined;
+        updatedData.cvFileName = cvFileName || undefined;
+        updatedData.cvFileType = cvFileType || undefined;
+        updatedData.cvFileSize = cvFileSize || undefined;
+        updatedData.cvVisibility = cvUrl ? cvVisibility : undefined;
+      } else {
         updatedData.jobDocUrl = cvUrl || undefined;
         updatedData.jobDocFileName = cvFileName || undefined;
         updatedData.jobDocFileType = cvFileType || undefined;
@@ -551,11 +670,19 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
     const deletedKeys: string[] = [];
     if (ad.videoUrl && !videoUrl.trim()) deletedKeys.push('videoUrl');
+    if (isEmployerVerified && ad.applicationPortalUrl && !cleanPortal) deletedKeys.push('applicationPortalUrl');
+    if (isEmployerVerified && Array.isArray(ad.contactPhones) && allVerifiedPhones.length === 0) {
+      deletedKeys.push('contactPhones');
+    }
     // Effacer tout ancien maximum resté en base (demandeur, ou demande transformée en offre)
     const isJobCategory = mainCategory === 'EMPLOI' || mainCategory === 'AUTRES_EMPLOIS';
     if ((isJobCategory || ad.priceMax) && !updatedData.priceMax) deletedKeys.push('priceMax');
-    if (ad.cvUrl && !cvUrl) deletedKeys.push('cvUrl', 'cvFileName', 'cvFileType', 'cvFileSize');
-    if (ad.jobDocUrl && !cvUrl) deletedKeys.push('jobDocUrl', 'jobDocFileName', 'jobDocFileType', 'jobDocFileSize');
+    if (ad.cvUrl && (!cvUrl || (mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory !== "Demandeur d'emploi"))) {
+      deletedKeys.push('cvUrl', 'cvFileName', 'cvFileType', 'cvFileSize', 'cvVisibility');
+    }
+    if (ad.jobDocUrl && (!cvUrl || (mainCategory === 'AUTRES_EMPLOIS' && autresEmploisSubCategory === "Demandeur d'emploi"))) {
+      deletedKeys.push('jobDocUrl', 'jobDocFileName', 'jobDocFileType', 'jobDocFileSize');
+    }
 
     try {
       setIsSubmitting(true);
@@ -1300,18 +1427,27 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {cvUrl && (
-                              <a
-                                href={cvUrl}
-                                download={cvFileName}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={() => trackDownloadRequest(cvFileSize || 250000)}
+                            {cvUrl && isValidPrivateDocumentRef(cvUrl, ['cvs']) && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  trackDownloadRequest(cvFileSize || 250000);
+                                  try {
+                                    const signed = await resolveSignedDocumentUrl({
+                                      pathOrUrl: cvUrl,
+                                      folder: 'cvs',
+                                      adId: ad.id,
+                                    });
+                                    window.open(signed, '_blank', 'noopener,noreferrer');
+                                  } catch (err: any) {
+                                    setErrorMsg(err?.message || "Impossible d'ouvrir le document sécurisé.");
+                                  }
+                                }}
                                 className="p-1.5 text-teal-700 hover:text-teal-900 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
                                 title="Télécharger / Voir le CV"
                               >
                                 <Download className="w-4 h-4" />
-                              </a>
+                              </button>
                             )}
                             <label className="text-xs font-bold text-teal-800 hover:text-teal-950 bg-teal-50 hover:bg-teal-100 px-2.5 py-1.5 rounded-lg border border-teal-200 cursor-pointer">
                               <span>Remplacer</span>
@@ -1354,6 +1490,38 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                           />
                         </label>
                       )}
+
+                      {cvFileName && (
+                        <div className="bg-white border border-teal-200 rounded-xl p-3 space-y-2">
+                          <span className="block text-[11px] font-black text-teal-950 uppercase">
+                            Visibilité du CV :
+                          </span>
+                          <div className="grid grid-cols-1 gap-1.5">
+                            {CV_VISIBILITY_OPTIONS.map((opt) => (
+                              <label
+                                key={opt.value}
+                                className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer text-xs ${
+                                  cvVisibility === opt.value
+                                    ? 'bg-teal-50 border-teal-500 font-bold text-teal-950'
+                                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                                }`}
+                              >
+                                <input
+                                  type="radio"
+                                  name="edit-cv-visibility"
+                                  checked={cvVisibility === opt.value}
+                                  onChange={() => setCvVisibility(opt.value)}
+                                  className="mt-0.5 text-teal-600 cursor-pointer"
+                                />
+                                <div>
+                                  <span className="block font-bold">{opt.label}</span>
+                                  <span className="text-[10px] text-slate-500">{opt.description}</span>
+                                </div>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1385,18 +1553,27 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
-                            {cvUrl && (
-                              <a
-                                href={cvUrl}
-                                download={cvFileName}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={() => trackDownloadRequest(cvFileSize || 250000)}
+                            {cvUrl && isValidPrivateDocumentRef(cvUrl, ['cvs']) && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  trackDownloadRequest(cvFileSize || 250000);
+                                  try {
+                                    const signed = await resolveSignedDocumentUrl({
+                                      pathOrUrl: cvUrl,
+                                      folder: 'cvs',
+                                      adId: ad.id,
+                                    });
+                                    window.open(signed, '_blank', 'noopener,noreferrer');
+                                  } catch (err: any) {
+                                    setErrorMsg(err?.message || "Impossible d'ouvrir le document sécurisé.");
+                                  }
+                                }}
                                 className="p-1.5 text-teal-700 hover:text-teal-900 hover:bg-teal-50 rounded-lg transition-colors cursor-pointer"
                                 title="Télécharger / Voir le descriptif"
                               >
                                 <Download className="w-4 h-4" />
-                              </a>
+                              </button>
                             )}
                             <label className="text-xs font-bold text-teal-800 hover:text-teal-950 bg-teal-50 hover:bg-teal-100 px-2.5 py-1.5 rounded-lg border border-teal-200 cursor-pointer">
                               <span>Remplacer</span>
@@ -1784,18 +1961,83 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1 flex items-center gap-1.5">
                   <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Téléphone Gabon (+241...) :</span>
+                  <span>
+                    {isEmployerVerified
+                      ? 'Téléphone principal (Optionnel — Entreprise vérifiée) :'
+                      : 'Téléphone Gabon (+241...) :'}
+                  </span>
                 </label>
                 <input
                   type="tel"
                   value={contactPhone}
                   onChange={(e) => setContactPhone(e.target.value)}
-                  placeholder="+241 77 00 00 00"
+                  placeholder={isEmployerVerified ? 'Laisser vide si non requis' : '+241 77 00 00 00'}
                   className="w-full text-xs font-bold bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-slate-900 focus:outline-emerald-500"
-                  required
+                  required={!isEmployerVerified}
                 />
               </div>
             </div>
+
+            {isEmployerVerified && (
+              <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl p-3.5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-black text-indigo-950">
+                    Options Employeur / Entreprise Vérifié (max 3 numéros ou portail)
+                  </span>
+                  {extraContactPhones.length < (contactPhone.trim() ? 2 : 3) && (
+                    <button
+                      type="button"
+                      onClick={() => setExtraContactPhones((prev) => [...prev, ''])}
+                      className="text-[11px] font-extrabold text-indigo-700 hover:text-indigo-900 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Ajouter numéro</span>
+                    </button>
+                  )}
+                </div>
+
+                {extraContactPhones.map((extraPhone, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="tel"
+                      value={extraPhone}
+                      onChange={(e) => {
+                        const next = [...extraContactPhones];
+                        next[idx] = e.target.value;
+                        setExtraContactPhones(next);
+                      }}
+                      placeholder={`Numéro supplémentaire ${idx + 1} (+241...)`}
+                      className="flex-1 text-xs font-bold bg-white border border-indigo-200 rounded-xl px-3 py-2 text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExtraContactPhones((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="p-2 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                      aria-label="Retirer ce numéro"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+
+                <div>
+                  <label className="block text-[11px] font-bold text-indigo-900 mb-1 flex items-center gap-1">
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Portail externe de candidature / contact (HTTPS, optionnel)</span>
+                  </label>
+                  <input
+                    type="url"
+                    value={applicationPortalUrl}
+                    maxLength={500}
+                    onChange={(e) => setApplicationPortalUrl(e.target.value)}
+                    placeholder="https://carrieres.votre-entreprise.com"
+                    className="w-full text-xs font-semibold bg-white border border-indigo-200 rounded-xl px-3 py-2 text-slate-900"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Bottom Actions */}
@@ -1854,8 +2096,9 @@ export const EditAdModal: React.FC<EditAdModalProps> = ({
   isOpen,
   onClose,
   ad,
+  currentUser,
   onSave,
 }) => {
   if (!isOpen || !ad) return null;
-  return <EditAdModalContent onClose={onClose} ad={ad} onSave={onSave} />;
+  return <EditAdModalContent onClose={onClose} ad={ad} currentUser={currentUser} onSave={onSave} />;
 };

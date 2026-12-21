@@ -15,6 +15,9 @@ import {
   Phone,
   Sparkles,
   AlertCircle,
+  Plus,
+  Trash2,
+  ExternalLink,
 } from 'lucide-react';
 import {
   MainCategory,
@@ -123,6 +126,11 @@ interface Step3DetailsProps {
   onContactNameChange: (val: string) => void;
   contactPhone: string;
   onContactPhoneChange: (val: string) => void;
+  isEmployerVerified?: boolean;
+  contactPhones?: string[];
+  onContactPhonesChange?: (phones: string[]) => void;
+  applicationPortalUrl?: string;
+  onApplicationPortalUrlChange?: (url: string) => void;
   isOwnerVerified: boolean;
   onAutoGenerateTitle: () => void;
   error?: string | null;
@@ -203,6 +211,11 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
   onContactNameChange,
   contactPhone,
   onContactPhoneChange,
+  isEmployerVerified = false,
+  contactPhones = [],
+  onContactPhonesChange,
+  applicationPortalUrl = '',
+  onApplicationPortalUrlChange,
   isOwnerVerified,
   onAutoGenerateTitle,
   error,
@@ -782,11 +795,19 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
 
       {/* 4. Coordonnées de l'annonceur */}
       <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <Phone className="w-4 h-4 text-emerald-600" />
-          <span className="font-bold text-xs text-slate-800 uppercase tracking-wide">
-            Coordonnées de contact
-          </span>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <Phone className="w-4 h-4 text-emerald-600" />
+            <span className="font-bold text-xs text-slate-800 uppercase tracking-wide">
+              Coordonnées de contact
+            </span>
+          </div>
+          {isEmployerVerified && (
+            <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-indigo-800 bg-indigo-100 border border-indigo-200 px-2.5 py-0.5 rounded-full">
+              <Building2 className="w-3 h-3" />
+              <span>Employeur / Entreprise Vérifié</span>
+            </span>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -815,18 +836,89 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
 
           <div>
             <label className="block text-xs font-bold text-slate-600 mb-1">
-              Téléphone / WhatsApp au Gabon *
+              {isEmployerVerified
+                ? 'Téléphone principal (Optionnel — Entreprise vérifiée)'
+                : 'Téléphone / WhatsApp au Gabon *'}
             </label>
             <input
               type="tel"
               value={contactPhone}
               maxLength={24}
               onChange={(e) => onContactPhoneChange(e.target.value)}
-              placeholder="Ex: 077 00 11 22 ou +241..."
+              placeholder={isEmployerVerified ? 'Laisser vide si non requis' : 'Ex: 077 00 11 22 ou +241...'}
               className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 min-h-[44px]"
             />
           </div>
         </div>
+
+        {isEmployerVerified && (
+          <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3.5 space-y-3">
+            <p className="text-[11px] text-indigo-950 leading-relaxed">
+              <strong>Privilège Entreprise Vérifiée :</strong> vous pouvez laisser le numéro vide, indiquer un <strong>portail externe de candidature / contact</strong>, ou ajouter jusqu'à <strong>3 numéros de téléphone</strong> pour cette annonce.
+            </p>
+
+            {onContactPhonesChange && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-indigo-900">
+                    Numéros supplémentaires (max 2 en plus du principal, soit 3 au total)
+                  </span>
+                  {contactPhones.length < (contactPhone.trim() ? 2 : 3) && (
+                    <button
+                      type="button"
+                      onClick={() => onContactPhonesChange([...contactPhones, ''])}
+                      className="text-[11px] font-extrabold text-indigo-700 hover:text-indigo-900 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Ajouter un numéro</span>
+                    </button>
+                  )}
+                </div>
+                {contactPhones.map((extraPhone, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <input
+                      type="tel"
+                      value={extraPhone}
+                      maxLength={24}
+                      onChange={(e) => {
+                        const next = [...contactPhones];
+                        next[idx] = e.target.value;
+                        onContactPhonesChange(next);
+                      }}
+                      placeholder={`Numéro supplémentaire ${idx + 1} (+241...)`}
+                      className="flex-1 bg-white border border-indigo-200 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 min-h-[40px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onContactPhonesChange(contactPhones.filter((_, i) => i !== idx))}
+                      className="p-2 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                      aria-label="Retirer ce numéro"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {onApplicationPortalUrlChange && (
+              <div>
+                <label className="block text-[11px] font-bold text-indigo-900 mb-1 flex items-center gap-1">
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Lien portail de candidature / site officiel (optionnel, HTTPS uniquement)</span>
+                </label>
+                <input
+                  type="url"
+                  value={applicationPortalUrl}
+                  maxLength={500}
+                  onChange={(e) => onApplicationPortalUrlChange(e.target.value)}
+                  placeholder="https://carrieres.votre-entreprise.com/poste"
+                  className="w-full bg-white border border-indigo-200 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-indigo-500 min-h-[42px]"
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -6,8 +6,9 @@ import {
   User,
   LogOut,
 } from 'lucide-react';
-import { MainCategory, UserProfile, isUserAdmin } from '../types';
+import { MainCategory, UserNotificationItem, UserProfile, isUserAdmin } from '../types';
 import { BizboosterLogo } from './BizboosterLogo';
+import { NotificationBell } from './NotificationBell';
 
 interface HeaderProps {
   currentTab: 'catalog' | 'user-dashboard';
@@ -20,6 +21,9 @@ interface HeaderProps {
   onLogout: () => void;
   totalActiveAdsCount: number;
   onSwitchToAdmin?: () => void;
+  notifications?: UserNotificationItem[];
+  onNotificationNavigate?: (notif: UserNotificationItem) => void;
+  onOpenNotificationsTab?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -31,6 +35,9 @@ export const Header: React.FC<HeaderProps> = ({
   onLogout,
   totalActiveAdsCount,
   onSwitchToAdmin,
+  notifications = [],
+  onNotificationNavigate,
+  onOpenNotificationsTab,
 }) => {
   return (
     <header className="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-xs">
@@ -93,6 +100,14 @@ export const Header: React.FC<HeaderProps> = ({
                 <ShieldCheck className="w-4 h-4 text-slate-950" />
                 <span className="text-[10px] font-black hidden min-[360px]:inline">Admin</span>
               </button>
+            )}
+
+            {currentUser && (
+              <NotificationBell
+                notifications={notifications}
+                onNavigate={onNotificationNavigate}
+                onOpenNotificationsTab={onOpenNotificationsTab}
+              />
             )}
 
             {currentUser ? (

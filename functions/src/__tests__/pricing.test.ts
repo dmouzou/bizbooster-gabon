@@ -4,6 +4,7 @@ import {
   findReactivationTier,
   PricingError,
   PriceContext,
+  PromotionRule,
 } from "../pricing";
 
 describe("Tarification serveur durcie (pricing.ts)", () => {
@@ -241,6 +242,166 @@ describe("Tarification serveur durcie (pricing.ts)", () => {
       const q = quoteOrder("AD_REACTIVATE", { adId: "ad_paused_2" }, ctxPaused);
       expect(q.amount).toBe(3000);
       expect(q.lines).toHaveLength(1);
+    });
+  });
+
+  // 15. Promotions automatiques (100 premiers comptes -60% frais de base) & Coupons
+  describe("Promotions automatiques et Codes Coupons", () => {
+    const welcomePromoRule: PromotionRule = {
+      id: "welcome_first_100",
+      kind: "PROMOTION",
+      name: "Offre de Bienvenue — 100 Premiers Comptes",
+      discountType: "PERCENT",
+      discountValue: 60,
+      scopes: ["AD_PUBLISH"],
+      applyToBaseOnly: true,
+      isActive: true,
+      isWelcomeFirst100: true,
+      maxUsesPerUser: 3,
+    };
+
+    it("applique -60% uniquement sur les frais de publication de base (hors photos, vidéo et boost)", () => {
+      const ctxWelcome: PriceContext = {
+        ...baseStandardCtx,
+        welcomePromoEligible: true,
+        welcomePromoRemainingAds: 3,
+        activePromotions: [welcomePromoRule],
+      };
+
+      // 30j base = 9500 ; +2 photos = 1000 ; vidéo = 2000 ; boost = 5000 -> total brut = 17500
+      // -60% sur 9500 = 5700 -> net = 11800
+      const q = quoteOrder(
+        "AD_PUBLISH",
+        {
+          adId: "ad_promo_1",
+          durationDays: 30,
+          photoCount: 5,
+          hasVideo: true,
+          withBoost: true,
+        },
+        ctxWelcome
+      );
+      expect(q.amount).toBe(11800);
+      expect(q.appliedPromo?.discountFcfa).toBe(5700);
+      expect(q.appliedPromo?.isWelcomeFirst100).toBe(true);
+      expect(q.metadata.appliedPromoId).toBe("welcome_first_100");
+    });
+
+    it("n'applique pas l'offre bienvenue si le quota de 3 annonces est épuisé ou si la promo est en pause", () => {
+      const ctxExhausted: PriceContext = {
+        ...baseStandardCtx,
+        welcomePromoEligible: true,
+        welcomePromoRemainingAds: 0,
+        activePromotions: [welcomePromoRule],
+      };
+      const q1 = quoteOrder(
+        "AD_PUBLISH",
+        { adId: "ad_promo_2", durationDays: 30, photoCount: 3 },
+        ctxExhausted
+      );
+      expect(q1.amount).toBe(9500);
+      expect(q1.appliedPromo).toBeUndefined();
+
+      const ctxPaused: PriceContext = {
+        ...baseStandardCtx,
+        welcomePromoEligible: true,
+        welcomePromoRemainingAds: 2,
+        activePromotions: [{ ...welcomePromoRule, isActive: false }],
+      };
+      const q2 = quoteOrder(
+        "AD_PUBLISH",
+        { adId: "ad_promo_3", durationDays: 30, photoCount: 3 },
+        ctxPaused
+      );
+      expect(q2.amount).toBe(9500);
+    });
+
+    it("applique un code coupon valide (fixe ou %) et choisit la meilleure remise sans cumuler", () => {
+      const couponFixe: PromotionRule = {
+        id: "coupon_gabon2000",
+        kind: "COUPON",
+        name: "Coupon Lancement",
+        code: "GABON2000",
+        discountType: "FIXED_FCFA",
+        discountValue: 2000,
+        scopes: ["AD_PUBLISH", "AD_EXTEND"],
+        applyToBaseOnly: false,
+        isActive: true,
+        maxUsesPerUser: 1,
+      };
+
+      const ctxCoupon: PriceContext = {
+        ...baseStandardCtx,
+        welcomePromoEligible: true,
+        welcomePromoRemainingAds: 2,
+        activePromotions: [welcomePromoRule],
+        requestedCoupon: couponFixe,
+      };
+
+      // Sur 30j (9500 base): -60% bienvenue = 5700 > 2000 coupon -> choisit 5700 sans cumuler
+      const qBestAuto = quoteOrder(
+        "AD_PUBLISH",
+        { adId: "ad_c_1", durationDays: 30, couponCode: "GABON2000" },
+        ctxCoupon
+      );
+      expect(qBestAuto.amount).toBe(3800);
+      expect(qBestAuto.appliedPromo?.id).toBe("welcome_first_100");
+
+      // Sur 3j (1500 base): -60% bienvenue = 900 < 1500 (plafonné du coupon 2000) -> choisit le coupon
+      const qBestCoupon = quoteOrder(
+        "AD_PUBLISH",
+        { adId: "ad_c_2", durationDays: 3, couponCode: "GABON2000" },
+        ctxCoupon
+      );
+      expect(qBestCoupon.amount).toBe(0);
+      expect(qBestCoupon.appliedPromo?.id).toBe("coupon_gabon2000");
+    });
+
+    it("rejette un coupon expiré, hors portée, ou ayant dépassé son plafond par utilisateur", () => {
+      const nowMs = Date.UTC(2026, 11, 20);
+      const expiredCoupon: PromotionRule = {
+        id: "coupon_exp",
+        kind: "COUPON",
+        name: "Expiré",
+        code: "OLD10",
+        discountType: "PERCENT",
+        discountValue: 10,
+        scopes: ["ALL"],
+        isActive: true,
+        endsAt: new Date(nowMs - 3600_000).toISOString(),
+      };
+
+      expect(() =>
+        quoteOrder(
+          "AD_PUBLISH",
+          { adId: "ad_x", durationDays: 30, couponCode: "OLD10" },
+          { ...baseStandardCtx, requestedCoupon: expiredCoupon, nowMs }
+        )
+      ).toThrowError("Ce code promo a expiré.");
+
+      const usedUpCoupon: PromotionRule = {
+        id: "coupon_used",
+        kind: "COUPON",
+        name: "Déjà utilisé",
+        code: "ONCE50",
+        discountType: "PERCENT",
+        discountValue: 50,
+        scopes: ["AD_PUBLISH"],
+        isActive: true,
+        maxUsesPerUser: 1,
+      };
+
+      expect(() =>
+        quoteOrder(
+          "AD_PUBLISH",
+          { adId: "ad_y", durationDays: 30, couponCode: "ONCE50" },
+          {
+            ...baseStandardCtx,
+            requestedCoupon: usedUpCoupon,
+            promoUsageCounts: { coupon_used: 1 },
+          }
+        )
+      ).toThrowError(/nombre maximum de fois/);
     });
   });
 });

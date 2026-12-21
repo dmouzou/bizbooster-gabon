@@ -10,6 +10,20 @@ export interface QuoteLine {
   amount: number;
 }
 
+export interface AppliedPromoSummary {
+  id: string;
+  kind: 'PROMOTION' | 'COUPON';
+  name: string;
+  code?: string;
+  discountType: 'PERCENT' | 'FIXED_FCFA';
+  discountValue: number;
+  discountFcfa: number;
+  originalAmount: number;
+  finalAmount: number;
+  applyToBaseOnly: boolean;
+  isWelcomeFirst100?: boolean;
+}
+
 export interface PreviewQuoteParams {
   productId: string;
   metadata?: Record<string, unknown>;
@@ -20,6 +34,7 @@ export interface PreviewQuoteResult {
   amount: number;
   lines: QuoteLine[];
   metadata: Record<string, unknown>;
+  appliedPromo?: AppliedPromoSummary | null;
 }
 
 export interface PaymentGatewayCapabilities {

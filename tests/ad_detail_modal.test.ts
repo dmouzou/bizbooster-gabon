@@ -3,6 +3,7 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import { AdDetailModal, isTrustedMediaUrl, FALLBACK_IMAGE } from '../src/components/AdDetailModal';
 import { formatRemainingTime } from '../src/utils/formatters';
+import { INITIAL_ADS } from '../src/data/initialAds';
 import { Ad } from '../src/types';
 
 describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
@@ -71,6 +72,9 @@ describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
     // Buckets tiers et domaines externes rejetés
     expect(isTrustedMediaUrl('https://firebasestorage.googleapis.com/v0/b/other-app.appspot.com/o/photo.jpg')).toBe(false);
     expect(isTrustedMediaUrl('https://images.unsplash.com/photo-sample')).toBe(false);
+    expect(isTrustedMediaUrl('https://images.unsplash.com/photo-sample', true)).toBe(true);
+    expect(isTrustedMediaUrl('https://images.pexels.com/photos/12345/pexels-photo-12345.jpeg', true)).toBe(true);
+    expect(isTrustedMediaUrl('https://evil.com/fake.jpg', true)).toBe(false);
     expect(isTrustedMediaUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false);
     expect(isTrustedMediaUrl('https://evil.com/fake.jpg')).toBe(false);
     expect(isTrustedMediaUrl('http://insecure.com/fake.jpg')).toBe(false);
@@ -96,14 +100,22 @@ describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
     }));
     expect(htmlMoov).toMatch(/Paiement certifié.*Moov Money/);
 
-    // 3. Annonce Coin VIP (gratuite pour l annonceur VIP)
+    // 3. Annonce éligible Coin VIP (Villa prestige) et annonce partenaire standard (non Coin VIP)
     const htmlVip = renderToString(React.createElement(AdDetailModal, {
-      ad: { ...sampleAd, paidAmount: 0, paymentMethod: undefined, isOwnerVip: true },
+      ad: { ...sampleAd, propertyType: 'Villa', price: 150000000, paidAmount: 0, paymentMethod: undefined, isOwnerVip: true },
       onClose: () => {},
       onOpenExtendModal: () => {},
     }));
     expect(htmlVip).toContain('Publication certifiée BIZBOOSTER (Coin VIP)');
     expect(htmlVip).not.toContain('Moov Money');
+
+    const htmlPartnerNonVip = renderToString(React.createElement(AdDetailModal, {
+      ad: { ...sampleAd, paidAmount: 0, paymentMethod: undefined, isOwnerVip: true },
+      onClose: () => {},
+      onOpenExtendModal: () => {},
+    }));
+    expect(htmlPartnerNonVip).toContain('Publication certifiée BIZBOOSTER (Partenaire)');
+    expect(htmlPartnerNonVip).not.toContain('Coin VIP');
 
     // 4. Annonce standard gratuite ou forfaitaire sans montant de paiement spécifique
     const htmlFree = renderToString(React.createElement(AdDetailModal, {
@@ -128,5 +140,21 @@ describe('Étape 5.2 : AdDetailModal (B-03, S-14, B-19)', () => {
     const res = formatRemainingTime(futureDate);
     expect(res.isExpired).toBe(false);
     expect(res.days).toBeGreaterThanOrEqual(5);
+  });
+
+  it('Annonces de démonstration INITIAL_ADS : 9 catégories couvertes, aucun numéro de téléphone exposé, images Unsplash autorisées uniquement pour les tests', () => {
+    const categories = new Set(INITIAL_ADS.map((a) => a.mainCategory));
+    expect(categories.size).toBe(9);
+    for (const ad of INITIAL_ADS) {
+      expect(ad.isTest).toBe(true);
+      expect(ad.contactPhone || '').toBe('');
+      expect(ad.contactPhones || []).toHaveLength(0);
+      expect(Boolean(ad.hasWhatsapp)).toBe(false);
+      expect(ad.familyContact || '').toBe('');
+      expect(ad.contactEmergency || '').toBe('');
+      for (const img of ad.images || []) {
+        expect(isTrustedMediaUrl(img, true)).toBe(true);
+      }
+    }
   });
 });

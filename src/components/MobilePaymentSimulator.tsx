@@ -356,6 +356,12 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
       setTransactionRef(canonicalRef);
       setServerAmount(initResult.amount);
       if (initResult.lines) setQuoteLines(initResult.lines);
+
+      if (initResult.status === 'SUCCESS') {
+        handleFinalSuccess(canonicalRef, initResult.amount);
+        return;
+      }
+
       if (initResult.expiresAt) {
         setExpiresAtIso(initResult.expiresAt);
         startCountdownFromExpiresAt(initResult.expiresAt);
@@ -702,7 +708,7 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
                   onChange={(e) => handlePhoneChange(e.target.value)}
                   placeholder={
                     operator === 'AIRTEL_MONEY'
-                      ? 'Ex: 074 56 78 21 ou 77 00 00 00'
+                      ? '074 00 00 00'
                       : 'Ex: 062 00 00 00 ou 66 00 00 00'
                   }
                   required

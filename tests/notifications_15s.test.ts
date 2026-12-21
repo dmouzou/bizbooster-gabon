@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { MAX_DURATION_MS } from '../src/components/InAppNotificationModal';
 
-describe('Étape 2.1 : Durée de 15 secondes des notifications In-App', () => {
+describe('Durée de 6 secondes des notifications In-App', () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -12,8 +12,8 @@ describe('Étape 2.1 : Durée de 15 secondes des notifications In-App', () => {
     vi.useRealTimers();
   });
 
-  it('définit MAX_DURATION_MS strictement à 15000 (15 secondes)', () => {
-    expect(MAX_DURATION_MS).toBe(15000);
+  it('définit MAX_DURATION_MS strictement à 6000 (6 secondes)', () => {
+    expect(MAX_DURATION_MS).toBe(6000);
   });
 
   it('ne contient aucune occurrence de 30s ou 30 secondes dans InAppNotificationModal.tsx', () => {
@@ -22,9 +22,10 @@ describe('Étape 2.1 : Durée de 15 secondes des notifications In-App', () => {
 
     expect(content).not.toMatch(/30\s*s(econdes)?/i);
     expect(content).not.toContain('30000');
+    expect(content).not.toContain('secondsLeft');
   });
 
-  it('minuterie fake timers : se déclenche à 15000 ms et se gèle au survol', () => {
+  it('minuterie fake timers : se déclenche à 6000 ms et se gèle au survol', () => {
     let dismissed = false;
     let isHovered = false;
     let remainingTimeMs = MAX_DURATION_MS;
@@ -41,20 +42,20 @@ describe('Étape 2.1 : Durée de 15 secondes des notifications In-App', () => {
       }
     }, intervalStep);
 
-    // Après 5000ms normal -> reste 10000ms, non fermé
-    vi.advanceTimersByTime(5000);
+    // Après 2000ms normal -> reste 4000ms, non fermé
+    vi.advanceTimersByTime(2000);
     expect(dismissed).toBe(false);
-    expect(remainingTimeMs).toBe(10000);
+    expect(remainingTimeMs).toBe(4000);
 
     // Survol actif -> pause pendant 20 secondes !
     isHovered = true;
     vi.advanceTimersByTime(20000);
     expect(dismissed).toBe(false);
-    expect(remainingTimeMs).toBe(10000);
+    expect(remainingTimeMs).toBe(4000);
 
-    // Fin du survol -> reprend pour les 10000ms restantes
+    // Fin du survol -> reprend pour les 4000ms restantes
     isHovered = false;
-    vi.advanceTimersByTime(9900);
+    vi.advanceTimersByTime(3900);
     expect(dismissed).toBe(false);
 
     vi.advanceTimersByTime(100);

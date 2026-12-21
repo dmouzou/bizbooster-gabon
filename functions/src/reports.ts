@@ -1,12 +1,15 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { txWriteActivityLog } from "./activityJournal";
+import { ALLOWED_CORS_ORIGINS } from "./securityHelpers";
+import { safeWriteAdminNotification } from "./notifications";
 
 const CALLABLE_OPTIONS = {
   region: process.env.FUNCTION_REGION || "us-central1",
   maxInstances: 10,
   memory: "256MiB" as const,
   timeoutSeconds: 15,
-  cors: true,
+  cors: ALLOWED_CORS_ORIGINS,
 };
 
 /**
@@ -63,6 +66,7 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
   const reportRef = db.collection("reports").doc(reportDocId);
   const adRef = db.collection("ads").doc(adId);
   const reporterUserRef = db.collection("users").doc(reporterUid);
+  let notifiedAdTitle = "Annonce";
 
   await db.runTransaction(async (tx) => {
     const [adDoc, reportDoc, reporterDoc] = await Promise.all([
@@ -89,6 +93,7 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
     ).trim();
     const nowIso = new Date().toISOString();
     const adTitle = adData.title || "Sans titre";
+    notifiedAdTitle = adTitle;
     const adOwnerPhone = adData.contactPhone || adData.phoneNumber || null;
 
     // 1. Création du rapport PENDING (F4 & S15 : téléphone issu du serveur)
@@ -110,6 +115,37 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
       reportsCount: FieldValue.increment(1),
       updatedAt: new Date().toISOString(),
     });
+
+    txWriteActivityLog(tx, db, {
+      action: "REPORT_SUBMITTED",
+      category: "REPORTS",
+      source: "SITE",
+      severity: "WARNING",
+      sensitive: false,
+      summary: `Signalement déposé sur l'annonce « ${adTitle} » (${cleanReason})`,
+      actorId: reporterUid,
+      actorName: (reporterData.name as string) || null,
+      actorRole: (reporterData.role as string) || "USER",
+      targetType: "AD",
+      targetId: adId,
+      targetLabel: adTitle,
+      reason: cleanReason,
+      metadata: {
+        reportId: reportDocId,
+        details: cleanDetails.slice(0, 300),
+      },
+    });
+  });
+
+  await safeWriteAdminNotification(db, {
+    notifId: `report_${reportDocId}`,
+    audience: "ADMIN",
+    type: "NEW_REPORT",
+    severity: "WARNING",
+    title: `Nouveau signalement : ${notifiedAdTitle.slice(0, 60)}`,
+    message: `Motif : ${cleanReason}. Consultez l'onglet Signalements & Fraude.`,
+    targetType: "REPORT",
+    targetId: reportDocId,
   });
 
   return { success: true, reportId: reportDocId };

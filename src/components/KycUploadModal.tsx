@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   ShieldCheck,
@@ -9,12 +9,12 @@ import {
   Loader2,
   CreditCard,
 } from 'lucide-react';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { doc, updateDoc } from 'firebase/firestore';
-import { storage, db } from '../services/firebase';
+import { db } from '../services/firebase';
 import { UserProfile } from '../types';
 import { compressImageForUpload } from '../utils/imageCompressor';
 import { withGlobalLoading } from '../utils/loadingManager';
+import { uploadPrivateDocument, resolveSignedDocumentUrl } from '../utils/privateDocs';
 
 interface KycUploadModalProps {
   isOpen: boolean;
@@ -38,9 +38,32 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
     currentUser.idDocumentType || 'CNI'
   );
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(
-    currentUser.idDocumentUrl || null
-  );
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [loadingExistingPreview, setLoadingExistingPreview] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const raw = currentUser.idDocumentUrl;
+    if (!raw || selectedFile) return;
+    if (raw.startsWith('data:') || raw.startsWith('blob:')) {
+      setPreviewUrl(raw);
+      return;
+    }
+    setLoadingExistingPreview(true);
+    resolveSignedDocumentUrl({ pathOrUrl: raw, folder: 'kyc' })
+      .then((signed) => {
+        if (active) setPreviewUrl(signed);
+      })
+      .catch(() => {
+        if (active) setPreviewUrl(null);
+      })
+      .finally(() => {
+        if (active) setLoadingExistingPreview(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser.idDocumentUrl, selectedFile]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -101,17 +124,12 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
               : mimeType === 'image/pdf'
               ? 'pdf'
               : 'jpg';
-          const randomId =
-            typeof crypto !== 'undefined' && crypto.randomUUID
-              ? crypto.randomUUID()
-              : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-          const storagePath = `kyc/${currentUser.id}/${randomId}.${ext}`;
-          const storageRef = ref(storage, storagePath);
-          await uploadBytes(storageRef, blob, {
-            contentType: mimeType,
-            cacheControl: 'private, max-age=3600',
-          });
-          finalUrl = await getDownloadURL(storageRef);
+          finalUrl = await uploadPrivateDocument(
+            blob,
+            'kyc',
+            currentUser.id,
+            `kyc_document.${ext}`
+          );
         }
 
         const nowIso = new Date().toISOString();
@@ -245,7 +263,12 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
               2. Photo de la pièce (en cours de validité)
             </label>
 
-            {previewUrl ? (
+            {loadingExistingPreview ? (
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-6 flex items-center justify-center gap-2 text-xs text-slate-500">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                <span>Chargement sécurisé du document...</span>
+              </div>
+            ) : previewUrl ? (
               <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-50 p-2">
                 <img
                   src={previewUrl}
@@ -256,7 +279,7 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
                   Changer la photo
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png,image/webp"
                     onChange={handleFileChange}
                     className="hidden"
                   />
@@ -269,11 +292,11 @@ const KycUploadModalContent: React.FC<KycUploadModalProps> = ({
                   Téléverser une photo lisible de votre pièce
                 </span>
                 <span className="text-[11px] text-slate-500 mt-0.5">
-                  Format image (JPG, PNG) • Maximum 10 Mo
+                  Format image (JPG, PNG, WEBP) • Maximum 10 Mo
                 </span>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   onChange={handleFileChange}
                   className="hidden"
                 />

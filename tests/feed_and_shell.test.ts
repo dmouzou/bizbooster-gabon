@@ -11,7 +11,7 @@ import { Ad } from '../src/types';
 
 describe('Phase 3 : Shell & Feed Components', () => {
   const sampleAd: Ad = {
-    id: 'ad-test-feed-1',
+    id: 'ad-live-feed-1',
     title: 'Superbe Villa 4 chambres à louer - Sablière',
     description: 'Une description longue qui ne doit plus apparaître sur la carte du flux selon la spécification 5.2.',
     mainCategory: 'IMMOBILIER',

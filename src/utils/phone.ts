@@ -31,7 +31,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Gabon',
     flag: '🇬🇦',
     dialCode: '+241',
-    placeholder: '074 56 78 21 ou 062 00 00 00',
+    placeholder: 'Ex: 074 00 00 00 ou 062 00 00 00',
     digitsLength: 8,
     label: 'Gabon (+241)',
   },
@@ -40,7 +40,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Cameroun',
     flag: '🇨🇲',
     dialCode: '+237',
-    placeholder: '670 12 34 56 ou 690 12 34 56',
+    placeholder: 'Ex: 670 12 34 56 ou 690 12 34 56',
     digitsLength: 9,
     label: 'Cameroun (+237)',
   },
@@ -49,7 +49,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Sénégal',
     flag: '🇸🇳',
     dialCode: '+221',
-    placeholder: '77 123 45 67 ou 76 123 45 67',
+    placeholder: 'Ex: 77 123 45 67 ou 76 123 45 67',
     digitsLength: 9,
     label: 'Sénégal (+221)',
   },
@@ -58,7 +58,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Mali',
     flag: '🇲🇱',
     dialCode: '+223',
-    placeholder: '70 12 34 56 ou 65 12 34 56',
+    placeholder: 'Ex: 70 12 34 56 ou 65 12 34 56',
     digitsLength: 8,
     label: 'Mali (+223)',
   },
@@ -67,7 +67,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Togo',
     flag: '🇹🇬',
     dialCode: '+228',
-    placeholder: '90 12 34 56 ou 96 12 34 56',
+    placeholder: 'Ex: 90 12 34 56 ou 96 12 34 56',
     digitsLength: 8,
     label: 'Togo (+228)',
   },
@@ -76,7 +76,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Ghana',
     flag: '🇬🇭',
     dialCode: '+233',
-    placeholder: '024 123 4567 ou 050 123 4567',
+    placeholder: 'Ex: 024 123 4567 ou 050 123 4567',
     digitsLength: 9,
     label: 'Ghana (+233)',
   },
@@ -85,11 +85,30 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Inde',
     flag: '🇮🇳',
     dialCode: '+91',
-    placeholder: '98765 43210',
+    placeholder: 'Ex: 98765 43210',
     digitsLength: 10,
     label: 'Inde (+91)',
   },
 };
+
+export const DEFAULT_ALLOWED_AUTH_COUNTRIES: SupportedCountry[] = ['GA'];
+
+/**
+ * Normalise la liste des pays visibles pour l'authentification (défaut strict : Gabon uniquement).
+ */
+export function sanitizeAllowedAuthCountries(raw: unknown): SupportedCountry[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_ALLOWED_AUTH_COUNTRIES];
+  const validCodes = new Set<string>(Object.keys(COUNTRIES));
+  const cleaned: SupportedCountry[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const upper = item.trim().toUpperCase();
+    if (validCodes.has(upper) && !cleaned.includes(upper as SupportedCountry)) {
+      cleaned.push(upper as SupportedCountry);
+    }
+  }
+  return cleaned.length > 0 ? cleaned : [...DEFAULT_ALLOWED_AUTH_COUNTRIES];
+}
 
 /**
  * Normalise un numéro gabonais brut pour extraire les 8 chiffres significatifs.

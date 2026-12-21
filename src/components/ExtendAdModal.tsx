@@ -4,6 +4,7 @@ import { Ad, PaymentOperator, UserProfile } from '../types';
 import { formatFCFA, formatRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { MobilePaymentSimulator } from './MobilePaymentSimulator';
+import { CouponCodeBox } from './CouponCodeBox';
 import { previewQuote, PreviewQuoteResult } from '../services/payment';
 
 interface ExtendAdModalProps {
@@ -37,9 +38,14 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
   // ID card is optional trust badge, no longer required for transactions or extensions
   const isAllowedToPay = true;
 
-  const isBusinessSubscriber = currentUser?.subscriptionTier === 'BUSINESS';
-  const isEliteSubscriber = currentUser?.subscriptionTier === 'ELITE';
-  const isProSubscriber = currentUser?.subscriptionTier === 'PRO';
+  const hasActiveSubscription = Boolean(
+    currentUser?.subscriptionTier &&
+    currentUser.subscriptionTier !== 'STANDARD' &&
+    (!currentUser.subscriptionExpiresAt || new Date(currentUser.subscriptionExpiresAt).getTime() > Date.now())
+  );
+  const isBusinessSubscriber = hasActiveSubscription && currentUser?.subscriptionTier === 'BUSINESS';
+  const isEliteSubscriber = hasActiveSubscription && currentUser?.subscriptionTier === 'ELITE';
+  const isProSubscriber = hasActiveSubscription && currentUser?.subscriptionTier === 'PRO';
 
   const isFreeExtension = isVip || isBusinessSubscriber;
   const discountPercent = isFreeExtension ? 100 : isEliteSubscriber ? 50 : isProSubscriber ? 25 : 0;
@@ -73,6 +79,8 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [isExtendingVip, setIsExtendingVip] = useState(false);
+  const [couponCode, setCouponCode] = useState('');
+  const [couponError, setCouponError] = useState<string | null>(null);
 
   useEffect(() => {
     const valid = extensions.find((ext) => ext.days <= maxExtendableDays);
@@ -86,17 +94,25 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
     let cancelled = false;
     const fetchQuote = async () => {
       setQuoteLoading(true);
+      setCouponError(null);
+      const baseMeta = { adId: ad.id, days: selectedExtension.days };
       try {
         const q = await previewQuote({
           productId: 'AD_EXTEND',
-          metadata: {
-            adId: ad.id,
-            days: selectedExtension.days,
-          },
+          metadata: couponCode ? { ...baseMeta, couponCode } : baseMeta,
         });
         if (!cancelled) setServerQuote(q);
-      } catch (e) {
-        console.warn('Erreur devis serveur prolongation:', e);
+      } catch (e: any) {
+        if (cancelled) return;
+        if (couponCode) {
+          setCouponError(e?.message || 'Code promo invalide.');
+          try {
+            const fallback = await previewQuote({ productId: 'AD_EXTEND', metadata: baseMeta });
+            if (!cancelled) setServerQuote(fallback);
+          } catch {}
+        } else {
+          console.warn('Erreur devis serveur prolongation:', e);
+        }
       } finally {
         if (!cancelled) setQuoteLoading(false);
       }
@@ -105,7 +121,7 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
     return () => {
       cancelled = true;
     };
-  }, [ad.id, selectedExtension.days]);
+  }, [ad.id, selectedExtension.days, couponCode]);
 
   const { isExpired, label: remainingLabel } = formatRemainingTime(ad.expiresAt);
 
@@ -125,7 +141,7 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
       await onExtendSuccess(ad.id, selectedExtension.days, {
         operator: 'AIRTEL_MONEY',
         transactionRef: isVip
-          ? `VIP-EXT-${Date.now().toString(36).toUpperCase()}`
+          ? `BZB-EXEMPT-EXT-${Date.now().toString(36).toUpperCase()}`
           : `BIZ-EXT-${Date.now().toString(36).toUpperCase()}`,
         isFreeVip: true,
       });
@@ -298,6 +314,21 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
               </div>
             )}
 
+            {/* Coupon / Promo code */}
+            {!isAtMaxLimit && !isFreeExtension && (
+              <CouponCodeBox
+                appliedCode={couponCode}
+                onApplyCode={(c) => setCouponCode(c)}
+                onClearCode={() => {
+                  setCouponCode('');
+                  setCouponError(null);
+                }}
+                appliedPromo={serverQuote?.appliedPromo}
+                loading={quoteLoading}
+                error={couponError}
+              />
+            )}
+
             {/* Billing breakdown */}
             {!isAtMaxLimit && (
               <div className={`${isFreeExtension ? 'bg-slate-900' : 'bg-emerald-950'} text-white rounded-2xl p-4 border ${isFreeExtension ? 'border-amber-400/40' : 'border-emerald-800'}`}>
@@ -383,6 +414,7 @@ const ExtendAdModalContent: React.FC<Omit<ExtendAdModalProps, 'ad'> & { ad: Ad }
               metadata={{
                 adId: ad.id,
                 days: selectedExtension.days,
+                ...(couponCode && !couponError ? { couponCode } : {}),
               }}
               amount={serverQuote?.amount ?? getExtensionPrice(selectedExtension.price)}
               itemDescription={`Prolongation +${selectedExtension.days} jours - ${ad.title}`}

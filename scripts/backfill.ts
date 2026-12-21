@@ -122,7 +122,7 @@ export async function runBackfill(isCommit = false) {
 
     if (userProfile) {
       targetTier = computeEffectiveUserTier(userProfile, now);
-      targetIsVip = !!(userProfile.isVip || userProfile.isExempt || userProfile.exemptFromPaymentAndKyc);
+      targetIsVip = !!(userProfile.isExempt || userProfile.exemptFromPaymentAndKyc);
       targetIsVerified = targetIsVip || userProfile.idVerificationStatus === 'VERIFIED';
     }
 
@@ -181,7 +181,7 @@ export async function runBackfill(isCommit = false) {
       price: adData.price,
       priceUnit: adData.priceUnit,
       transactionType: adData.transactionType,
-      propertyData: adData.propertyData,
+      propertyType: adData.propertyType,
       vehicleData: adData.vehicleData,
     });
     if (!!adData.isVipCorner !== shouldBeVipCorner) {

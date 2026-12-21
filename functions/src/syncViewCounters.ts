@@ -15,11 +15,30 @@ export async function syncAdViewCounters(
     return {checked: 0, updated: 0};
   }
 
-  const counterEntries: Array<{adId: string; views: number}> = [];
+  const counterEntries: Array<{
+    adId: string;
+    views: number;
+    whatsappClicks: number;
+    phoneClicks: number;
+    portalClicks: number;
+    needsSync?: boolean;
+  }> = [];
   for (const counterDoc of countersSnap.docs) {
-    const rawViews = counterDoc.data()?.views;
-    if (typeof rawViews === "number" && Number.isFinite(rawViews) && rawViews >= 0) {
-      counterEntries.push({adId: counterDoc.id, views: rawViews});
+    const data = counterDoc.data() || {};
+    const rawViews = data.views;
+    const views = typeof rawViews === "number" && Number.isFinite(rawViews) && rawViews >= 0 ? rawViews : -1;
+    const whatsappClicks = typeof data.whatsappClicks === "number" && data.whatsappClicks >= 0 ? data.whatsappClicks : 0;
+    const phoneClicks = typeof data.phoneClicks === "number" && data.phoneClicks >= 0 ? data.phoneClicks : 0;
+    const portalClicks = typeof data.portalClicks === "number" && data.portalClicks >= 0 ? data.portalClicks : 0;
+    if (views >= 0 || whatsappClicks > 0 || phoneClicks > 0 || portalClicks > 0) {
+      counterEntries.push({
+        adId: counterDoc.id,
+        views: Math.max(0, views),
+        whatsappClicks,
+        phoneClicks,
+        portalClicks,
+        needsSync: data.needsSync === true,
+      });
     }
   }
 
@@ -27,7 +46,12 @@ export async function syncAdViewCounters(
     return {checked: 0, updated: 0};
   }
 
-  const pendingUpdates: Array<{ref: FirebaseFirestore.DocumentReference; views: number}> = [];
+  const pendingUpdates: Array<{
+    ref: FirebaseFirestore.DocumentReference;
+    counterRef: FirebaseFirestore.DocumentReference;
+    payload: Record<string, number>;
+    clearNeedsSync: boolean;
+  }> = [];
 
   for (let i = 0; i < counterEntries.length; i += GET_ALL_CHUNK_SIZE) {
     const chunk = counterEntries.slice(i, i + GET_ALL_CHUNK_SIZE);
@@ -37,28 +61,53 @@ export async function syncAdViewCounters(
     for (let j = 0; j < adSnaps.length; j++) {
       const adSnap = adSnaps[j];
       if (!adSnap.exists) continue;
-      const counterViews = chunk[j].views;
-      const existingViews = adSnap.data()?.viewsCount;
-      const currentViews = typeof existingViews === "number" ? existingViews : 0;
+      const entry = chunk[j];
+      const existing = adSnap.data() || {};
+      const payload: Record<string, number> = {};
 
-      if (counterViews > currentViews) {
-        pendingUpdates.push({ref: adSnap.ref, views: counterViews});
+      if (entry.views > (typeof existing.viewsCount === "number" ? existing.viewsCount : 0)) {
+        payload.viewsCount = entry.views;
+      }
+      if (entry.whatsappClicks > (typeof existing.whatsappClicks === "number" ? existing.whatsappClicks : 0)) {
+        payload.whatsappClicks = entry.whatsappClicks;
+      }
+      if (entry.phoneClicks > (typeof existing.phoneClicks === "number" ? existing.phoneClicks : 0)) {
+        payload.phoneClicks = entry.phoneClicks;
+      }
+      if (entry.portalClicks > (typeof existing.portalClicks === "number" ? existing.portalClicks : 0)) {
+        payload.portalClicks = entry.portalClicks;
+      }
+
+      if (Object.keys(payload).length > 0 || entry.needsSync) {
+        pendingUpdates.push({
+          ref: adSnap.ref,
+          counterRef: db.collection("ad_counters").doc(entry.adId),
+          payload,
+          clearNeedsSync: Boolean(entry.needsSync),
+        });
       }
     }
   }
 
+  let updatedCount = 0;
   for (let i = 0; i < pendingUpdates.length; i += BATCH_WRITE_LIMIT) {
     const batch = db.batch();
     const slice = pendingUpdates.slice(i, i + BATCH_WRITE_LIMIT);
     for (const item of slice) {
-      batch.update(item.ref, {viewsCount: item.views});
+      if (Object.keys(item.payload).length > 0) {
+        batch.update(item.ref, item.payload);
+        updatedCount++;
+      }
+      if (item.clearNeedsSync) {
+        batch.update(item.counterRef, {needsSync: false});
+      }
     }
     await batch.commit();
   }
 
   return {
     checked: counterEntries.length,
-    updated: pendingUpdates.length,
+    updated: updatedCount,
   };
 }
 

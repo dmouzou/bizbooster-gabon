@@ -1,6 +1,6 @@
 import { Ad } from '../types';
 
-export const INITIAL_ADS: Ad[] = [
+const RAW_INITIAL_ADS: Ad[] = [
   // 1. IMMOBILIER - LOCATION
   {
     id: 'ad-immo-1',
@@ -190,7 +190,7 @@ export const INITIAL_ADS: Ad[] = [
     priceUnit: 'jour',
     description: 'Pelleteuse Caterpillar 320D en excellent état de marche avec chauffeur opérateur qualifié. Idéal terrassement, déforestage ou travaux miniers vers Moanda/Franceville.',
     images: [
-      'https://images.unsplash.com/photo-1578632767115-351597cf2477?auto=format&fit=crop&w=1000&q=80'
+      '/illustrations/cat-320d-excavator.jpg'
     ],
     contactPhone: '+241 74 99 22 15',
     hasWhatsapp: true,
@@ -403,7 +403,7 @@ export const INITIAL_ADS: Ad[] = [
     status: 'ACTIVE',
     paidAmount: 16000,
     paymentMethod: 'AIRTEL_MONEY',
-    transactionRef: 'AM-VIP-994821',
+    transactionRef: 'AM-PRT-994821',
     viewsCount: 520,
     isOwnerVerified: true
   },
@@ -440,7 +440,7 @@ export const INITIAL_ADS: Ad[] = [
     status: 'ACTIVE',
     paidAmount: 16000,
     paymentMethod: 'MOOV_MONEY',
-    transactionRef: 'MM-VIP-338210',
+    transactionRef: 'MM-PRT-338210',
     viewsCount: 680,
     isOwnerVerified: true
   },
@@ -477,7 +477,7 @@ export const INITIAL_ADS: Ad[] = [
     status: 'ACTIVE',
     paidAmount: 9500,
     paymentMethod: 'AIRTEL_MONEY',
-    transactionRef: 'AM-VIP-773120',
+    transactionRef: 'AM-PRT-773120',
     viewsCount: 310,
     isOwnerVerified: true
   },
@@ -611,5 +611,303 @@ export const INITIAL_ADS: Ad[] = [
     transactionRef: 'MM-EMP-991204',
     viewsCount: 512,
     isOwnerVerified: true
+  },
+  // 18. ÉVÉNEMENTS - GALA / CONCERT
+  {
+    id: 'ad-event-1',
+    isTest: true,
+    title: 'Grande Soirée Gala & Concert Live à Libreville',
+    mainCategory: 'EVENEMENTS',
+    transactionType: 'VENTE',
+    eventData: {
+      eventType: 'Concert & Spectacle',
+      eventDate: new Date(Date.now() + 21 * 86400000).toISOString().slice(0, 10),
+      eventTime: '20:00',
+      venue: 'Palais des Sports, Libreville',
+      organizer: 'Gabon Events Demo',
+      dressCode: 'Tenue de soirée'
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Petit-Paris'
+    },
+    price: 15000,
+    priceUnit: 'total',
+    description: 'Soirée musicale exceptionnelle réunissant des artistes locaux et invités spéciaux. Espace VIP, buffet et sécurité assurée (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1492684223066-81342ee5ff30?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Gabon Events Demo',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 3 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 164,
+    isOwnerVerified: true
+  },
+  // 19. ÉVÉNEMENTS - CONFÉRENCE / SALON
+  {
+    id: 'ad-event-2',
+    isTest: true,
+    title: 'Salon de l’Entrepreneuriat & Digital au Gabon',
+    mainCategory: 'EVENEMENTS',
+    transactionType: 'VENTE',
+    eventData: {
+      eventType: 'Conférence & Séminaire',
+      eventDate: new Date(Date.now() + 35 * 86400000).toISOString().slice(0, 10),
+      eventTime: '09:00',
+      venue: 'Radisson Blu, Okala',
+      organizer: 'Ogooué Tech Forum (Démo)'
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Akanda',
+      neighborhood: 'Okala'
+    },
+    price: 0,
+    priceUnit: 'total',
+    description: 'Entrée gratuite sur inscription. Ateliers pratiques sur le e-commerce, les paiements mobiles et la croissance des PME gabonaises (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1540575467063-178a50c2df87?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Ogooué Tech Forum (Démo)',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 8 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 218
+  },
+  // 20. IMMOBILIER - APPARTEMENT MODERNE
+  {
+    id: 'ad-immo-3',
+    isTest: true,
+    title: 'Appartement T3 moderne meublé avec balcon vue mer',
+    mainCategory: 'IMMOBILIER',
+    transactionType: 'LOCATION',
+    propertyType: 'Appartement',
+    location: {
+      province: 'Ogooué-Maritime',
+      city: 'Port-Gentil',
+      neighborhood: 'Bord de Mer'
+    },
+    price: 650000,
+    priceUnit: 'mois',
+    description: 'Grand appartement 2 chambres, 2 salles d’eau, cuisine équipée, groupe électrogène et parking sécurisé à Port-Gentil (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Résidence Océan Démo',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 12 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 142
+  },
+  // 21. MATÉRIEL ROULANT - MOTO
+  {
+    id: 'ad-moto-1',
+    isTest: true,
+    title: 'Moto Yamaha NMAX 155cc comme neuve',
+    mainCategory: 'MATERIEL_ROULANT',
+    transactionType: 'VENTE',
+    vehicleData: {
+      category: 'Motos',
+      brand: 'YAMAHA',
+      model: 'NMAX 155'
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Louis'
+    },
+    price: 1850000,
+    priceUnit: 'total',
+    description: 'Scooter urbain très économique, faible kilométrage, papiers en règle et entretien effectué en concession (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1558981403-c5f9899a28bc?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Garage Démo Louis',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 18 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 97
+  },
+  // 22. BRIC-À-BRAC - INFORMATIQUE
+  {
+    id: 'ad-bric-3',
+    isTest: true,
+    title: 'MacBook Air M2 13 pouces 256 Go — État neuf',
+    mainCategory: 'BRIC_A_BRAC',
+    transactionType: 'VENTE',
+    bricCategory: 'Informatique & Bureautique',
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Glass'
+    },
+    price: 680000,
+    priceUnit: 'total',
+    description: 'Ordinateur portable très peu utilisé, batterie à 99%, chargeur d’origine inclus (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Tech Store Démo',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 26 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 274
+  },
+  // 23. EMPLOI - MÉTIERS DU BÂTIMENT
+  {
+    id: 'ad-emp-2',
+    isTest: true,
+    title: 'Électricien bâtiment expérimenté disponible pour chantiers',
+    mainCategory: 'EMPLOI',
+    transactionType: 'CHERCHE_EMPLOI',
+    domesticJobType: 'Électriciens',
+    location: {
+      province: 'Haut-Ogooué',
+      city: 'Franceville',
+      neighborhood: 'Potos'
+    },
+    price: 0,
+    priceUnit: 'mois',
+    description: 'Installation électrique complète, tableaux modulaires, climatisation et dépannage rapide pour maisons et locaux (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1621905251189-08b45d6a269e?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Artisan Démo Haut-Ogooué',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 32 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 83
+  },
+  // 24. COURS À DOMICILE - ANGLAIS
+  {
+    id: 'ad-cours-2',
+    isTest: true,
+    title: 'Professeur d’Anglais & Préparation Bac à domicile',
+    mainCategory: 'COURS_A_DOMICILE',
+    transactionType: 'LOCATION',
+    tutoringData: {
+      kind: 'OFFRE',
+      subject: 'Anglais',
+      level: 'Lycée'
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Batterie IV'
+    },
+    price: 10000,
+    priceUnit: 'heure',
+    description: 'Cours particuliers d’anglais écrit et oral pour collégiens, lycéens et professionnels souhaitant progresser rapidement (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1524178232363-1fb2b075b655?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Enseignant Démo',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 40 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 112
+  },
+  // 25. AUTRES EMPLOIS - COMPTABILITÉ
+  {
+    id: 'ad-emploi-offre-2',
+    isTest: true,
+    title: 'Comptable Confirmé(e) OHADA — CDI Libreville',
+    mainCategory: 'AUTRES_EMPLOIS',
+    transactionType: 'EMPLOYER',
+    autresEmploisData: {
+      subCategory: "Offre d'emploi",
+      profession: 'Comptable OHADA',
+      experienceYears: '3 à 5 ans',
+      contractType: 'CDI'
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Centre-Ville'
+    },
+    price: 600000,
+    priceUnit: 'mois',
+    description: 'Cabinet d’expertise comptable recrute un(e) comptable maîtrisant le référentiel SYSCOHADA révisé, déclarations fiscales et sociales (annonce de démonstration).',
+    images: [
+      'https://images.unsplash.com/photo-1554224155-6726b3ff858f?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Cabinet Demo Finance',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 48 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 196,
+    isOwnerVerified: true,
+    isEmployerVerified: true
+  },
+  // 26. AVIS DE RECHERCHE - OBJET PERDU
+  {
+    id: 'ad-avis-2',
+    isTest: true,
+    title: 'Sac à dos noir égaré près du Rond-Point de la Démocratie',
+    mainCategory: 'AVIS_DE_RECHERCHE',
+    transactionType: 'VENTE',
+    avisRechercheData: {
+      category: 'Objet ou bien égaré',
+      targetName: 'Sac à dos noir',
+      lastSeenLocation: 'Rond-Point de la Démocratie, Libreville',
+      lastSeenDate: new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10),
+      contactEmergency: ''
+    },
+    location: {
+      province: 'Estuaire',
+      city: 'Libreville',
+      neighborhood: 'Démocratie'
+    },
+    price: 0,
+    priceUnit: 'total',
+    description: 'Annonce de démonstration : sac à dos noir contenant des cahiers universitaires et un chargeur.',
+    images: [
+      'https://images.unsplash.com/photo-1553062407-98eeb64c6a62?auto=format&fit=crop&w=1000&q=80'
+    ],
+    contactPhone: '',
+    hasWhatsapp: false,
+    contactName: 'Annonce de démonstration',
+    durationDays: 365,
+    publishedAt: new Date(Date.now() - 52 * 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+    status: 'ACTIVE',
+    viewsCount: 64
   }
 ];
+
+// Garantir qu'aucune annonce de démonstration n'expose de numéro de téléphone réel
+export const INITIAL_ADS: Ad[] = RAW_INITIAL_ADS.map((ad) => ({
+  ...ad,
+  isTest: true,
+  contactPhone: '',
+  contactPhones: [],
+  hasWhatsapp: false,
+  necrologieData: ad.necrologieData ? { ...ad.necrologieData, familyContact: '' } : undefined,
+  avisRechercheData: ad.avisRechercheData ? { ...ad.avisRechercheData, contactEmergency: '' } : undefined,
+}));

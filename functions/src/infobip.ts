@@ -4,6 +4,15 @@ import {defineSecret} from "firebase-functions/params";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getAuth} from "firebase-admin/auth";
 import {assertSuperAdmin, AIRTEL_PREFIXES, MOOV_PREFIXES} from "./adminAuth";
+import {safeWriteActivityLog} from "./activityJournal";
+import {
+  ALLOWED_CORS_ORIGINS,
+  verifyDynamicAppCheckIfEnabled,
+  extractClientIp,
+  enforceIpAndGlobalRateLimit,
+  getPublicSecurityConfig,
+  sanitizeAllowedAuthCountries,
+} from "./securityHelpers";
 
 // Secrets Infobip pour Google Secret Manager (server-only, jamais exposés au client)
 export const infobipBaseUrl = defineSecret("INFOBIP_BASE_URL");
@@ -75,6 +84,12 @@ export function normalizeInfobipBaseUrl(raw?: string | null): string {
     return "";
   }
   if (parsed.protocol !== "https:") {
+    return "";
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isOfficialInfobipHost =
+    host === "api.infobip.com" || host.endsWith(".api.infobip.com");
+  if (!isOfficialInfobipHost) {
     return "";
   }
   return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
@@ -558,7 +573,9 @@ async function enforceRateLimitAndBlocklist(
 
 async function incrementScalabilitySmsCounter(db: FirebaseFirestore.Firestore): Promise<void> {
   try {
-    const today = new Date().toISOString().split("T")[0];
+    const today = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Libreville",
+    }).format(new Date());
     const metricRef = db.doc("system_counters/scalability_metrics");
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(metricRef);
@@ -621,7 +638,7 @@ function buildNotSentDiagnosticMessage(
 
 export const getInfobipAdminConfig = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
@@ -653,7 +670,7 @@ export const getInfobipAdminConfig = onCall(
 
 export const saveInfobipAdminConfig = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
@@ -737,6 +754,28 @@ export const saveInfobipAdminConfig = onCall(
       isLive: updates.isLive,
     });
 
+    await safeWriteActivityLog(db, {
+      action: "INFOBIP_CONFIG_UPDATED",
+      category: "SYSTEM",
+      source: "ADMIN_PANEL",
+      severity: "CRITICAL",
+      sensitive: true,
+      summary: `Configuration SMS OTP Infobip mise à jour (isLive=${String(updates.isLive)})`,
+      actorId: uid,
+      actorEmail: request.auth?.token?.email ? String(request.auth.token.email) : null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "CONFIG",
+      targetId: "infobip",
+      targetLabel: "Infobip SMS 2FA",
+      metadata: {
+        isLive: updates.isLive,
+        hasBaseUrl: Boolean(updates.baseUrl || currentCfg.baseUrl),
+        hasApiKey: Boolean(updates.apiKey || currentCfg.apiKey),
+        hasApplicationId: Boolean(updates.applicationId || currentCfg.applicationId),
+        hasMessageId: Boolean(updates.messageId || currentCfg.messageId),
+      },
+    });
+
     return {
       success: true,
       message: "Configuration Infobip 2FA enregistrée avec succès.",
@@ -750,7 +789,7 @@ export const saveInfobipAdminConfig = onCall(
  */
 export const setupInfobip2faResources = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
@@ -838,6 +877,22 @@ export const setupInfobip2faResources = onCall(
       pinLength: resolvedPinLength,
     });
 
+    await safeWriteActivityLog(db, {
+      action: "INFOBIP_2FA_RESOURCES_CREATED",
+      category: "SYSTEM",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: true,
+      summary: `Application 2FA et modèle SMS Infobip créés (code à ${resolvedPinLength} chiffres)`,
+      actorId: uid,
+      actorEmail: request.auth?.token?.email ? String(request.auth.token.email) : null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "CONFIG",
+      targetId: "infobip_2fa",
+      targetLabel: "Infobip 2FA",
+      metadata: {pinLength: resolvedPinLength},
+    });
+
     return {
       success: true,
       applicationId,
@@ -853,7 +908,7 @@ export const setupInfobip2faResources = onCall(
  */
 export const testInfobipOtpSend = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
@@ -948,10 +1003,13 @@ export const testInfobipOtpSend = onCall(
 
 export const sendInfobipOtp = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
+    const db = getFirestore();
+    await verifyDynamicAppCheckIfEnabled(request, db);
+
     const {phoneNumber, country = "GA", mode = "REGISTER", channel} = (request.data || {}) as {
       phoneNumber?: string;
       country?: string;
@@ -991,6 +1049,15 @@ export const sendInfobipOtp = onCall(
       );
     }
 
+    const secCfg = await getPublicSecurityConfig(db);
+    const allowedCountries = sanitizeAllowedAuthCountries(secCfg.allowedAuthCountries);
+    if (!allowedCountries.includes(resolvedCountry)) {
+      throw new HttpsError(
+        "failed-precondition",
+        `L'authentification par SMS pour ${countryInfo.name} (${countryInfo.dialCode}) n'est pas activée actuellement.`
+      );
+    }
+
     const cfg = await getInfobipConfig();
     if (cfg.isLive === false) {
       throw new HttpsError(
@@ -1006,7 +1073,15 @@ export const sendInfobipOtp = onCall(
       );
     }
 
-    const db = getFirestore();
+    await enforceIpAndGlobalRateLimit({
+      db,
+      bucket: "infobip_send",
+      rawIp: extractClientIp(request.rawRequest),
+      windowMs: RATE_WINDOW_MS,
+      maxPerIp: 8,
+      maxGlobal: 120,
+      errorMessage: "Trop de demandes de code SMS depuis votre connexion. Patientez 15 minutes.",
+    });
     await enforceRateLimitAndBlocklist(db, resolvedCountry, rawDigits);
 
     const sendReq = buildInfobipSendPinRequest(cfg, e164);
@@ -1079,10 +1154,13 @@ export const sendInfobipOtp = onCall(
 
 export const resendInfobipOtp = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
+    const db = getFirestore();
+    await verifyDynamicAppCheckIfEnabled(request, db);
+
     const {challengeId} = (request.data || {}) as {challengeId?: string};
     const cleanChallengeId = (challengeId || "").trim();
     if (!cleanChallengeId || cleanChallengeId.length < 16) {
@@ -1097,7 +1175,6 @@ export const resendInfobipOtp = onCall(
       );
     }
 
-    const db = getFirestore();
     const challengeRef = db.collection("phone_otp_challenges").doc(cleanChallengeId);
     const snap = await challengeRef.get();
 
@@ -1135,6 +1212,15 @@ export const resendInfobipOtp = onCall(
 
     const country = (challenge.country || "GA") as SupportedCountry;
     const rawDigits = String(challenge.rawDigits || "");
+    await enforceIpAndGlobalRateLimit({
+      db,
+      bucket: "infobip_resend",
+      rawIp: extractClientIp(request.rawRequest),
+      windowMs: RATE_WINDOW_MS,
+      maxPerIp: 12,
+      maxGlobal: 120,
+      errorMessage: "Trop de renvois SMS depuis votre connexion. Patientez quelques minutes.",
+    });
     await enforceRateLimitAndBlocklist(db, country, rawDigits);
 
     const providerPinId = String(challenge.providerPinId || "").trim();
@@ -1183,7 +1269,7 @@ export const resendInfobipOtp = onCall(
 
 export const verifyInfobipOtp = onCall(
   {
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
@@ -1356,14 +1442,26 @@ export const verifyInfobipOtp = onCall(
       phoneCandidates.push(`+2410${rawDigits}`);
     }
 
-    const userDocByPhone = await db
-      .collection("users")
-      .where("contactPhone", "in", phoneCandidates)
-      .limit(1)
-      .get();
+    const [userDocByContactPhone, userDocByPhoneNumber] = await Promise.all([
+      db.collection("users").where("contactPhone", "in", phoneCandidates).limit(1).get(),
+      db.collection("users").where("phoneNumber", "in", phoneCandidates).limit(1).get(),
+    ]);
 
-    const hasFirestoreProfile = !userDocByPhone.empty;
-    const existingDocUid = hasFirestoreProfile ? userDocByPhone.docs[0].id : null;
+    let existingDocSnap: FirebaseFirestore.DocumentSnapshot | null = !userDocByContactPhone.empty
+      ? userDocByContactPhone.docs[0]
+      : !userDocByPhoneNumber.empty
+        ? userDocByPhoneNumber.docs[0]
+        : null;
+
+    if (!existingDocSnap && existingAuthUser) {
+      const byAuthUid = await db.collection("users").doc(existingAuthUser.uid).get();
+      if (byAuthUid.exists) {
+        existingDocSnap = byAuthUid;
+      }
+    }
+
+    const hasFirestoreProfile = Boolean(existingDocSnap && existingDocSnap.exists);
+    const existingDocUid = existingDocSnap ? existingDocSnap.id : null;
 
     if (resolvedMode === "REGISTER") {
       if (hasFirestoreProfile) {
@@ -1371,6 +1469,18 @@ export const verifyInfobipOtp = onCall(
           "already-exists",
           "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
         );
+      }
+
+      if (existingAuthUser) {
+        const claimRole = String((existingAuthUser.customClaims as any)?.role || "")
+          .toUpperCase()
+          .replace(/[\s_-]+/g, "");
+        if (claimRole === "ADMIN" || claimRole === "SUPERADMIN") {
+          throw new HttpsError(
+            "already-exists",
+            "Ce numéro possède déjà un compte privilégié BizBooster."
+          );
+        }
       }
 
       let uidToUse: string;

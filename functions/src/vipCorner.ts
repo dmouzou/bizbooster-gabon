@@ -73,7 +73,7 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
       return false;
     }
     const isAllowed = VIP_ALLOWED_IMMOBILIER_TYPES.some((t) =>
-      propType.includes(t)
+      new RegExp(`(^|[^a-zà-öø-ÿ])${t}([^a-zà-öø-ÿ]|$)`, "i").test(propType)
     );
     if (!isAllowed) {
       return false;
@@ -95,7 +95,7 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
       return false;
     }
     const isAllowed = VIP_ALLOWED_MATERIEL_ROULANT_CATEGORIES.some((t) =>
-      vehCat.includes(t)
+      new RegExp(`(^|[^a-zà-öø-ÿ])${t}([^a-zà-öø-ÿ]|$)`, "i").test(vehCat)
     );
     if (!isAllowed) {
       return false;
@@ -119,6 +119,9 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
     if (unit === "jour") {
       return numPrice >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_JOUR;
     }
+    if (unit === "semaine") {
+      return numPrice * 4 >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_MOIS;
+    }
     if (unit === "an") {
       return numPrice >= VIP_THRESHOLDS.IMMOBILIER.LOCATION_AN;
     }
@@ -139,6 +142,9 @@ export function isAdVipCornerEligible(params: VipCheckParams): boolean {
     }
     if (unit === "jour") {
       return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_JOUR;
+    }
+    if (unit === "semaine") {
+      return numPrice * 4 >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_MOIS;
     }
     if (unit === "mois") {
       return numPrice >= VIP_THRESHOLDS.MATERIEL_ROULANT.LOCATION_MOIS;

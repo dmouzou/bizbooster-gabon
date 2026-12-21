@@ -5,13 +5,14 @@ import {
   Loader2,
 } from 'lucide-react';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { doc, collection } from 'firebase/firestore';
+import { doc, collection, updateDoc, deleteField } from 'firebase/firestore';
 import { storage, auth, db } from '../services/firebase';
 import { previewQuote, PreviewQuoteResult } from '../services/payment';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import {
   Ad,
   AvisRechercheCategory,
+  CvVisibility,
   EventType,
   AutresEmploisSubCategory,
   BricABracCategory,
@@ -36,6 +37,7 @@ import { isBuildingSectorJobAd } from '../utils/formatters';
 import { withGlobalLoading } from '../utils/loadingManager';
 import { validateEventSchedule } from '../utils/eventValidation';
 import { getAdIllustration } from '../utils/adIllustrations';
+import { uploadPrivateDocument, sanitizeHttpsUrl } from '../utils/privateDocs';
 import { CguModal } from './CguModal';
 import { PublishHeader } from '../features/publish/components/PublishHeader';
 import { PublishFooter } from '../features/publish/components/PublishFooter';
@@ -77,12 +79,15 @@ async function uploadAdImage(file: File): Promise<string> {
 
 async function uploadRawFile(file: File, folder: 'cvs' | 'videos'): Promise<string> {
   const uid = auth.currentUser?.uid || 'user';
+  if (folder === 'cvs') {
+    return uploadPrivateDocument(file, 'cvs', uid, file.name);
+  }
   const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
   const path = `${folder}/${uid}/${Date.now()}_${cleanName}`;
   const storageRef = ref(storage, path);
   await uploadBytes(storageRef, file, {
-    contentType: file.type || (folder === 'videos' ? 'video/mp4' : 'application/pdf'),
-    cacheControl: folder === 'cvs' ? 'private,max-age=3600' : 'public,max-age=31536000,immutable',
+    contentType: file.type || 'video/mp4',
+    cacheControl: 'public,max-age=31536000,immutable',
   });
   return getDownloadURL(storageRef);
 }
@@ -109,6 +114,9 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
   const isExempt = Boolean(currentUser?.exemptFromPaymentAndKyc || currentUser?.isExempt);
   const isOwnerVerified = currentUser?.idVerificationStatus === 'VERIFIED';
+  const isEmployerVerified = Boolean(
+    currentUser?.isVerifiedEmployer || currentUser?.businessVerificationStatus === 'VERIFIED'
+  );
 
   // Form State
   const [mainCategory, setMainCategory] = useState<MainCategory>('IMMOBILIER');
@@ -181,6 +189,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const [cvFileName, setCvFileName] = useState<string>('');
   const [cvFileType, setCvFileType] = useState<string>('');
   const [cvFileSize, setCvFileSize] = useState<number>(0);
+  const [cvVisibility, setCvVisibility] = useState<CvVisibility>('SIGNED_IN');
 
   // Content fields
   const [title, setTitle] = useState('');
@@ -204,6 +213,8 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   // Contact
   const [contactName, setContactName] = useState(currentUser?.name || '');
   const [contactPhone, setContactPhone] = useState(accountRegisteredPhone || '');
+  const [extraContactPhones, setExtraContactPhones] = useState<string[]>([]);
+  const [applicationPortalUrl, setApplicationPortalUrl] = useState('');
   const [durationDays, setDurationDays] = useState<number>(30);
 
   // Status & Progress
@@ -235,26 +246,24 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     }
   }, [step]);
 
-  // Draft Management
-  const DRAFT_STORAGE_KEY = `bizbooster_publish_draft_${currentUser?.id || 'guest'}`;
+  // Draft Management (stocké uniquement côté serveur dans Firestore pour les comptes connectés)
   const [showDraftPrompt, setShowDraftPrompt] = useState(false);
   const [existingDraft, setExistingDraft] = useState<any | null>(null);
+  const draftCheckedOnOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!isOpen) return;
-    try {
-      const saved = localStorage.getItem(DRAFT_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && parsed.savedAt) {
-          setExistingDraft(parsed);
-          setShowDraftPrompt(true);
-        }
-      }
-    } catch (e) {
-      console.warn('Error reading draft from localStorage:', e);
+    if (!isOpen) {
+      draftCheckedOnOpenRef.current = false;
+      return;
     }
-  }, [isOpen, DRAFT_STORAGE_KEY]);
+    if (draftCheckedOnOpenRef.current) return;
+    draftCheckedOnOpenRef.current = true;
+    const savedDraft = currentUser?.publishDraft as any;
+    if (savedDraft && typeof savedDraft === 'object' && savedDraft.savedAt) {
+      setExistingDraft(savedDraft);
+      setShowDraftPrompt(true);
+    }
+  }, [isOpen, currentUser?.publishDraft]);
 
   const handleResumeDraft = () => {
     if (!existingDraft) return;
@@ -305,10 +314,10 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   };
 
   const handleDiscardDraft = () => {
-    try {
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
-    } catch (e) {
-      console.warn('Error clearing draft:', e);
+    if (currentUser?.id) {
+      updateDoc(doc(db, 'users', currentUser.id), { publishDraft: deleteField() }).catch((e) =>
+        console.warn('Error clearing draft in Firestore:', e)
+      );
     }
     setExistingDraft(null);
     setShowDraftPrompt(false);
@@ -345,14 +354,17 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     setVideoDuration(null);
     setContactName(currentUser?.name || '');
     setContactPhone(currentUser?.contactPhone || '');
+    setExtraContactPhones([]);
+    setApplicationPortalUrl('');
+    setCvVisibility('SIGNED_IN');
     setDurationDays(30);
     setIsBoostFeatured(false);
     setMediaError(null);
   };
 
-  // Auto-save draft on form change (Debounced 600ms)
+  // Auto-save draft on form change (Debounced 900ms, persisted to Firestore only for signed-in users)
   useEffect(() => {
-    if (!isOpen || showDraftPrompt || step >= 7) return;
+    if (!isOpen || showDraftPrompt || step >= 7 || !currentUser?.id) return;
     const timer = setTimeout(() => {
       try {
         const draftObj = {
@@ -401,16 +413,21 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
           durationDays,
           isBoostFeatured,
         };
-        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draftObj));
+        const sanitizedDraft = JSON.parse(JSON.stringify(draftObj));
+        updateDoc(doc(db, 'users', currentUser.id), { publishDraft: sanitizedDraft }).catch((err) =>
+          console.warn('Auto-save draft error:', err)
+        );
       } catch (err) {
         console.warn('Auto-save draft error:', err);
       }
-    }, 600);
+    }, 900);
     return () => clearTimeout(timer);
   }, [
     isOpen,
     showDraftPrompt,
     step,
+    currentUser?.id,
+    preGeneratedAdId,
     mainCategory,
     transactionType,
     propertyType,
@@ -450,7 +467,6 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     contactPhone,
     durationDays,
     isBoostFeatured,
-    DRAFT_STORAGE_KEY,
   ]);
 
   // Quotas calculations
@@ -484,35 +500,49 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
   const selectedTierToBuy: 'PRO' | 'ELITE' | 'BUSINESS' = 'PRO';
 
-  // Live Devis preview
+  // Live Devis preview + coupon code
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [couponCode, setCouponCode] = useState<string>('');
+  const [couponError, setCouponError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    setServerQuote(null);
     setQuoteLoading(true);
     setQuoteError(null);
+    setCouponError(null);
+
+    const baseMeta = {
+      adId: preGeneratedAdId,
+      durationDays,
+      photoCount: photos.length,
+      hasVideo,
+      withBoost: isBoostFeatured,
+      requiresSubscription,
+      selectedTierToBuy,
+    };
 
     const fetchQuote = async () => {
       try {
         const q = await previewQuote({
           productId: 'AD_PUBLISH',
-          metadata: {
-            adId: preGeneratedAdId,
-            durationDays,
-            photoCount: photos.length,
-            hasVideo,
-            withBoost: isBoostFeatured,
-            requiresSubscription,
-            selectedTierToBuy,
-          },
+          metadata: couponCode ? { ...baseMeta, couponCode } : baseMeta,
         });
         if (!cancelled) setServerQuote(q);
       } catch (e: any) {
-        if (!cancelled) {
-          setQuoteError(e.message || 'Erreur lors du calcul du devis.');
+        if (cancelled) return;
+        if (couponCode) {
+          setCouponError(e?.message || 'Code promo invalide.');
+          // Repli sans coupon pour conserver un devis valide
+          try {
+            const fallback = await previewQuote({ productId: 'AD_PUBLISH', metadata: baseMeta });
+            if (!cancelled) setServerQuote(fallback);
+          } catch (fallbackErr: any) {
+            if (!cancelled) setQuoteError(fallbackErr?.message || 'Erreur lors du calcul du devis.');
+          }
+        } else {
+          setQuoteError(e?.message || 'Erreur lors du calcul du devis.');
         }
       } finally {
         if (!cancelled) setQuoteLoading(false);
@@ -522,7 +552,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [preGeneratedAdId, durationDays, photos.length, hasVideo, isBoostFeatured, requiresSubscription, selectedTierToBuy]);
+  }, [preGeneratedAdId, durationDays, photos.length, hasVideo, isBoostFeatured, requiresSubscription, selectedTierToBuy, couponCode]);
 
   const quoteReady = isExempt || (serverQuote !== null && !quoteLoading && !quoteError);
   const totalBillCalculated = isExempt ? 0 : (serverQuote?.amount ?? 0);
@@ -597,15 +627,10 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
     setMediaError(null);
     setCvFile(file);
+    setCvDataUrl('');
     setCvFileName(file.name);
     setCvFileSize(file.size);
     setCvFileType(lowerName.endsWith('.pdf') ? 'pdf' : lowerName.endsWith('.docx') ? 'docx' : 'md');
-
-    const reader = new FileReader();
-    reader.onload = (loadEvt) => {
-      setCvDataUrl((loadEvt.target?.result as string) || '');
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleRemoveCv = () => {
@@ -614,6 +639,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     setCvFileName('');
     setCvFileType('');
     setCvFileSize(0);
+    setCvVisibility('SIGNED_IN');
   };
 
   const handleVideoFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -708,9 +734,38 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
       }
 
       const phoneDigits = contactPhone.replace(/\D/g, '');
-      if (!contactPhone.trim() || phoneDigits.length < 8 || phoneDigits.length > 15) {
-        setMediaError('Veuillez renseigner un numéro de téléphone valide (8 chiffres minimum, ex. 077 00 11 22).');
-        return;
+      if (isEmployerVerified) {
+        if (contactPhone.trim() && (phoneDigits.length < 8 || phoneDigits.length > 15)) {
+          setMediaError('Numéro principal invalide (8 à 15 chiffres requis, ou laissez vide).');
+          return;
+        }
+        const totalPhoneCount =
+          (contactPhone.trim() ? 1 : 0) +
+          extraContactPhones.filter((p) => p.trim().length > 0).length;
+        if (totalPhoneCount > 3) {
+          setMediaError("Vous pouvez associer au maximum 3 numéros de téléphone par annonce.");
+          return;
+        }
+        for (const extra of extraContactPhones) {
+          const clean = extra.trim();
+          if (!clean) continue;
+          const d = clean.replace(/\D/g, '');
+          if (d.length < 8 || d.length > 15) {
+            setMediaError(`Numéro supplémentaire invalide (${clean}) : 8 à 15 chiffres requis.`);
+            return;
+          }
+        }
+        if (applicationPortalUrl.trim() && !sanitizeHttpsUrl(applicationPortalUrl.trim())) {
+          setMediaError(
+            "Le lien du portail de candidature doit être une URL HTTPS valide (ex: https://carrieres.entreprise.ga)."
+          );
+          return;
+        }
+      } else {
+        if (!contactPhone.trim() || phoneDigits.length < 8 || phoneDigits.length > 15) {
+          setMediaError('Veuillez renseigner un numéro de téléphone valide (8 chiffres minimum, ex. 077 00 11 22).');
+          return;
+        }
       }
 
       if (mainCategory === 'NECROLOGIE' && !necroDeceasedName.trim()) {
@@ -999,6 +1054,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         cvFileName,
         cvFileType,
         cvFileSize,
+        cvVisibility,
         price,
         priceMax,
         priceUnit,
@@ -1006,11 +1062,24 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         images: finalImageUrls,
         videoUrl: finalVideoUrl,
         contactPhone,
+        contactPhones: isEmployerVerified
+          ? [
+              ...(contactPhone.trim() ? [contactPhone.trim()] : []),
+              ...extraContactPhones.map((p) => p.trim()).filter(Boolean),
+            ].slice(0, 3)
+          : undefined,
+        applicationPortalUrl:
+          isEmployerVerified && applicationPortalUrl.trim()
+            ? sanitizeHttpsUrl(applicationPortalUrl.trim()) || undefined
+            : undefined,
         contactName,
         durationDays,
         createdAt: now.toISOString(),
         userId: currentUser?.id || auth.currentUser?.uid,
-        paymentReference: (!isExempt && totalBillCalculated > 0) ? paymentInfo.transactionRef : undefined,
+        paymentReference:
+          !isExempt && (totalBillCalculated > 0 || Boolean(serverQuote?.appliedPromo))
+            ? paymentInfo.transactionRef
+            : undefined,
       });
 
       const updatesToUser: Partial<UserProfile> = {};
@@ -1030,10 +1099,10 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
       setCreatedAd(newAd);
       setStep(7);
 
-      try {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
-      } catch (err) {
-        console.warn('Could not remove draft:', err);
+      if (currentUser?.id) {
+        updateDoc(doc(db, 'users', currentUser.id), { publishDraft: deleteField() }).catch((err) =>
+          console.warn('Could not remove draft:', err)
+        );
       }
     } catch (e: any) {
       hasHandledPaymentSuccessRef.current = false;
@@ -1218,6 +1287,11 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               onContactNameChange={setContactName}
               contactPhone={contactPhone}
               onContactPhoneChange={setContactPhone}
+              isEmployerVerified={isEmployerVerified}
+              contactPhones={extraContactPhones}
+              onContactPhonesChange={setExtraContactPhones}
+              applicationPortalUrl={applicationPortalUrl}
+              onApplicationPortalUrlChange={setApplicationPortalUrl}
               isOwnerVerified={isOwnerVerified}
               onAutoGenerateTitle={handleAutoGenerateTitle}
               error={mediaError}
@@ -1242,6 +1316,8 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               cvFile={cvFile}
               cvFileName={cvFileName}
               cvFileSize={cvFileSize}
+              cvVisibility={cvVisibility}
+              onCvVisibilityChange={setCvVisibility}
               onCvFileSelect={handleCvFileSelect}
               onRemoveCv={handleRemoveCv}
               mediaError={mediaError}
@@ -1277,6 +1353,13 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               photoCount={photos.length}
               hasVideo={hasVideo}
               error={mediaError}
+              couponCode={couponCode}
+              couponError={couponError}
+              onApplyCoupon={(code) => setCouponCode(code)}
+              onClearCoupon={() => {
+                setCouponCode('');
+                setCouponError(null);
+              }}
             />
           )}
 
@@ -1329,10 +1412,12 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
               isBoostFeatured={isBoostFeatured}
               requiresSubscription={requiresSubscription}
               selectedTierToBuy={selectedTierToBuy}
+              couponCode={couponError ? undefined : couponCode || undefined}
+              appliedPromo={serverQuote?.appliedPromo || null}
               onPaymentSuccess={handlePaymentSuccess}
               onCancel={() => setStep(5)}
               onPaymentPendingChange={setIsWaitingPayment}
-              initialPhone={contactPhone}
+              initialPhone={contactPhone || currentUser?.companyPhone || accountRegisteredPhone}
               isSubmitting={isSubmitting}
             />
           )}

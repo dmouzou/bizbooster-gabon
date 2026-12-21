@@ -207,12 +207,14 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
     });
     const oldBoost = createMockAd({
       id: 'boost_old',
+      userId: 'seller_old',
       isFeatured: true,
       featuredUntil: new Date(baseNow + 100000).toISOString(),
       featuredAt: new Date(baseNow - 500000).toISOString(),
     });
     const recentBoost = createMockAd({
       id: 'boost_recent',
+      userId: 'seller_recent',
       isFeatured: true,
       featuredUntil: new Date(baseNow + 100000).toISOString(),
       featuredAt: new Date(baseNow - 1000).toISOString(),
@@ -230,8 +232,15 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
       config: DEFAULT_RANKING_CONFIG,
     };
 
-    const ranked = rankAds([oldBoost, recentBoost, expiredBoost], ctx);
-    // Recent boost doit précéder old boost
+    const fillerAds = Array.from({ length: 18 }, (_, i) =>
+      createMockAd({
+        id: `org_${i}`,
+        userId: `org_user_${i}`,
+        publishedAt: new Date(baseNow - (i + 1) * 3600000).toISOString(),
+      })
+    );
+    const ranked = rankAds([oldBoost, recentBoost, expiredBoost, ...fillerAds], ctx);
+    // Recent boost doit précéder old boost quand les deux tiennent dans le plafond de boosts du bloc de tête
     const idxRecent = ranked.findIndex((a) => a.id === 'boost_recent');
     const idxOld = ranked.findIndex((a) => a.id === 'boost_old');
     expect(idxRecent).toBeLessThan(idxOld);
@@ -348,21 +357,36 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
     expect(sorted.map((a) => a.id)).toEqual(['ad_5k', 'ad_10k', 'ad_zero_necro', 'ad_zero_avis']);
   });
 
-  // 11. Mode Plus Récentes (rankAdsRecent)
-  it('11. rankAdsRecent : conserve le bloc de tête borné puis tri chronologique sur le reste', () => {
+  // 11. Mode Plus Récentes (rankAdsRecent) : 100% strictement chronologique
+  it('11. rankAdsRecent : tri 100% strictement chronologique avec boost comme tie-breaker', () => {
     const boosted = createMockAd({
       id: 'boosted_ad',
+      userId: 'seller_b',
       isFeatured: true,
       featuredUntil: new Date(baseNow + 86400000).toISOString(),
       publishedAt: new Date(baseNow - 10000000).toISOString(), // très vieux
     });
     const recentOrganic = createMockAd({
       id: 'recent_org',
+      userId: 'seller_r',
       publishedAt: new Date(baseNow - 1000).toISOString(),
     });
     const oldOrganic = createMockAd({
       id: 'old_org',
+      userId: 'seller_o',
       publishedAt: new Date(baseNow - 500000).toISOString(),
+    });
+    const tiedOrganic = createMockAd({
+      id: 'tied_org',
+      userId: 'seller_to',
+      publishedAt: new Date(baseNow - 2000).toISOString(),
+    });
+    const tiedBoosted = createMockAd({
+      id: 'tied_boost',
+      userId: 'seller_tb',
+      isFeatured: true,
+      featuredUntil: new Date(baseNow + 86400000).toISOString(),
+      publishedAt: new Date(baseNow - 2000).toISOString(),
     });
 
     const ctx: RankingContext = {
@@ -372,9 +396,43 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
       config: DEFAULT_RANKING_CONFIG,
     };
 
-    const recentRanked = rankAdsRecent([oldOrganic, boosted, recentOrganic], ctx);
-    expect(recentRanked[0].id).toBe('boosted_ad'); // Tête bornée
-    expect(recentRanked[1].id).toBe('recent_org'); // Plus récent chronologique
-    expect(recentRanked[2].id).toBe('old_org'); // Moins récent chronologique
+    const recentRanked = rankAdsRecent([oldOrganic, boosted, tiedOrganic, tiedBoosted, recentOrganic], ctx);
+    expect(recentRanked.map((a) => a.id)).toEqual([
+      'recent_org',
+      'tied_boost', // même timestamp que tied_org -> boost gagne
+      'tied_org',
+      'old_org',
+      'boosted_ad', // plus ancien -> reste à sa place chronologique
+    ]);
+  });
+
+  // 12. Égalité stricte VIP === BUSINESS et diversité vendeur (max 1/5, max 2/top 12)
+  it('12. VIP et BUSINESS partagent exactement les mêmes créneaux et la diversité vendeur est respectée', () => {
+    const vipAd = createMockAd({ id: 'same_id_check', ownerTier: 'VIP', userId: 'u_vip' });
+    const bizAd = createMockAd({ id: 'same_id_check', ownerTier: 'BUSINESS', userId: 'u_biz' });
+    expect(getSpotlightSlots(vipAd, baseNow).activeSlots.length).toBe(
+      getSpotlightSlots(bizAd, baseNow).activeSlots.length
+    );
+
+    const sameSellerAds = Array.from({ length: 6 }, (_, i) =>
+      createMockAd({ id: `spam_${i}`, userId: 'spam_seller', publishedAt: new Date(baseNow - i * 1000).toISOString() })
+    );
+    const otherAds = Array.from({ length: 12 }, (_, i) =>
+      createMockAd({ id: `other_${i}`, userId: `seller_${i}`, publishedAt: new Date(baseNow - 10000 - i * 1000).toISOString() })
+    );
+    const ctx: RankingContext = {
+      now: baseNow,
+      signals: createMockSignals(),
+      favoriteIds: [],
+      config: DEFAULT_RANKING_CONFIG,
+    };
+    const ranked = rankAds([...sameSellerAds, ...otherAds], ctx);
+    const top12Spam = ranked.slice(0, 12).filter((a) => a.userId === 'spam_seller').length;
+    expect(top12Spam).toBeLessThanOrEqual(2);
+    for (let i = 0; i < Math.min(12, ranked.length); i++) {
+      const windowSlice = ranked.slice(Math.max(0, i - 4), i).map((a) => a.userId);
+      if (ranked[i].userId !== 'spam_seller') continue;
+      expect(windowSlice).not.toContain('spam_seller');
+    }
   });
 });

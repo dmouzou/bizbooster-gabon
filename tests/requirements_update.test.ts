@@ -221,6 +221,27 @@ describe('Mises à jour produit & UI', () => {
     );
     expect(html).not.toContain('WhatsApp');
     expect(html).toContain('SMS');
+    // Par défaut : seul le Gabon est visible (pas de Cameroun / Sénégal / Inde)
+    expect(html).toContain('Gabon');
+    expect(html).not.toContain('Cameroun');
+    expect(html).not.toContain('Sénégal');
+    expect(html).not.toContain('Inde');
+  });
+
+  it('Affiche uniquement les pays sélectionnés par le Super Admin dans PhoneAuthModal', () => {
+    const html = renderToString(
+      React.createElement(PhoneAuthModal, {
+        isOpen: true,
+        onClose: () => {},
+        initialMode: 'LOGIN',
+        allowedAuthCountries: ['GA', 'SN'],
+      })
+    );
+    expect(html).toContain('Gabon');
+    expect(html).toContain('Sénégal');
+    expect(html).not.toContain('Cameroun');
+    expect(html).not.toContain('Ghana');
+    expect(html).not.toContain('Inde');
   });
 
   it('Place Type d opération, puis Coin VIP, puis la barre de recherche dans cet ordre exact', () => {

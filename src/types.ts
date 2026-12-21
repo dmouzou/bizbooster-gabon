@@ -192,7 +192,11 @@ export type AdStatus = (typeof AD_STATUSES)[number];
 export const EXTENDABLE_AD_STATUSES = ['ACTIVE', 'EXPIRED'] as const;
 export type ExtendableAdStatus = (typeof EXTENDABLE_AD_STATUSES)[number];
 
-export type PriceUnit = 'total' | 'mois' | 'jour' | 'heure' | 'trimestre' | 'an';
+export type PriceUnit = 'total' | 'mois' | 'jour' | 'heure' | 'semaine' | 'trimestre' | 'an';
+export type CvVisibility = 'SIGNED_IN' | 'EMPLOYERS_ONLY' | 'PUBLIC';
+export type EmployerProofType = 'RCCM' | 'CONTRAT' | 'PATENTE' | 'AUTRE';
+export type CompanyMemberRole = 'OWNER' | 'RECRUITER';
+export type JobApplicationStatus = 'NEW' | 'IN_REVIEW' | 'SHORTLISTED' | 'REJECTED';
 
 export interface Ad {
   id: string;
@@ -220,6 +224,7 @@ export interface Ad {
   cvFileName?: string;
   cvFileType?: 'pdf' | 'docx' | 'md' | string;
   cvFileSize?: number;
+  cvVisibility?: CvVisibility;
   jobDocUrl?: string;
   jobDocFileName?: string;
   jobDocFileType?: 'pdf' | 'docx' | 'md' | string;
@@ -230,7 +235,7 @@ export interface Ad {
 
   price: number; // in FCFA (XAF)
   priceMax?: number; // Point 1: Tranche de salaire / prix (ex: 150 000 - 250 000 FCFA)
-  priceUnit?: 'total' | 'mois' | 'jour' | 'heure' | 'trimestre' | 'an'; // ex: FCFA/mois, FCFA/trimestre, FCFA/an
+  priceUnit?: PriceUnit; // ex: FCFA/mois, FCFA/semaine, FCFA/trimestre, FCFA/an
   
   // Featured / Top-of-feed boost
   isFeatured?: boolean;
@@ -239,6 +244,14 @@ export interface Ad {
   ownerTier?: SubscriptionTier;
   isOwnerVip?: boolean;
   isOwnerVerified?: boolean; // Trust badge signal, does not discriminate against unverified listings
+  isEmployerVerified?: boolean; // Certified Employer / Business account badge & privileges
+  companyId?: string;
+  companySlug?: string;
+  companyName?: string;
+  companyLogoUrl?: string;
+  whatsappClicks?: number;
+  phoneClicks?: number;
+  portalClicks?: number;
 
   description: string; // limited character text (<= 1000 chars)
   images?: string[];
@@ -247,7 +260,9 @@ export interface Ad {
   dominantColor?: string;
   videoUrl?: string;
   
-  contactPhone: string; // Gabon telephone (+241 ...)
+  contactPhone: string; // Gabon telephone (+241 ...) — optional when isEmployerVerified
+  contactPhones?: string[]; // Up to 3 phone numbers for verified Employer / Business accounts
+  applicationPortalUrl?: string; // Optional external HTTPS application portal / website link for verified Employers
   hasWhatsapp?: boolean;
   contactName: string;
   
@@ -277,6 +292,10 @@ export interface Ad {
   lastExtendedAt?: string;
   viewsCount?: number;
   reportsCount?: number;
+  reviewPausedAt?: string;
+  maxPhotos?: number;
+  paidVideo?: boolean;
+  hasVideo?: boolean;
 
   // Extension request filed by the advertiser, applied by an admin after payment check
   pendingExtension?: {
@@ -350,6 +369,182 @@ export interface UserProfile {
   };
   favoriteAdIds?: string[];
   seenNotificationIds?: string[];
+  preferences?: {
+    preferredCategories: MainCategory[];
+    preferredProvinces: string[];
+    configuredAt?: string;
+    skipped?: boolean;
+  };
+  personalizationSignals?: {
+    categories: Record<string, number>;
+    locations: Record<string, number>;
+    viewedAdIds: string[];
+  };
+  publishDraft?: Record<string, unknown> | null;
+
+  // Welcome & promotional eligibility (locked at signup)
+  signupOrderNumber?: number;
+  welcomePromoEligible?: boolean;
+  welcomePromoRemainingAds?: number;
+  welcomePromoMaxAds?: number;
+  welcomePromoDiscountPercent?: number;
+
+  // Employer / Business account verification
+  accountType?: 'INDIVIDUAL' | 'EMPLOYER';
+  isEmployerAccount?: boolean;
+  companyPhone?: string;
+  businessAddress?: string;
+  businessRegistrationNumber?: string;
+  businessProofType?: EmployerProofType;
+  businessProofUrl?: string;
+  businessVerificationStatus?: 'NOT_SUBMITTED' | 'PENDING' | 'VERIFIED' | 'REJECTED' | 'EXPIRED';
+  isVerifiedEmployer?: boolean;
+  isEmployerBadgePaused?: boolean;
+  businessSubmittedAt?: string;
+  employerVerifiedAt?: string;
+  businessRejectionReason?: string;
+  proofExpiresAt?: string | null;
+  proofGraceUntil?: string | null;
+  companyId?: string;
+  companyRole?: CompanyMemberRole;
+  companySlug?: string;
+  notificationPreferences?: {
+    browserPushEnabled: boolean;
+    updatedAt?: string;
+  };
+}
+
+export interface UserNotificationItem {
+  id: string;
+  notifId: string;
+  userId: string;
+  type: string;
+  severity?: 'INFO' | 'SUCCESS' | 'WARNING' | 'ERROR';
+  title: string;
+  message: string;
+  targetType?: 'AD' | 'USER' | 'PAYMENT' | 'ALERT' | 'APPLICATION' | 'COMPANY' | 'SUBSCRIPTION' | 'SYSTEM';
+  targetId?: string | null;
+  adId?: string | null;
+  companyId?: string | null;
+  subscriptionId?: string | null;
+  applicationId?: string | null;
+  newCount?: number;
+  unreadCount?: number;
+  isRead: boolean;
+  readAt?: string | null;
+  dispatchedAt?: string;
+  timestamp: number;
+}
+
+export interface AdminNotificationItem {
+  id: string;
+  audience: 'ADMIN' | 'SUPER_ADMIN';
+  type: string;
+  severity?: 'INFO' | 'WARNING' | 'CRITICAL';
+  title: string;
+  message: string;
+  targetType?: 'AD' | 'USER' | 'PAYMENT' | 'REPORT' | 'COMPANY' | 'SYSTEM';
+  targetId?: string | null;
+  isRead: boolean;
+  readBy?: string | null;
+  readAt?: string | null;
+  dispatchedAt?: string;
+  timestamp: number;
+}
+
+export interface AlertSubscriptionFilters {
+  mainCategory?: MainCategory | 'ALL';
+  subCategory?: string;
+  transactionType?: TransactionType | 'ALL';
+  vehicleBrand?: string;
+  vehicleModel?: string;
+  province?: string;
+  city?: string;
+  priceMin?: number | null;
+  priceMax?: number | null;
+  keyword?: string;
+  verifiedEmployerOnly?: boolean;
+}
+
+export interface AlertSubscription {
+  id: string;
+  userId: string;
+  label: string;
+  filters: AlertSubscriptionFilters;
+  isActive: boolean;
+  pushEnabled: boolean;
+  unreadMatchCount?: number;
+  totalMatchedCount?: number;
+  lastDigestAt?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CompanyContactPreset {
+  id: string;
+  label: string;
+  phones: string[];
+  portalUrl?: string;
+}
+
+export interface CompanyProfile {
+  id: string;
+  ownerUid: string;
+  slug: string;
+  name: string;
+  logoUrl?: string;
+  sector?: string;
+  bio?: string;
+  websiteUrl?: string;
+  companyPhone: string;
+  businessAddress: string;
+  city?: string;
+  province?: string;
+  isVerifiedEmployer: boolean;
+  isBadgePaused?: boolean;
+  badgePausedReason?: string | null;
+  proofExpiresAt?: string | null;
+  proofGraceUntil?: string | null;
+  memberUids: string[];
+  contactPresets?: CompanyContactPreset[];
+  activeAdsCount?: number;
+  isPublic: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CompanyInvite {
+  id: string;
+  companyId: string;
+  companyName: string;
+  invitedByUid: string;
+  inviteeUid: string;
+  inviteePhone: string;
+  inviteeName?: string;
+  role: 'RECRUITER';
+  status: 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'REVOKED';
+  createdAt: string;
+  respondedAt?: string | null;
+}
+
+export interface JobApplication {
+  id: string;
+  adId: string;
+  adTitle: string;
+  companyId: string;
+  employerOwnerUid: string;
+  candidateUid: string;
+  candidateName: string;
+  candidatePhone: string;
+  message?: string;
+  cvPath: string;
+  cvFileName: string;
+  cvFileType?: string;
+  cvFileSize?: number;
+  status: JobApplicationStatus;
+  employerNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export const isUserSuperAdmin = (user?: { role?: string } | null): boolean => {
@@ -395,6 +590,8 @@ export type ModerationAction =
   | 'KYC_APPROVED'
   | 'KYC_REJECTED'
   | 'KYC_VIEWED'
+  | 'EMPLOYER_APPROVED'
+  | 'EMPLOYER_REJECTED'
   | 'SUSPENDED'
   | 'RESUBMITTED'
   | 'REPORT_RESOLVED'
@@ -428,4 +625,68 @@ export interface PricingPlan {
   basePerDay: number;
   additionalImagePrice: number;
   videoPrice: number;
+}
+
+export type PromotionScope = 'AD_PUBLISH' | 'AD_EXTEND' | 'AD_REACTIVATE' | 'SUBSCRIPTION' | 'BOOST' | 'ALL';
+export type DiscountType = 'PERCENT' | 'FIXED_FCFA';
+
+export interface PromotionItem {
+  id: string;
+  kind: 'PROMOTION' | 'COUPON';
+  name: string;
+  description?: string;
+  code?: string; // Uniquement pour COUPON (majuscules sans espaces)
+  discountType: DiscountType;
+  discountValue: number; // % (1-100) ou montant FCFA
+  scopes: PromotionScope[];
+  applyToBaseOnly?: boolean; // True par défaut pour l'offre de bienvenue (-60% frais de base)
+  isActive: boolean;
+  isWelcomeFirst100?: boolean; // Promotion système : 100 premiers nouveaux comptes
+  maxTotalUses?: number | null;
+  maxUsesPerUser?: number | null;
+  currentUsesCount?: number;
+  enrolledAccountsCount?: number;
+  maxAccountsCount?: number | null;
+  minAmountFcfa?: number | null;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  createdBy?: string;
+}
+
+export type ActivityCategory =
+  | 'MODERATION'
+  | 'KYC'
+  | 'REPORTS'
+  | 'ACCOUNTS'
+  | 'PAYMENTS'
+  | 'PROMOTIONS'
+  | 'SYSTEM'
+  | 'ADS'
+  | 'SECURITY';
+
+export type ActivitySource = 'ADMIN_PANEL' | 'SITE';
+export type ActivitySeverity = 'INFO' | 'WARNING' | 'CRITICAL';
+
+export interface ActivityJournalEntry {
+  id: string;
+  action: string;
+  category: ActivityCategory;
+  source: ActivitySource;
+  severity: ActivitySeverity;
+  sensitive?: boolean;
+  summary: string;
+  actorId?: string | null;
+  actorName?: string | null;
+  actorRole?: string | null;
+  actorPhone?: string | null;
+  actorEmail?: string | null;
+  targetType?: 'AD' | 'USER' | 'PAYMENT' | 'REPORT' | 'PROMOTION' | 'CONFIG' | 'SYSTEM' | string;
+  targetId?: string | null;
+  targetLabel?: string | null;
+  reason?: string | null;
+  metadata?: Record<string, unknown>;
+  timestamp?: any;
+  createdAt?: string;
 }

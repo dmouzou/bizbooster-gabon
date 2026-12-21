@@ -1,13 +1,22 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { extractOwnedStoragePath, deleteOwnedStorageFiles } from "./storageHelpers";
+import { txWriteActivityLog } from "./activityJournal";
+import { safeWriteAdminNotification } from "./notifications";
+import { isAdVipCornerEligible } from "./vipCorner";
+import {
+  ALLOWED_CORS_ORIGINS,
+  sanitizeHttpsPortalUrl,
+  sanitizeContactPhones,
+  sanitizeCvVisibility,
+} from "./securityHelpers";
 
 const CALLABLE_OPTIONS = {
   region: process.env.FUNCTION_REGION || "us-central1",
   maxInstances: 10,
   memory: "256MiB" as const,
   timeoutSeconds: 20,
-  cors: true,
+  cors: ALLOWED_CORS_ORIGINS,
 };
 
 // Liste blanche stricte des champs modifiables par l'annonceur lors d'une correction / réémission
@@ -20,6 +29,8 @@ const ALLOWED_RESUBMIT_FIELDS = [
   "location",
   "contactName",
   "contactPhone",
+  "contactPhones",
+  "applicationPortalUrl",
   "hasWhatsapp",
   "images",
   "mainCategory",
@@ -38,6 +49,7 @@ const ALLOWED_RESUBMIT_FIELDS = [
   "cvFileName",
   "cvFileType",
   "cvFileSize",
+  "cvVisibility",
   "jobDocUrl",
   "jobDocFileName",
   "jobDocFileType",
@@ -96,7 +108,7 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
     }
   }
 
-  // Cap photos à 5 max (quota maximum de la plateforme) et validation bucket/propriétaire (P5, E1, S8)
+  // Validation préliminaire des URLs d'images appartenant à l'utilisateur ; le plafond réel ad.maxPhotos est vérifié en transaction
   if (Array.isArray(filteredUpdates.images)) {
     const uid = request.auth.uid;
     filteredUpdates.images = filteredUpdates.images
@@ -108,8 +120,16 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
       .slice(0, 5);
   }
 
-  // Validation des champs édités (F2)
-  if (filteredUpdates.contactPhone !== undefined && filteredUpdates.contactPhone !== null) {
+  if (filteredUpdates.cvVisibility !== undefined && typeof filteredUpdates.cvVisibility === "string") {
+    filteredUpdates.cvVisibility = sanitizeCvVisibility(filteredUpdates.cvVisibility);
+  }
+
+  // Validation des champs édités (F2) — le téléphone optionnel pour Employeur vérifié est revalidé après lecture userData en transaction
+  if (
+    filteredUpdates.contactPhone !== undefined &&
+    filteredUpdates.contactPhone !== null &&
+    String(filteredUpdates.contactPhone).trim() !== ""
+  ) {
     const digits = String(filteredUpdates.contactPhone).replace(/\D/g, "");
     if (digits.length < 8 || digits.length > 15) {
       throw new HttpsError("invalid-argument", "Numéro de téléphone de contact invalide.");
@@ -159,28 +179,103 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("failed-precondition", `Une annonce au statut ${currentStatus} ne peut pas être réémise.`);
     }
 
+    // Lecture utilisateur pour quotas, KYC et privilèges Employeur/Entreprise vérifié
+    const userDoc = await tx.get(db.collection("users").doc(request.auth!.uid));
+    const userData = userDoc.exists ? userDoc.data() || {} : {};
+    const isExempt = Boolean(userData.isExempt || userData.exemptFromPaymentAndKyc);
+    const isVerifiedEmployer = Boolean(
+      !userData.isEmployerBadgePaused &&
+      (userData.isVerifiedEmployer || userData.businessVerificationStatus === "VERIFIED")
+    );
+
+    if (
+      filteredUpdates.contactPhone !== undefined &&
+      filteredUpdates.contactPhone !== null &&
+      String(filteredUpdates.contactPhone).trim() === "" &&
+      !isVerifiedEmployer
+    ) {
+      throw new HttpsError("invalid-argument", "Un numéro de téléphone de contact valide est requis.");
+    }
+
+    if (isVerifiedEmployer) {
+      if (filteredUpdates.contactPhones !== undefined && Array.isArray(filteredUpdates.contactPhones)) {
+        const cleanPhones = sanitizeContactPhones(filteredUpdates.contactPhones);
+        filteredUpdates.contactPhones = cleanPhones;
+        if (cleanPhones.length > 0 && (!filteredUpdates.contactPhone || String(filteredUpdates.contactPhone).trim() === "")) {
+          filteredUpdates.contactPhone = cleanPhones[0];
+        }
+      }
+      if (filteredUpdates.applicationPortalUrl !== undefined && typeof filteredUpdates.applicationPortalUrl === "string") {
+        const cleanPortal = sanitizeHttpsPortalUrl(filteredUpdates.applicationPortalUrl);
+        filteredUpdates.applicationPortalUrl = cleanPortal ?? FieldValue.delete();
+      }
+    } else {
+      delete filteredUpdates.contactPhones;
+      delete filteredUpdates.applicationPortalUrl;
+    }
+
+    // Plafond strict de photos autorisées sur l'annonce (sans élévation gratuite vers 5)
+    if (Array.isArray(filteredUpdates.images)) {
+      const tierCap =
+        userData.subscriptionTier === "BUSINESS" || userData.subscriptionTier === "VIP" || isExempt
+          ? 5
+          : userData.subscriptionTier === "ELITE"
+            ? 4
+            : 3;
+      const existingCount = Array.isArray(ad.images) ? ad.images.length : 0;
+      const maxPhotosAllowed = isExempt
+        ? 5
+        : Math.min(5, Math.max(Number(ad.maxPhotos || tierCap || 3), existingCount));
+      filteredUpdates.images = filteredUpdates.images.slice(0, maxPhotosAllowed);
+    }
+
     // Sécurité vidéo (E1, S8) : interdire l'ajout d'une vidéo payante lors de l'édition si non payée à l'origine
-    if (filteredUpdates.videoUrl) {
+    if (filteredUpdates.videoUrl && typeof filteredUpdates.videoUrl === "string") {
       const validVideo = extractOwnedStoragePath(filteredUpdates.videoUrl, request.auth!.uid, ["videos"]) !== null;
-      if (!validVideo || (!ad.videoUrl && !ad.hasVideo)) {
+      const hasPaidVideoEntitlement = Boolean(ad.videoUrl || (ad.paymentVerified && ad.paidVideo) || isExempt);
+      if (!validVideo || !hasPaidVideoEntitlement) {
         delete filteredUpdates.videoUrl;
       }
     }
 
-    // S8 : Valider également les documents CV / jobDoc éventuels
+    // S8 : Valider également les documents CV / jobDoc (racine + autresEmploisData)
     if (typeof filteredUpdates.cvUrl === "string" && extractOwnedStoragePath(filteredUpdates.cvUrl, request.auth!.uid, ["cvs"]) === null) {
       delete filteredUpdates.cvUrl;
     }
     if (typeof filteredUpdates.jobDocUrl === "string" && extractOwnedStoragePath(filteredUpdates.jobDocUrl, request.auth!.uid, ["cvs"]) === null) {
       delete filteredUpdates.jobDocUrl;
     }
+    if (filteredUpdates.autresEmploisData && typeof filteredUpdates.autresEmploisData === "object") {
+      const nested = { ...filteredUpdates.autresEmploisData };
+      if (typeof nested.cvUrl === "string" && extractOwnedStoragePath(nested.cvUrl, request.auth!.uid, ["cvs"]) === null) {
+        delete nested.cvUrl;
+      }
+      if (typeof nested.jobDocUrl === "string" && extractOwnedStoragePath(nested.jobDocUrl, request.auth!.uid, ["cvs"]) === null) {
+        delete nested.jobDocUrl;
+      }
+      filteredUpdates.autresEmploisData = nested;
+    }
 
     // S16 : Verrouiller contactName après validation KYC
-    const userDoc = await tx.get(db.collection("users").doc(request.auth!.uid));
-    const userData = userDoc.exists ? userDoc.data() || {} : {};
     if (userData.isKycVerified || userData.idVerificationStatus === "VERIFIED") {
       filteredUpdates.contactName = userData.verifiedName || userData.name || ad.contactName;
     }
+    filteredUpdates.isEmployerVerified = isVerifiedEmployer;
+    if (userData.companyId) {
+      filteredUpdates.companyId = userData.companyId;
+      if (userData.companySlug) filteredUpdates.companySlug = userData.companySlug;
+    }
+
+    const mergedForVip = { ...ad, ...filteredUpdates };
+    const nextIsVipCorner = isAdVipCornerEligible({
+      mainCategory: mergedForVip.mainCategory,
+      price: mergedForVip.price,
+      priceUnit: mergedForVip.priceUnit,
+      transactionType: mergedForVip.transactionType,
+      propertyType: mergedForVip.propertyType,
+      vehicleData: mergedForVip.vehicleData,
+    });
+    filteredUpdates.isVipCorner = nextIsVipCorner;
 
     const nextPayload: Record<string, any> = {
       ...filteredUpdates,
@@ -244,11 +339,41 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
     }
 
     tx.update(adRef, nextPayload);
+
+    txWriteActivityLog(tx, db, {
+      action: "AD_RESUBMITTED",
+      category: "ADS",
+      source: "SITE",
+      severity: "INFO",
+      sensitive: false,
+      summary: `Annonce modifiée et resoumise à la modération : « ${filteredUpdates.title || ad.title || adId} »`,
+      actorId: request.auth!.uid,
+      actorRole: String((request.auth!.token as any)?.role || "USER"),
+      targetType: "AD",
+      targetId: adId,
+      targetLabel: String(filteredUpdates.title || ad.title || adId),
+      metadata: {
+        previousStatus: currentStatus,
+        newStatus: "PENDING_REVIEW",
+        updatedFields: Object.keys(filteredUpdates),
+      },
+    });
   });
 
   if (filesToCleanup.length > 0) {
     await deleteOwnedStorageFiles(filesToCleanup, request.auth.uid, ["ads", "cvs", "videos"]);
   }
+
+  await safeWriteAdminNotification(db, {
+    notifId: `ad_resubmit_${adId}_${Date.now()}`,
+    audience: "ADMIN",
+    type: "AD_PENDING_REVIEW",
+    severity: "INFO",
+    title: "Annonce modifiée en attente de validation",
+    message: `Annonce « ${String(request.data?.updates?.title || adId).slice(0, 70)} » resoumise à la modération.`,
+    targetType: "AD",
+    targetId: adId,
+  });
 
   return { success: true, adId };
 });

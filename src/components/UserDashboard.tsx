@@ -40,6 +40,10 @@ import {
   ArrowUpDown,
   Smartphone,
   CreditCard,
+  Upload,
+  Loader2,
+  Bell,
+  MessageCircle,
 } from 'lucide-react';
 import {
   EmailAuthProvider,
@@ -50,7 +54,9 @@ import { doc, updateDoc } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import { trackDownloadRequest } from '../services/platformMetrics';
-import { Ad, UserProfile, SubscriptionTier, BoosterPackType, AdPackType, PaymentOperator, isUserAdmin, isUserSuperAdmin } from '../types';
+import { Ad, EmployerProofType, UserNotificationItem, UserProfile, SubscriptionTier, BoosterPackType, AdPackType, PaymentOperator, isUserAdmin, isUserSuperAdmin } from '../types';
+import { compressImageForUpload } from '../utils/imageCompressor';
+import { resolveSignedDocumentUrl, uploadPrivateDocument } from '../utils/privateDocs';
 import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, isBuildingSectorJobAd, getAdTransactionBadge, calculateBill } from '../utils/formatters';
 import { isAdBoostFeatured } from '../utils/personalization';
 import { GABON_PROVINCES } from '../data/gabonLocations';
@@ -64,7 +70,10 @@ import { getAdCoverImage } from '../utils/adIllustrations';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { normalizeGabonPhone, toSyntheticEmail, getAuthErrorMessage } from '../utils/phone';
 import { withGlobalLoading } from '../utils/loadingManager';
-import { pollPaymentStatus, attachAdPayment } from '../services/payment';
+import { pollPaymentStatus, attachAdPayment, previewQuote, PreviewQuoteResult } from '../services/payment';
+import { CouponCodeBox } from './CouponCodeBox';
+import { DashboardNotificationsTab } from './DashboardNotificationsTab';
+import { CompanyShowcaseEditor } from './CompanyShowcaseEditor';
 
 interface UserDashboardProps {
   currentUser: UserProfile;
@@ -79,7 +88,11 @@ interface UserDashboardProps {
   onUpdateUser?: (updated: Partial<UserProfile>) => Promise<void>;
   onSwitchToAdmin?: () => void;
   onToggleFavorite?: (adId: string) => void;
-  initialTab?: 'ADS' | 'FAVORITES' | 'SUBSCRIPTIONS' | 'PROFILE';
+  initialTab?: 'ADS' | 'FAVORITES' | 'NOTIFICATIONS' | 'SUBSCRIPTIONS' | 'PROFILE';
+  notifications?: UserNotificationItem[];
+  fcmVapidKey?: string;
+  onNotificationNavigate?: (notif: UserNotificationItem) => void;
+  onOpenCompanyPage?: (slugOrId: string) => void;
 }
 
 const TIER_ORDER: Record<SubscriptionTier, number> = {
@@ -191,8 +204,20 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   onSwitchToAdmin,
   onToggleFavorite,
   initialTab = 'ADS',
+  notifications = [],
+  fcmVapidKey = '',
+  onNotificationNavigate,
+  onOpenCompanyPage,
 }) => {
-  const [dashboardTab, setDashboardTab] = useState<'ADS' | 'FAVORITES' | 'SUBSCRIPTIONS' | 'PROFILE'>(initialTab);
+  const [dashboardTab, setDashboardTab] = useState<'ADS' | 'FAVORITES' | 'NOTIFICATIONS' | 'SUBSCRIPTIONS' | 'PROFILE'>(initialTab);
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.isRead).length,
+    [notifications]
+  );
+
+  useEffect(() => {
+    setDashboardTab(initialTab);
+  }, [initialTab]);
   // Point 5: Inclus la case 'Expirées' et la fonction 'Trier par'
   type UserDashboardFilterStatus = 'ALL' | 'ACTIVE' | 'PENDING' | 'PENDING_PAYMENT' | 'EXPIRED' | 'REJECTED' | 'SUSPENDED';
   const [filterStatus, setFilterStatus] = useState<UserDashboardFilterStatus>('ALL');
@@ -200,6 +225,103 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [adsSortBy, setAdsSortBy] = useState<UserAdsSortOption>('DATE_DESC');
   const [isKycModalOpen, setIsKycModalOpen] = useState(false);
   const [previewDocModal, setPreviewDocModal] = useState<string | null>(null);
+  const [isOpeningDocPreview, setIsOpeningDocPreview] = useState(false);
+  const [reactivatingFreeAdId, setReactivatingFreeAdId] = useState<string | null>(null);
+
+  // Demande / gestion Employeur / Entreprise Vérifié
+  const [empCompanyPhone, setEmpCompanyPhone] = useState(
+    currentUser.companyPhone || currentUser.contactPhone || currentUser.phoneNumber || ''
+  );
+  const [empBusinessAddress, setEmpBusinessAddress] = useState(currentUser.businessAddress || '');
+  const [empRegNumber, setEmpRegNumber] = useState(currentUser.businessRegistrationNumber || '');
+  const [empProofType, setEmpProofType] = useState<EmployerProofType>(
+    currentUser.businessProofType || 'RCCM'
+  );
+  const [empProofFile, setEmpProofFile] = useState<File | null>(null);
+  const [empSubmitting, setEmpSubmitting] = useState(false);
+  const [empError, setEmpError] = useState<string | null>(null);
+  const [empSuccess, setEmpSuccess] = useState<string | null>(null);
+
+  const handleOpenSignedDocPreview = async (
+    pathOrUrl: string,
+    folder: 'kyc' | 'business_verifications'
+  ) => {
+    setIsOpeningDocPreview(true);
+    try {
+      const signed = await resolveSignedDocumentUrl({ pathOrUrl, folder });
+      const lower = pathOrUrl.toLowerCase();
+      if (lower.includes('.pdf')) {
+        window.open(signed, '_blank', 'noopener,noreferrer');
+      } else {
+        setPreviewDocModal(signed);
+      }
+    } catch (err: any) {
+      showAlert(err?.message || "Impossible d'ouvrir le document sécurisé.", 'error', 'Document protégé');
+    } finally {
+      setIsOpeningDocPreview(false);
+    }
+  };
+
+  const handleSubmitEmployerVerification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmpError(null);
+    setEmpSuccess(null);
+
+    const digits = empCompanyPhone.replace(/\D/g, '');
+    if (!empCompanyPhone.trim() || digits.length < 8 || digits.length > 15) {
+      setEmpError('Veuillez renseigner un numéro de téléphone société valide (8 à 15 chiffres).');
+      return;
+    }
+    if (empBusinessAddress.trim().length < 5) {
+      setEmpError("Veuillez saisir l'adresse professionnelle complète (min. 5 caractères).");
+      return;
+    }
+    if (!empProofFile && !currentUser.businessProofUrl) {
+      setEmpError('Veuillez téléverser un justificatif professionnel valide (RCCM, contrat, patente).');
+      return;
+    }
+
+    setEmpSubmitting(true);
+    try {
+      let proofPath = currentUser.businessProofUrl || '';
+      if (empProofFile) {
+        let blobOrFile: Blob | File = empProofFile;
+        let uploadName = empProofFile.name;
+        const isImg =
+          empProofFile.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(empProofFile.name);
+        if (isImg) {
+          const compressed = await compressImageForUpload(empProofFile, 1600, 0.88);
+          blobOrFile = compressed.blob;
+          uploadName = `business_proof.${compressed.mimeType === 'image/webp' ? 'webp' : 'jpg'}`;
+        }
+        proofPath = await withGlobalLoading(
+          uploadPrivateDocument(blobOrFile, 'business_verifications', currentUser.id, uploadName),
+          'Envoi sécurisé du justificatif entreprise...'
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      await updateDoc(doc(db, 'users', currentUser.id), {
+        accountType: 'EMPLOYER',
+        isEmployerAccount: true,
+        companyPhone: empCompanyPhone.trim(),
+        businessAddress: empBusinessAddress.trim(),
+        businessRegistrationNumber: empRegNumber.trim() || null,
+        businessProofType: empProofType,
+        businessProofUrl: proofPath,
+        businessVerificationStatus: 'PENDING',
+        businessSubmittedAt: nowIso,
+      });
+
+      setEmpProofFile(null);
+      setEmpSuccess('Dossier Employeur / Entreprise transmis ! Nos modérateurs vont le vérifier.');
+    } catch (err: any) {
+      console.error('Employer verification error:', err);
+      setEmpError(err?.message || "Erreur lors de l'envoi du dossier professionnel.");
+    } finally {
+      setEmpSubmitting(false);
+    }
+  };
   const [adToReactivate, setAdToReactivate] = useState<Ad | null>(null);
   const [adToRegularize, setAdToRegularize] = useState<Ad | null>(null);
 
@@ -356,6 +478,10 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
   const [downgradeConfirmationTier, setDowngradeConfirmationTier] = useState<(typeof SUBSCRIPTION_TIERS)[number] | null>(null);
   const [isDowngrading, setIsDowngrading] = useState<boolean>(false);
+  const [dashCouponCode, setDashCouponCode] = useState<string>('');
+  const [dashCouponError, setDashCouponError] = useState<string | null>(null);
+  const [dashQuote, setDashQuote] = useState<PreviewQuoteResult | null>(null);
+  const [dashQuoteLoading, setDashQuoteLoading] = useState<boolean>(false);
 
   const getTierUpgradeInfo = (targetTier: SubscriptionTier) => {
     const currentRank = TIER_ORDER[effectiveTier] || 0;
@@ -407,6 +533,35 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       (a) => a.status === 'SUSPENDED' && ((a as any).suspensionReason === 'FORFAIT_EXPIRE_QUOTA' || !(a as any).suspensionReason)
     );
   }, [myAds]);
+
+  const activeAdsCount = useMemo(
+    () => myAds.filter((a) => a.status === 'ACTIVE').length,
+    [myAds]
+  );
+
+  const handleReactivateFree = async (ad: Ad) => {
+    setReactivatingFreeAdId(ad.id);
+    try {
+      const fn = httpsCallable<{ adId: string }, { success: boolean; expiresAt: string }>(
+        functions,
+        'reactivateSuspendedAdFree'
+      );
+      await fn({ adId: ad.id });
+      showAlert(
+        `Votre annonce « ${ad.title} » a été réactivée gratuitement dans le cadre de votre forfait ${effectiveTier}.`,
+        'success',
+        'Annonce réactivée'
+      );
+    } catch (err: any) {
+      showAlert(
+        err?.message || "Impossible de réactiver cette annonce pour le moment.",
+        'error',
+        'Réactivation impossible'
+      );
+    } finally {
+      setReactivatingFreeAdId(null);
+    }
+  };
 
   // La suspension en cas de dépassement de quota est gérée exclusivement côté serveur (expireAds / Cloud Functions)
 
@@ -560,6 +715,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         await reauthenticateWithCredential(auth.currentUser!, cred);
         // Mise à jour de Firebase Auth en premier (l'ordre compte, Section 3.7)
         await updatePassword(auth.currentUser!, newPassword);
+        httpsCallable(functions, 'logUserPasswordChanged')().catch(() => {});
       }, 'Mise à jour du mot de passe...');
 
       setPwdSuccess('Votre mot de passe a été modifié avec succès.');
@@ -634,9 +790,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const handleConfirmDowngrade = async (targetTier: (typeof SUBSCRIPTION_TIERS)[number]) => {
     setIsDowngrading(true);
     try {
-      await onUpdateUser?.({
-        scheduledDowngradeTier: targetTier.tier,
-      });
+      const fn = httpsCallable<{ targetTier: SubscriptionTier }, { success: boolean }>(
+        functions,
+        'scheduleDowngradeSubscription'
+      );
+      await withGlobalLoading(
+        fn({ targetTier: targetTier.tier }),
+        'Programmation du changement de forfait...'
+      );
       setDowngradeConfirmationTier(null);
       const expiryDate = currentUser?.subscriptionExpiresAt
         ? new Date(currentUser.subscriptionExpiresAt).toLocaleDateString('fr-FR')
@@ -904,6 +1065,24 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         </button>
 
         <button
+          onClick={() => setDashboardTab('NOTIFICATIONS')}
+          className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px] ${
+            dashboardTab === 'NOTIFICATIONS'
+              ? 'bg-sky-600 text-white shadow-xs font-black'
+              : 'text-slate-700 hover:text-sky-800 hover:bg-white/60'
+          }`}
+          id="tab-user-notifications"
+        >
+          <Bell className={`w-4 h-4 shrink-0 ${dashboardTab === 'NOTIFICATIONS' ? 'text-white' : 'text-sky-600'}`} />
+          <span className="truncate">Notifications</span>
+          {unreadNotificationsCount > 0 && (
+            <span className="bg-rose-500 text-white text-[9px] font-black px-1.5 py-0.5 rounded-full shrink-0">
+              {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+            </span>
+          )}
+        </button>
+
+        <button
           onClick={() => setDashboardTab('SUBSCRIPTIONS')}
           className={`px-3 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-h-[44px] ${
             dashboardTab === 'SUBSCRIPTIONS'
@@ -984,13 +1163,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </div>
               {currentUser.idDocumentUrl && (
                 <button
+                  disabled={isOpeningDocPreview}
                   onClick={() => {
                     trackDownloadRequest(2200000);
-                    setPreviewDocModal(currentUser.idDocumentUrl || null);
+                    handleOpenSignedDocPreview(currentUser.idDocumentUrl!, 'kyc');
                   }}
-                  className="text-xs font-bold text-emerald-800 bg-white hover:bg-emerald-100/70 border border-emerald-200 px-4 py-2.5 rounded-xl transition-colors flex items-center gap-1.5 shrink-0"
+                  className="text-xs font-bold text-emerald-800 bg-white hover:bg-emerald-100/70 border border-emerald-200 px-4 py-2.5 rounded-xl transition-colors flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
                 >
-                  <FileText className="w-4 h-4" />
+                  {isOpeningDocPreview ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileText className="w-4 h-4" />}
                   <span>Voir ma pièce d'identité</span>
                 </button>
               )}
@@ -1013,6 +1193,32 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   </p>
                 </div>
               </div>
+            </div>
+          ) : kycStatus === 'REJECTED' ? (
+            <div className="bg-red-50 border border-red-300 rounded-3xl p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-red-100 text-red-700 border border-red-300 flex items-center justify-center shrink-0">
+                  <XCircle className="w-6 h-6" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-black text-sm text-red-950">Vérification d'identité refusée</span>
+                    <span className="bg-red-100 text-red-800 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border border-red-300">
+                      Action requise
+                    </span>
+                  </div>
+                  <p className="text-xs text-red-800 mt-1">
+                    {currentUser.idRejectionReason || "Votre pièce d'identité n'a pas pu être validée. Vous pouvez soumettre un nouveau document lisible."}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsKycModalOpen(true)}
+                className="bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs px-5 py-2.5 rounded-xl shadow-md transition-all flex items-center justify-center gap-1.5 shrink-0 w-full sm:w-auto cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>Resoumettre ma pièce</span>
+              </button>
             </div>
           ) : (
             <div className="bg-gradient-to-r from-emerald-50/80 via-slate-50 to-blue-50/50 border border-emerald-300/80 rounded-3xl p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -1161,8 +1367,37 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             )}
           </div>
 
-          {/* Requirement 4: Alert Banner for Suspended Ads due to expired plan */}
-          {suspendedQuotaAds.length > 0 && (
+          {/* Welcome Promo Banner (-60% sur 3 premières annonces) */}
+          {currentUser.welcomePromoEligible && (currentUser.welcomePromoRemainingAds ?? 0) > 0 && !isExempt && (
+            <div className="bg-gradient-to-r from-emerald-50 to-teal-50 border-2 border-emerald-400 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white font-black text-xs flex items-center justify-center shrink-0">
+                  -60%
+                </div>
+                <div className="text-xs">
+                  <span className="bg-emerald-600 text-white text-[10px] font-black uppercase px-2 py-0.5 rounded-sm">
+                    Offre Bienvenue Active
+                  </span>
+                  <h4 className="font-extrabold text-emerald-950 mt-1">
+                    60 % de réduction sur vos {currentUser.welcomePromoMaxAds || 3} premières annonces
+                  </h4>
+                  <p className="text-emerald-800 mt-0.5">
+                    Il vous reste <strong>{currentUser.welcomePromoRemainingAds}</strong> annonce{(currentUser.welcomePromoRemainingAds || 0) > 1 ? 's' : ''} bénéficiant de -60 % sur les frais de publication de base.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenPublishModal}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shrink-0 cursor-pointer"
+              >
+                Publier maintenant
+              </button>
+            </div>
+          )}
+
+          {/* Requirement 4: Alert Banner for Suspended Ads due to expired plan (masqué si forfait actif) */}
+          {suspendedQuotaAds.length > 0 && !isSubscriptionActive && !isExempt && (
             <div className="bg-amber-50 border-2 border-amber-300 rounded-3xl p-5 shadow-xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-start gap-3.5">
                 <div className="w-11 h-11 rounded-2xl bg-amber-100 text-amber-700 border border-amber-300 flex items-center justify-center shrink-0">
@@ -1369,6 +1604,28 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                             <Eye className="w-3 h-3 text-blue-600" />
                             {ad.viewsCount || 0} vue{(ad.viewsCount || 0) > 1 ? 's' : ''}
                           </span>
+                          {((ad.whatsappClicks || 0) > 0 || (ad.phoneClicks || 0) > 0 || (ad.portalClicks || 0) > 0) && (
+                            <span className="flex items-center gap-2 text-[10px] font-bold text-slate-600">
+                              {(ad.whatsappClicks || 0) > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-emerald-700" title="Clics WhatsApp">
+                                  <MessageCircle className="w-3 h-3" />
+                                  {ad.whatsappClicks}
+                                </span>
+                              )}
+                              {(ad.phoneClicks || 0) > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-sky-700" title="Clics Appel">
+                                  <Phone className="w-3 h-3" />
+                                  {ad.phoneClicks}
+                                </span>
+                              )}
+                              {(ad.portalClicks || 0) > 0 && (
+                                <span className="inline-flex items-center gap-0.5 text-indigo-700" title="Clics Portail">
+                                  <ExternalLink className="w-3 h-3" />
+                                  {ad.portalClicks}
+                                </span>
+                              )}
+                            </span>
+                          )}
                           {isActive && (
                             <span className="font-bold text-slate-800 flex items-center gap-1">
                               <Clock className="w-3 h-3 text-amber-600" />
@@ -1429,24 +1686,37 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                           </button>
                         )}
                         {ad.status === 'SUSPENDED' && (!ad.suspensionReason || ad.suspensionReason === 'FORFAIT_EXPIRE_QUOTA') && (
-                          <>
+                          (isSubscriptionActive || isExempt) && activeAdsCount < maxQuota ? (
                             <button
-                              onClick={() => setAdToReactivate(ad)}
-                              className="min-h-[44px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
-                              title="Payer la réactivation à l'unité selon vos jours restants gelés"
+                              type="button"
+                              disabled={reactivatingFreeAdId === ad.id}
+                              onClick={() => handleReactivateFree(ad)}
+                              className="min-h-[44px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                              title="Réactiver gratuitement dans le cadre de votre forfait actif"
                             >
-                              <CreditCard className="w-3.5 h-3.5 text-amber-300" />
-                              <span>Réactiver</span>
+                              <RefreshCw className={`w-3.5 h-3.5 ${reactivatingFreeAdId === ad.id ? 'animate-spin' : ''}`} />
+                              <span>Renouveler (gratuit)</span>
                             </button>
-                            <button
-                              onClick={() => setDashboardTab('SUBSCRIPTIONS')}
-                              className="min-h-[44px] px-3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
-                              title="Renouveler votre forfait pour réactiver toutes vos annonces"
-                            >
-                              <Crown className="w-3.5 h-3.5 fill-slate-950" />
-                              <span>Forfait</span>
-                            </button>
-                          </>
+                          ) : (
+                            <>
+                              <button
+                                onClick={() => setAdToReactivate(ad)}
+                                className="min-h-[44px] px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                                title="Payer la réactivation à l'unité selon vos jours restants gelés"
+                              >
+                                <CreditCard className="w-3.5 h-3.5 text-amber-300" />
+                                <span>Réactiver</span>
+                              </button>
+                              <button
+                                onClick={() => setDashboardTab('SUBSCRIPTIONS')}
+                                className="min-h-[44px] px-3 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs rounded-xl transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
+                                title="Renouveler votre forfait pour réactiver vos annonces"
+                              >
+                                <Crown className="w-3.5 h-3.5 fill-slate-950" />
+                                <span>Forfait</span>
+                              </button>
+                            </>
+                          )
                         )}
 
                         {/* Requirement 6: Boost to top button */}
@@ -1779,6 +2049,17 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         </div>
       )}
 
+      {/* TAB: NOTIFICATIONS, ALERTS, APPLICATIONS & TEAM */}
+      {dashboardTab === 'NOTIFICATIONS' && (
+        <DashboardNotificationsTab
+          currentUser={currentUser}
+          notifications={notifications}
+          fcmVapidKey={fcmVapidKey}
+          onNotificationNavigate={onNotificationNavigate}
+          onShowAlert={(msg, type) => showAlert(msg, type)}
+        />
+      )}
+
       {/* TAB 3: PERSONAL INFORMATION & SECURITY (Requirement 3c) */}
       {dashboardTab === 'PROFILE' && (
         <div className="space-y-6">
@@ -2063,6 +2344,278 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 </div>
               </form>
             </div>
+          </div>
+
+          {/* Card 3: Espace & Certification Employeur / Entreprise */}
+          <div className="bg-white rounded-3xl p-6 border border-blue-200 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-blue-100 text-blue-700">
+                  <Building2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="font-black text-sm text-slate-900 uppercase tracking-wide">
+                    Espace Employeur / Entreprise Vérifié
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Accès aux CV réservés Employeurs, publication sans numéro obligatoire, lien portail externe et jusqu'à 3 numéros de contact.
+                  </p>
+                </div>
+              </div>
+              {currentUser.isVerifiedEmployer || currentUser.businessVerificationStatus === 'VERIFIED' ? (
+                currentUser.isEmployerBadgePaused ? (
+                  <span className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase px-3 py-1 rounded-full inline-flex items-center gap-1 self-start">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Badge en pause</span>
+                  </span>
+                ) : (
+                  <span className="bg-blue-100 text-blue-900 border border-blue-300 text-[10px] font-black uppercase px-3 py-1 rounded-full inline-flex items-center gap-1 self-start">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-600" />
+                    <span>Entreprise Vérifiée</span>
+                  </span>
+                )
+              ) : currentUser.businessVerificationStatus === 'EXPIRED' ? (
+                <span className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase px-3 py-1 rounded-full inline-flex items-center gap-1 self-start">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Justificatif expiré</span>
+                </span>
+              ) : currentUser.businessVerificationStatus === 'PENDING' ? (
+                <span className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-black uppercase px-3 py-1 rounded-full inline-flex items-center gap-1 self-start">
+                  <Clock className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Vérification en cours</span>
+                </span>
+              ) : currentUser.businessVerificationStatus === 'REJECTED' ? (
+                <span className="bg-red-100 text-red-900 border border-red-300 text-[10px] font-black uppercase px-3 py-1 rounded-full inline-flex items-center gap-1 self-start">
+                  <XCircle className="w-3.5 h-3.5 text-red-600" />
+                  <span>Dossier refusé</span>
+                </span>
+              ) : (
+                <span className="bg-slate-100 text-slate-600 border border-slate-200 text-[10px] font-bold uppercase px-3 py-1 rounded-full self-start">
+                  Compte Standard
+                </span>
+              )}
+            </div>
+
+            {currentUser.businessRejectionReason && currentUser.businessVerificationStatus === 'REJECTED' && (
+              <div className="bg-red-50 border border-red-200 text-red-800 text-xs p-3 rounded-xl flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Motif du rejet :</strong> {currentUser.businessRejectionReason}
+                </div>
+              </div>
+            )}
+
+            {empSuccess && (
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs p-3 rounded-xl flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{empSuccess}</span>
+              </div>
+            )}
+            {empError && (
+              <div className="bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-xl flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{empError}</span>
+              </div>
+            )}
+
+            {(currentUser.isVerifiedEmployer || currentUser.businessVerificationStatus === 'VERIFIED') &&
+              (currentUser.isEmployerBadgePaused || currentUser.proofGraceUntil) && (
+                <div className="bg-amber-50 border border-amber-300 text-amber-950 text-xs p-3.5 rounded-xl flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    {currentUser.isEmployerBadgePaused ? (
+                      <p>
+                        <strong>Badge Employeur temporairement en pause :</strong> la période de grâce de 14 jours après l'expiration de votre justificatif est écoulée. Vos annonces restent actives, mais renouvelez votre justificatif pour réactiver le badge.
+                      </p>
+                    ) : (
+                      <p>
+                        <strong>Renouvellement requis :</strong> votre justificatif entreprise arrive à échéance
+                        {currentUser.proofExpiresAt ? ` (${new Date(currentUser.proofExpiresAt).toLocaleDateString('fr-FR')})` : ''}.
+                        {currentUser.proofGraceUntil ? ` Période de grâce jusqu'au ${new Date(currentUser.proofGraceUntil).toLocaleDateString('fr-FR')}.` : ''}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
+            {currentUser.businessVerificationStatus === 'EXPIRED' && (
+              <div className="bg-amber-50 border border-amber-300 text-amber-950 text-xs p-3.5 rounded-xl flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Justificatif expiré :</strong> veuillez téléverser un nouveau justificatif ci-dessous pour rétablir votre badge Employeur / Entreprise vérifié. Vos annonces existantes restent en ligne.
+                </div>
+              </div>
+            )}
+
+            {currentUser.isVerifiedEmployer || currentUser.businessVerificationStatus === 'VERIFIED' ? (
+              <div className="space-y-4">
+                <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
+                  <div className="space-y-1 text-blue-950">
+                    <p><strong>Téléphone entreprise :</strong> {currentUser.companyPhone || currentUser.contactPhone}</p>
+                    <p><strong>Adresse :</strong> {currentUser.businessAddress}</p>
+                    {currentUser.businessRegistrationNumber && (
+                      <p><strong>Immatriculation :</strong> {currentUser.businessRegistrationNumber}</p>
+                    )}
+                    <p>
+                      <strong>Validité justificatif :</strong>{' '}
+                      {currentUser.proofExpiresAt
+                        ? new Date(currentUser.proofExpiresAt).toLocaleDateString('fr-FR')
+                        : "Sans date d'expiration"}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2 shrink-0">
+                    {(currentUser.companySlug || currentUser.companyId || currentUser.id) && onOpenCompanyPage && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenCompanyPage(currentUser.companySlug || currentUser.companyId || currentUser.id)}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Voir ma vitrine</span>
+                      </button>
+                    )}
+                    {currentUser.businessProofUrl && (
+                      <button
+                        type="button"
+                        disabled={isOpeningDocPreview}
+                        onClick={() => handleOpenSignedDocPreview(currentUser.businessProofUrl!, 'business_verifications')}
+                        className="px-4 py-2 bg-white hover:bg-blue-100 text-blue-800 border border-blue-200 rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {isOpeningDocPreview ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+                        <span>Voir mon justificatif</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {(!currentUser.companyRole || currentUser.companyRole === 'OWNER') && (
+                  <CompanyShowcaseEditor
+                    currentUser={currentUser}
+                    onOpenCompanyPage={onOpenCompanyPage}
+                    onShowAlert={(msg, type) => showAlert(msg, type)}
+                  />
+                )}
+              </div>
+            ) : currentUser.businessVerificationStatus === 'PENDING' ? (
+              <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-amber-950">
+                <div className="space-y-1">
+                  <p className="font-bold">Votre demande Employeur / Entreprise est en cours d'examen.</p>
+                  <p className="text-[11px] text-amber-800">
+                    Vous pouvez utiliser le site et publier des annonces normalement pendant la vérification de votre justificatif ({currentUser.businessProofType || 'RCCM'}).
+                  </p>
+                </div>
+                {currentUser.businessProofUrl && (
+                  <button
+                    type="button"
+                    disabled={isOpeningDocPreview}
+                    onClick={() => handleOpenSignedDocPreview(currentUser.businessProofUrl!, 'business_verifications')}
+                    className="px-4 py-2 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-xl font-bold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    {isOpeningDocPreview ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileText className="w-3.5 h-3.5" />}
+                    <span>Consulter le justificatif</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <form onSubmit={handleSubmitEmployerVerification} className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Téléphone officiel de l'entreprise *
+                    </label>
+                    <input
+                      type="tel"
+                      value={empCompanyPhone}
+                      onChange={(e) => setEmpCompanyPhone(e.target.value)}
+                      placeholder="Ex: +241 77 00 11 22"
+                      className="w-full px-3 py-2 text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-blue-500"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      N° RCCM / NIF (facultatif)
+                    </label>
+                    <input
+                      type="text"
+                      value={empRegNumber}
+                      onChange={(e) => setEmpRegNumber(e.target.value)}
+                      placeholder="Ex: GA-LBV-2024-B..."
+                      className="w-full px-3 py-2 text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                    Adresse professionnelle valide *
+                  </label>
+                  <input
+                    type="text"
+                    value={empBusinessAddress}
+                    onChange={(e) => setEmpBusinessAddress(e.target.value)}
+                    placeholder="Ex: Quartier Batterie IV, Libreville"
+                    className="w-full px-3 py-2 text-xs font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-blue-500"
+                    required
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Nature du justificatif *
+                    </label>
+                    <select
+                      value={empProofType}
+                      onChange={(e) => setEmpProofType(e.target.value as EmployerProofType)}
+                      className="w-full text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl px-3 py-2.5 focus:bg-white focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="RCCM">Registre du Commerce (RCCM)</option>
+                      <option value="CONTRAT">Contrat / Mandat commercial</option>
+                      <option value="PATENTE">Patente / Agrément</option>
+                      <option value="AUTRE">Autre pièce officielle</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Pièce justificative * (JPG, PNG, PDF • max 10 Mo)
+                    </label>
+                    <label className="cursor-pointer flex items-center gap-2 px-3 py-2 bg-blue-50/70 border border-dashed border-blue-400 rounded-xl text-xs font-bold text-blue-900 hover:bg-blue-50 transition-colors">
+                      <Upload className="w-4 h-4 text-blue-600 shrink-0" />
+                      <span className="truncate">
+                        {empProofFile ? empProofFile.name : 'Téléverser le justificatif entreprise'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,application/pdf"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) return;
+                          if (f.size > 10 * 1024 * 1024) {
+                            setEmpError('Le fichier ne doit pas dépasser 10 Mo.');
+                            return;
+                          }
+                          setEmpError(null);
+                          setEmpProofFile(f);
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={empSubmitting}
+                    className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-extrabold rounded-xl shadow-md transition-all flex items-center gap-2 cursor-pointer"
+                  >
+                    {empSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Building2 className="w-4 h-4" />}
+                    <span>Soumettre mon dossier Employeur / Entreprise</span>
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
@@ -2384,6 +2937,41 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </button>
             </div>
 
+            <CouponCodeBox
+              appliedCode={dashCouponCode}
+              onApplyCode={async (code) => {
+                setDashCouponCode(code);
+                setDashCouponError(null);
+                setDashQuoteLoading(true);
+                try {
+                  const q = await previewQuote({
+                    productId: itemToPurchase.type === 'SUBSCRIPTION' ? `SUB_${itemToPurchase.tier}` : itemToPurchase.packType,
+                    metadata: {
+                      type: itemToPurchase.type,
+                      tier: itemToPurchase.tier,
+                      packType: itemToPurchase.packType,
+                      boostCount: itemToPurchase.boostCount,
+                      couponCode: code,
+                    },
+                  });
+                  setDashQuote(q);
+                } catch (err: any) {
+                  setDashCouponError(err?.message || 'Code promo invalide.');
+                  setDashQuote(null);
+                } finally {
+                  setDashQuoteLoading(false);
+                }
+              }}
+              onClearCode={() => {
+                setDashCouponCode('');
+                setDashCouponError(null);
+                setDashQuote(null);
+              }}
+              appliedPromo={dashQuote?.appliedPromo}
+              loading={dashQuoteLoading}
+              error={dashCouponError}
+            />
+
             <MobilePaymentSimulator
               productId={itemToPurchase.type === 'SUBSCRIPTION' ? `SUB_${itemToPurchase.tier}` : itemToPurchase.packType}
               metadata={{
@@ -2391,15 +2979,22 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 tier: itemToPurchase.tier,
                 packType: itemToPurchase.packType,
                 boostCount: itemToPurchase.boostCount,
+                ...(dashCouponCode && !dashCouponError ? { couponCode: dashCouponCode } : {}),
               }}
-              amount={itemToPurchase.price}
+              amount={dashQuote?.amount ?? itemToPurchase.price}
               itemDescription={itemToPurchase.title}
               onSuccess={(info) => {
                 setIsWaitingPayment(false);
+                setDashCouponCode('');
+                setDashCouponError(null);
+                setDashQuote(null);
                 handlePurchaseSuccess(info);
               }}
               onCancel={() => {
                 setIsWaitingPayment(false);
+                setDashCouponCode('');
+                setDashCouponError(null);
+                setDashQuote(null);
                 setItemToPurchase(null);
               }}
               onPaymentPendingChange={setIsWaitingPayment}

@@ -45,21 +45,37 @@ import {
   Loader2,
   Ban,
   Globe,
+  Tag,
+  Activity,
+  Building2,
+  Bell,
 } from 'lucide-react';
 import { signOut, EmailAuthProvider, reauthenticateWithCredential } from 'firebase/auth';
 import { doc, setDoc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
-import { Ad, AdReport, MainCategory, ModerationLog, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
+import { Ad, AdReport, ActivityJournalEntry, AdminNotificationItem, MainCategory, ModerationLog, PromotionItem, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from '../types';
 import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
+import { isValidPrivateDocumentRef, resolveSignedDocumentUrl } from '../utils/privateDocs';
 import { resolveComingSoonFlag } from '../utils/comingSoon';
-import { getFirebaseQuotaComparison, DEFAULT_QUOTA_COMPARISON, getTodayString, trackSmsSent, trackDownloadRequest, resetSmsCounters, resetDownloadCounters } from '../services/platformMetrics';
+import {
+  getFirebaseQuotaComparison,
+  DEFAULT_QUOTA_COMPARISON,
+  getTodayString,
+  trackDownloadRequest,
+  resetSmsCounters,
+  resetDownloadCounters,
+  fetchExactStorageMetrics,
+  type ExactStorageMetrics,
+} from '../services/platformMetrics';
 import { RealTimeAnalytics } from './RealTimeAnalytics';
 import { LogoutConfirmModal } from './LogoutConfirmModal';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import { InfobipAdminPanel } from './InfobipAdminPanel';
+import { PromotionsAdminPanel } from './PromotionsAdminPanel';
+import { ActivityJournalPanel } from './ActivityJournalPanel';
 import { BizboosterLogo } from './BizboosterLogo';
 import { withGlobalLoading } from '../utils/loadingManager';
 
@@ -70,6 +86,9 @@ interface AdminPanelProps {
   reports?: AdReport[];
   payments?: any[];
   moderationLogs?: ModerationLog[];
+  activityLogs?: ActivityJournalEntry[];
+  promotions?: PromotionItem[];
+  adminNotifications?: AdminNotificationItem[];
   onApproveAd: (adId: string) => Promise<void> | void;
   onRejectAd: (adId: string, reason: string) => Promise<void> | void;
   onSuspendAd?: (adId: string, reason: string) => Promise<void> | void;
@@ -80,6 +99,10 @@ interface AdminPanelProps {
   onToggleExemption?: (userId: string, isExempt: boolean) => Promise<void> | void;
   onApproveKyc?: (userId: string) => Promise<void> | void;
   onRejectKyc?: (userId: string, reason: string) => Promise<void> | void;
+  onApproveEmployer?: (userId: string, proofExpiresAt?: string | null) => Promise<void> | void;
+  onRejectEmployer?: (userId: string, reason: string) => Promise<void> | void;
+  onMarkAdminNotificationRead?: (notifId: string) => Promise<void> | void;
+  onMarkAllAdminNotificationsRead?: () => Promise<void> | void;
   onLogKycView?: (userId: string) => Promise<void> | void;
   onUpdateUserSubscription?: (userId: string, tier: SubscriptionTier) => Promise<void> | void;
   onUpdateUserBoosters?: (userId: string, count: number) => Promise<void> | void;
@@ -88,6 +111,7 @@ interface AdminPanelProps {
   onDismissReport?: (reportId: string, notes?: string) => Promise<void> | void;
   onDeleteReportedAd?: (adId: string, reportId: string) => Promise<void> | void;
   onBanUser?: (userId: string, reason?: string) => Promise<void> | void;
+  onDeleteUserAccount?: (userId: string, reason?: string) => Promise<void> | void;
 }
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
@@ -97,6 +121,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   reports = [],
   payments = [],
   moderationLogs = [],
+  activityLogs = [],
+  promotions = [],
+  adminNotifications = [],
   onApproveAd,
   onRejectAd,
   onSuspendAd,
@@ -107,6 +134,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onToggleExemption,
   onApproveKyc,
   onRejectKyc,
+  onApproveEmployer,
+  onRejectEmployer,
+  onMarkAdminNotificationRead,
+  onMarkAllAdminNotificationsRead,
   onLogKycView,
   onUpdateUserSubscription,
   onUpdateUserBoosters,
@@ -115,6 +146,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onDismissReport,
   onDeleteReportedAd,
   onBanUser,
+  onDeleteUserAccount,
 }) => {
   const isSuper = isUserSuperAdmin(currentUser);
 
@@ -194,6 +226,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       );
 
       setShowTestAds(nextVal);
+      httpsCallable(functions, 'logAdminAction')({
+        action: 'PUBLIC_CONFIG_UPDATED',
+        summary: `Affichage des annonces de test ${nextVal ? 'activé' : 'désactivé'}`,
+        targetId: 'public_config',
+        targetLabel: 'Annonces de test',
+        metadata: { field: 'showTestAds', value: nextVal },
+        sensitive: false,
+      }).catch(() => {});
       try {
         localStorage.setItem('bizbooster_show_test_ads', String(nextVal));
         window.dispatchEvent(new CustomEvent('bizbooster_test_ads_toggled', { detail: { showTestAds: nextVal } }));
@@ -231,6 +271,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         { merge: true }
       );
       setComingSoonMode(nextVal);
+      httpsCallable(functions, 'logAdminAction')({
+        action: 'PUBLIC_CONFIG_UPDATED',
+        summary: `Mode « Bientôt en ligne » ${nextVal ? 'activé' : 'désactivé'}`,
+        targetId: 'public_config',
+        targetLabel: 'Mode Bientôt en ligne',
+        metadata: { field: 'comingSoon', value: nextVal },
+        sensitive: true,
+      }).catch(() => {});
       try {
         localStorage.setItem('bizbooster_coming_soon', String(nextVal));
         window.dispatchEvent(new CustomEvent('bizbooster_coming_soon_toggled', { detail: { comingSoon: nextVal } }));
@@ -257,17 +305,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  // Active Admin Tab: 'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'
-  const [activeTab, setActiveTab] = useState<'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP'>('MODERATION');
+  // Active Admin Tab
+  const [activeTab, setActiveTab] = useState<
+    'MODERATION' | 'OBSERVATOIRE' | 'ADVERTISERS' | 'REPORTS' | 'SCALABILITY' | 'PAYMENTS' | 'INFOBIP' | 'PROMOTIONS' | 'JOURNAL'
+  >('MODERATION');
 
-  // Point 4: Métriques temps réel de scalabilité et comparaison quota Firebase Spark/Blaze
+  // Modale de suppression complète de compte par Super Admin (mot de passe requis)
+  const [deleteAccountModal, setDeleteAccountModal] = useState<{
+    user: UserProfile | null;
+    password: string;
+    reason: string;
+    loading: boolean;
+    error: string | null;
+  }>({ user: null, password: '', reason: '', loading: false, error: null });
+
+  const handleConfirmDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = deleteAccountModal.user;
+    if (!target || !onDeleteUserAccount || !auth.currentUser || !currentUser) return;
+    if (!deleteAccountModal.password) {
+      setDeleteAccountModal((prev) => ({
+        ...prev,
+        error: 'Veuillez saisir votre mot de passe Super Administrateur.',
+      }));
+      return;
+    }
+
+    setDeleteAccountModal((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const phoneDigits = (currentUser.phoneNumber || currentUser.contactPhone || '').replace(/\D/g, '');
+      const email = auth.currentUser.email || (phoneDigits ? `${phoneDigits}@bizbooster.ga` : '');
+      if (!email) {
+        setDeleteAccountModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: 'Identifiant email introuvable pour vérifier le mot de passe.',
+        }));
+        return;
+      }
+      const cred = EmailAuthProvider.credential(email, deleteAccountModal.password);
+      await reauthenticateWithCredential(auth.currentUser, cred);
+      await auth.currentUser.getIdToken(true);
+      await onDeleteUserAccount(target.id, deleteAccountModal.reason.trim() || undefined);
+      setDeleteAccountModal({ user: null, password: '', reason: '', loading: false, error: null });
+    } catch (err: any) {
+      const msg =
+        err?.code === 'auth/wrong-password' || err?.code === 'auth/invalid-credential'
+          ? 'Mot de passe Super Administrateur incorrect.'
+          : err?.message || 'Échec de la suppression du compte.';
+      setDeleteAccountModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: msg,
+      }));
+    }
+  };
+
+  // Métriques temps réel de scalabilité et comparaison quota Firebase
   const [metricsTick, setMetricsTick] = useState(0);
   const [liveScalabilityMetrics, setLiveScalabilityMetrics] = useState<{
     smsSentToday?: number;
     smsSentAllTime?: number;
     totalDownloadRequests?: number;
     totalDownloadBandwidthBytes?: number;
+    totalDownloadRequestsAllTime?: number;
+    totalDownloadBandwidthBytesAllTime?: number;
   }>({});
+  const [exactStorageMetrics, setExactStorageMetrics] = useState<ExactStorageMetrics | null>(null);
+  const [exactStorageLoading, setExactStorageLoading] = useState(false);
+  const [exactStorageError, setExactStorageError] = useState<string | null>(null);
 
   // Configuration Passerelle de Paiement (myPvit par défaut + SingPay en repli)
   const [defaultGateway, setDefaultGateway] = useState<'mypvit' | 'singpay'>('mypvit');
@@ -468,22 +574,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         ]);
 
         if (!sandboxUnsubsRef.current[ref]) {
-          sandboxUnsubsRef.current[ref] = onSnapshot(doc(db, 'payments', ref), (snap) => {
-            if (!snap.exists()) return;
-            const d = snap.data() || {};
-            setSandboxLocalTests((prev) =>
-              prev.map((item) =>
-                item.reference === ref
-                  ? {
-                      ...item,
-                      status: String(d.status || item.status),
-                      transactionId: d.mypvitTransactionId || item.transactionId,
-                      message: d.errorReason || d.providerStatus || item.message,
-                    }
-                  : item
-              )
-            );
-          });
+          sandboxUnsubsRef.current[ref] = onSnapshot(
+            doc(db, 'payments', ref),
+            (snap) => {
+              if (!snap.exists()) return;
+              const d = snap.data() || {};
+              setSandboxLocalTests((prev) =>
+                prev.map((item) =>
+                  item.reference === ref
+                    ? {
+                        ...item,
+                        status: String(d.status || item.status),
+                        transactionId: d.mypvitTransactionId || item.transactionId,
+                        message: d.errorReason || d.providerStatus || item.message,
+                      }
+                    : item
+                )
+              );
+            },
+            (err) => {
+              console.warn('Sandbox payment listener error:', err?.message);
+              setSandboxError("Impossible de suivre le statut temps réel du paiement sandbox.");
+            }
+          );
         }
       }
     } catch (err: any) {
@@ -659,9 +772,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   }, [isSuper, loadGatewayConfig]);
 
-  // Si un non-super admin se retrouve sur l'onglet PAYMENTS ou INFOBIP, redirection automatique vers MODERATION
+  // Si un non-super admin se retrouve sur un onglet réservé au Super Admin, redirection automatique vers MODERATION
   useEffect(() => {
-    if (!isSuper && (activeTab === 'PAYMENTS' || activeTab === 'INFOBIP')) {
+    if (!isSuper && (activeTab === 'PAYMENTS' || activeTab === 'INFOBIP' || activeTab === 'PROMOTIONS')) {
       setActiveTab('MODERATION');
     }
   }, [isSuper, activeTab]);
@@ -1006,7 +1119,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    // S-07 & I-04 : Ne souscrire aux métriques de scalabilité que si SUPER ADMIN et sur l'onglet SCALABILITY
+    // S-07 : Ne souscrire aux métriques de scalabilité que si SUPER ADMIN et sur l'onglet SCALABILITY
     if (!isSuper || activeTab !== 'SCALABILITY') return;
 
     const unsub = onSnapshot(
@@ -1015,23 +1128,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         if (snap.exists()) {
           const data = snap.data();
           const today = getTodayString();
-          const isToday = data.todayDate === today;
-          const todayCount = isToday ? Number(data.smsSentToday) || 0 : 0;
+          const isSmsToday = data.todayDate === today;
+          const todayCount = isSmsToday ? Number(data.smsSentToday) || 0 : 0;
           const allTimeCount = Number(data.smsSentAllTime) || 0;
-          const downloadReqCount = Number(data.totalDownloadRequests) || 0;
-          const downloadBandwidthBytes = Number(data.totalDownloadBandwidthBytes) || 0;
+          const isDownloadToday = !data.downloadTodayDate || data.downloadTodayDate === today;
+          const downloadReqAllTime = Number(data.totalDownloadRequests) || 0;
+          const downloadBytesAllTime = Number(data.totalDownloadBandwidthBytes) || 0;
+          const downloadReqToday = isDownloadToday ? downloadReqAllTime : 0;
+          const downloadBytesToday = isDownloadToday ? downloadBytesAllTime : 0;
 
           setLiveScalabilityMetrics({
             smsSentToday: todayCount,
             smsSentAllTime: allTimeCount,
-            totalDownloadRequests: downloadReqCount,
-            totalDownloadBandwidthBytes: downloadBandwidthBytes,
+            totalDownloadRequests: downloadReqToday,
+            totalDownloadBandwidthBytes: downloadBytesToday,
+            totalDownloadRequestsAllTime: downloadReqAllTime,
+            totalDownloadBandwidthBytesAllTime: downloadBytesAllTime,
           });
           localStorage.setItem('bizbooster_sms_sent_date', today);
           localStorage.setItem('bizbooster_sms_sent_today', String(todayCount));
           localStorage.setItem('bizbooster_sms_sent_all_time', String(allTimeCount));
-          localStorage.setItem('bizbooster_download_requests_count', String(downloadReqCount));
-          localStorage.setItem('bizbooster_download_bandwidth_bytes', String(downloadBandwidthBytes));
+          localStorage.setItem('bizbooster_download_requests_count', String(downloadReqToday));
+          localStorage.setItem('bizbooster_download_bandwidth_bytes', String(downloadBytesToday));
         }
       },
       (err) => {
@@ -1041,12 +1159,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return () => unsub();
   }, [isSuper, activeTab]);
 
+  useEffect(() => {
+    if (!isSuper || activeTab !== 'SCALABILITY') return;
+    let active = true;
+    setExactStorageLoading(true);
+    setExactStorageError(null);
+    fetchExactStorageMetrics()
+      .then((metrics) => {
+        if (active) setExactStorageMetrics(metrics);
+      })
+      .catch((err: any) => {
+        if (active) {
+          setExactStorageError(err?.message || 'Impossible de lire les métriques exactes du bucket.');
+        }
+      })
+      .finally(() => {
+        if (active) setExactStorageLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isSuper, activeTab, metricsTick]);
+
   const quotaComparison = useMemo(() => {
     if (!isSuper || activeTab !== 'SCALABILITY') {
       return DEFAULT_QUOTA_COMPARISON;
     }
-    return getFirebaseQuotaComparison(ads, users, liveScalabilityMetrics);
-  }, [isSuper, activeTab, ads, users, metricsTick, liveScalabilityMetrics]);
+    return getFirebaseQuotaComparison(ads, users, liveScalabilityMetrics, exactStorageMetrics);
+  }, [isSuper, activeTab, ads, users, liveScalabilityMetrics, exactStorageMetrics]);
 
   // Moderation filters
   type ModerationStatusFilter = 'PENDING' | 'PRIORITY' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED' | 'EXPIRED' | 'PENDING_PAYMENT' | 'ALL';
@@ -1062,7 +1202,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   type AdvertiserSortOption = 'DATE_DESC' | 'DATE_ASC' | 'NAME_ASC' | 'TIER_DESC' | 'ADS_DESC' | 'REVENUE_DESC';
   const [advSortBy, setAdvSortBy] = useState<AdvertiserSortOption>('DATE_DESC');
   const [advSearchQuery, setAdvSearchQuery] = useState('');
-  const [advKycFilter, setAdvKycFilter] = useState<'ALL' | 'EXEMPT' | 'VERIFIED' | 'PENDING' | 'NOT_SUBMITTED' | 'REJECTED'>('ALL');
+  const [advKycFilter, setAdvKycFilter] = useState<'ALL' | 'EXEMPT' | 'VERIFIED' | 'PENDING' | 'EMPLOYER_PENDING' | 'NOT_SUBMITTED' | 'REJECTED'>('ALL');
 
   // Reports filters (Point 4: Trier par)
   const [reportStatusFilter, setReportStatusFilter] = useState<'ALL' | 'PENDING' | 'RESOLVED' | 'DISMISSED'>('PENDING');
@@ -1100,10 +1240,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // KYC review modal (B-12 : valeur initiale alignée sur KYC_PRESET_REASONS[0])
   const [previewKycUser, setPreviewKycUser] = useState<UserProfile | null>(null);
+  const [kycSignedUrl, setKycSignedUrl] = useState<string | null>(null);
+  const [kycDocLoading, setKycDocLoading] = useState(false);
   const [kycImageLoaded, setKycImageLoaded] = useState(false);
   const [kycImageError, setKycImageError] = useState(false);
+  const [kycDocErrorMsg, setKycDocErrorMsg] = useState<string | null>(null);
   const [rejectingKycUser, setRejectingKycUser] = useState<UserProfile | null>(null);
   const [kycRejectionReason, setKycRejectionReason] = useState(KYC_PRESET_REASONS[0]);
+
+  // Employer / Business review modal & admin notification drawer
+  const [previewEmployerUser, setPreviewEmployerUser] = useState<UserProfile | null>(null);
+  const [employerSignedUrl, setEmployerSignedUrl] = useState<string | null>(null);
+  const [employerDocLoading, setEmployerDocLoading] = useState(false);
+  const [employerDocLoaded, setEmployerDocLoaded] = useState(false);
+  const [employerDocError, setEmployerDocError] = useState(false);
+  const [employerDocErrorMsg, setEmployerDocErrorMsg] = useState<string | null>(null);
+  const [employerNoExpiry, setEmployerNoExpiry] = useState(true);
+  const [employerExpiryDate, setEmployerExpiryDate] = useState('');
+  const [rejectingEmployerUser, setRejectingEmployerUser] = useState<UserProfile | null>(null);
+  const [employerRejectionReason, setEmployerRejectionReason] = useState(
+    'Justificatif entreprise illisible, expiré ou non conforme (RCCM, NIF, contrat ou attestation requis).'
+  );
+  const [isAdminNotifOpen, setIsAdminNotifOpen] = useState(false);
 
   const onLogKycViewRef = useRef(onLogKycView);
   useEffect(() => {
@@ -1112,26 +1270,124 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const loggedKycViewUidRef = useRef<string | null>(null);
 
-  // S-14 : Réinitialisation et journalisation de la consultation de pièce d'identité (R2, R4)
+  // S-14 : Résolution d'URL signée éphémère & journalisation de la consultation de pièce d'identité
   useEffect(() => {
+    let active = true;
+    let createdBlobUrl: string | null = null;
     if (previewKycUser) {
+      setKycImageLoaded(false);
+      setKycImageError(false);
+      setKycDocErrorMsg(null);
+      setKycSignedUrl(null);
       if (loggedKycViewUidRef.current !== previewKycUser.id) {
         loggedKycViewUidRef.current = previewKycUser.id;
-        setKycImageLoaded(false);
-        setKycImageError(false);
-        if (!isValidStorageUrl(previewKycUser.idDocumentUrl)) {
-          setKycImageError(true);
-        }
         if (onLogKycViewRef.current) {
           Promise.resolve(onLogKycViewRef.current(previewKycUser.id)).catch((err) => {
             console.warn('Erreur logKycView:', err);
           });
         }
       }
+      if (!previewKycUser.idDocumentUrl || !isValidPrivateDocumentRef(previewKycUser.idDocumentUrl, ['kyc'])) {
+        setKycImageError(true);
+        setKycDocErrorMsg('Référence KYC invalide ou non sécurisée.');
+      } else {
+        setKycDocLoading(true);
+        resolveSignedDocumentUrl({
+          pathOrUrl: previewKycUser.idDocumentUrl,
+          folder: 'kyc',
+        })
+          .then((signed) => {
+            if (!active) {
+              if (signed.startsWith('blob:')) URL.revokeObjectURL(signed);
+              return;
+            }
+            if (signed.startsWith('blob:')) createdBlobUrl = signed;
+            setKycSignedUrl(signed);
+            if ((previewKycUser.idDocumentUrl || '').toLowerCase().includes('.pdf')) {
+              setKycImageLoaded(true);
+            }
+          })
+          .catch((err: any) => {
+            if (active) {
+              setKycImageError(true);
+              setKycDocErrorMsg(err?.message || 'Impossible de charger la pièce KYC.');
+            }
+          })
+          .finally(() => {
+            if (active) setKycDocLoading(false);
+          });
+      }
     } else {
       loggedKycViewUidRef.current = null;
+      setKycSignedUrl(null);
+      setKycDocLoading(false);
+      setKycDocErrorMsg(null);
     }
+    return () => {
+      active = false;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
   }, [previewKycUser?.id]);
+
+  // Résolution d'URL signée pour les justificatifs Employeur / Entreprise
+  useEffect(() => {
+    let active = true;
+    let createdBlobUrl: string | null = null;
+    if (previewEmployerUser) {
+      setEmployerDocLoaded(false);
+      setEmployerDocError(false);
+      setEmployerDocErrorMsg(null);
+      setEmployerSignedUrl(null);
+      if (previewEmployerUser.proofExpiresAt) {
+        setEmployerNoExpiry(false);
+        setEmployerExpiryDate(previewEmployerUser.proofExpiresAt.slice(0, 10));
+      } else {
+        setEmployerNoExpiry(true);
+        setEmployerExpiryDate('');
+      }
+      if (
+        !previewEmployerUser.businessProofUrl ||
+        !isValidPrivateDocumentRef(previewEmployerUser.businessProofUrl, ['business_verifications'])
+      ) {
+        setEmployerDocError(true);
+        setEmployerDocErrorMsg('Référence de justificatif invalide ou non sécurisée.');
+      } else {
+        setEmployerDocLoading(true);
+        resolveSignedDocumentUrl({
+          pathOrUrl: previewEmployerUser.businessProofUrl,
+          folder: 'business_verifications',
+        })
+          .then((signed) => {
+            if (!active) {
+              if (signed.startsWith('blob:')) URL.revokeObjectURL(signed);
+              return;
+            }
+            if (signed.startsWith('blob:')) createdBlobUrl = signed;
+            setEmployerSignedUrl(signed);
+            if ((previewEmployerUser.businessProofUrl || '').toLowerCase().includes('.pdf')) {
+              setEmployerDocLoaded(true);
+            }
+          })
+          .catch((err: any) => {
+            if (active) {
+              setEmployerDocError(true);
+              setEmployerDocErrorMsg(err?.message || 'Impossible de charger le justificatif entreprise.');
+            }
+          })
+          .finally(() => {
+            if (active) setEmployerDocLoading(false);
+          });
+      }
+    } else {
+      setEmployerSignedUrl(null);
+      setEmployerDocLoading(false);
+      setEmployerDocErrorMsg(null);
+    }
+    return () => {
+      active = false;
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+    };
+  }, [previewEmployerUser?.id]);
 
   // I-08 : Constantes déplacées au niveau module dans utils/ads.ts
   const PRESET_REASONS = MODERATION_PRESET_REASONS;
@@ -1229,8 +1485,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
     });
 
+    const testAdIds = new Set(ads.filter((a) => isTestAd(a)).map((a) => a.id));
+    const isTestOrSandboxPayment = (p: any) => {
+      if (!p) return true;
+      if (p.isTest === true || p.isSandbox === true) return true;
+      const env = String(p.environment || p.mode || '').toUpperCase();
+      if (env === 'SANDBOX' || env === 'TEST') return true;
+      const ref = String(p.reference || p.id || '').toUpperCase();
+      if (ref.startsWith('TEST-') || ref.startsWith('SBX-') || ref.startsWith('DEMO-')) return true;
+      if (p.adId && testAdIds.has(String(p.adId))) return true;
+      if (p.metadata?.adId && testAdIds.has(String(p.metadata.adId))) return true;
+      return false;
+    };
     const paymentsTotal = Array.isArray(payments) && payments.length > 0
-      ? payments.filter((p) => p?.status === 'SUCCESS').reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
+      ? payments
+          .filter((p) => p?.status === 'SUCCESS' && !isTestOrSandboxPayment(p))
+          .reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
       : totalRevenue;
 
     return {
@@ -1306,9 +1576,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (moderationSortBy === 'PRIORITY_TIER') {
         const userA = a.userId ? userByIdMap.get(a.userId) : undefined;
         const userB = b.userId ? userByIdMap.get(b.userId) : undefined;
-        const tierA = a.ownerTier || userA?.subscriptionTier || 'STANDARD';
-        const tierB = b.ownerTier || userB?.subscriptionTier || 'STANDARD';
-        const diff = (TIER_WEIGHTS[tierB] || 0) - (TIER_WEIGHTS[tierA] || 0);
+        const tierA = a.isOwnerVip || userA?.isExempt ? 'VIP' : a.ownerTier || userA?.subscriptionTier || 'STANDARD';
+        const tierB = b.isOwnerVip || userB?.isExempt ? 'VIP' : b.ownerTier || userB?.subscriptionTier || 'STANDARD';
+        const diff = (TIER_WEIGHTS[tierB] || 1) - (TIER_WEIGHTS[tierA] || 1);
         if (diff !== 0) return diff;
         return getTime(b.createdAt || b.publishedAt) - getTime(a.createdAt || a.publishedAt);
       }
@@ -1338,6 +1608,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (advKycFilter === 'EXEMPT' && !isExempt) return false;
       if (advKycFilter === 'VERIFIED' && kycStatus !== 'VERIFIED') return false;
       if (advKycFilter === 'PENDING' && kycStatus !== 'PENDING') return false;
+      if (advKycFilter === 'EMPLOYER_PENDING' && u.businessVerificationStatus !== 'PENDING') return false;
       if (advKycFilter === 'NOT_SUBMITTED' && kycStatus !== 'NOT_SUBMITTED') return false;
       if (advKycFilter === 'REJECTED' && kycStatus !== 'REJECTED') return false;
 
@@ -1418,6 +1689,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const pendingKycCount = useMemo(
     () => users.filter((u) => u.idVerificationStatus === 'PENDING').length,
     [users]
+  );
+
+  const pendingEmployerCount = useMemo(
+    () => users.filter((u) => u.businessVerificationStatus === 'PENDING').length,
+    [users]
+  );
+
+  const unreadAdminNotifCount = useMemo(
+    () => adminNotifications.filter((n) => !n.isRead).length,
+    [adminNotifications]
   );
 
   const [isLogoutConfirmOpen, setIsLogoutConfirmOpen] = useState(false);
@@ -1728,7 +2009,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <BizboosterLogo variant="mark" iconSize={38} className="shrink-0" />
               <div>
                 <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-2 flex-wrap">
-                  <span>BIZBOOSTER Gabon</span>
+                  <span>BIZBOOSTER</span>
                   <span className="text-xs text-emerald-400 font-bold bg-emerald-950/80 border border-emerald-700/60 px-2 py-0.5 rounded-full">
                     {isSuper ? 'Super Administration' : 'Panneau de Modération'}
                   </span>
@@ -1743,6 +2024,91 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {/* Admin Inbox Notifications Bell */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setIsAdminNotifOpen((v) => !v)}
+                className="relative px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                aria-label="Notifications administrateur"
+              >
+                <Bell className="w-4 h-4 text-emerald-400" />
+                {unreadAdminNotifCount > 0 && (
+                  <span className="bg-rose-500 text-white text-[10px] font-black px-1.5 py-0.5 rounded-full min-w-[18px] text-center">
+                    {unreadAdminNotifCount > 99 ? '99+' : unreadAdminNotifCount}
+                  </span>
+                )}
+              </button>
+              {isAdminNotifOpen && (
+                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white text-slate-900 border border-slate-200 rounded-2xl shadow-2xl z-60 overflow-hidden">
+                  <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between">
+                    <span className="text-xs font-black">Boîte de réception Admin</span>
+                    <div className="flex items-center gap-2">
+                      {unreadAdminNotifCount > 0 && onMarkAllAdminNotificationsRead && (
+                        <button
+                          type="button"
+                          onClick={() => { void onMarkAllAdminNotificationsRead(); }}
+                          className="text-[10px] font-bold text-emerald-300 hover:text-emerald-200 cursor-pointer"
+                        >
+                          Tout lire
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsAdminNotifOpen(false)}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="max-h-96 overflow-y-auto divide-y divide-slate-100">
+                    {adminNotifications.length === 0 ? (
+                      <p className="p-6 text-center text-xs text-slate-500">Aucune notification admin.</p>
+                    ) : (
+                      adminNotifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            if (!n.isRead && onMarkAdminNotificationRead) {
+                              void onMarkAdminNotificationRead(n.id);
+                            }
+                            if (n.type === 'EMPLOYER_PENDING') {
+                              setActiveTab('ADVERTISERS');
+                              setAdvKycFilter('EMPLOYER_PENDING');
+                            } else if (n.type === 'KYC_PENDING') {
+                              setActiveTab('ADVERTISERS');
+                              setAdvKycFilter('PENDING');
+                            } else if (n.type === 'NEW_REPORT') {
+                              setActiveTab('REPORTS');
+                            } else if (n.type === 'PAYMENT_NEEDS_REVIEW' && isSuper) {
+                              setActiveTab('PAYMENTS');
+                            } else if (n.type === 'AD_PENDING_REVIEW') {
+                              setActiveTab('MODERATION');
+                            }
+                            setIsAdminNotifOpen(false);
+                          }}
+                          className={`w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors cursor-pointer space-y-0.5 ${
+                            n.isRead ? 'opacity-70' : 'bg-emerald-50/40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-black text-slate-900 truncate">{n.title}</span>
+                            {!n.isRead && <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />}
+                          </div>
+                          <p className="text-[11px] text-slate-600 line-clamp-2">{n.message}</p>
+                          <span className="text-[10px] text-slate-400">
+                            {new Date(n.timestamp).toLocaleString('fr-FR')}
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* Attention signal for pending identity submissions (Point 6) */}
             {pendingKycCount > 0 && (
               <button
@@ -1755,6 +2121,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               >
                 <Clock className="w-4 h-4 text-amber-400" />
                 <span>{pendingKycCount} KYC en attente</span>
+              </button>
+            )}
+
+            {pendingEmployerCount > 0 && (
+              <button
+                onClick={() => {
+                  setActiveTab('ADVERTISERS');
+                  setAdvKycFilter('EMPLOYER_PENDING');
+                }}
+                className="px-3.5 py-2 bg-blue-500/20 hover:bg-blue-500/30 text-blue-200 border border-blue-400/50 rounded-xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer shadow-sm"
+                title="Cliquer pour examiner les dossiers Employeur / Entreprise en attente"
+              >
+                <Building2 className="w-4 h-4 text-blue-300" />
+                <span>{pendingEmployerCount} Employeur{pendingEmployerCount > 1 ? 's' : ''}</span>
               </button>
             )}
 
@@ -1874,6 +2254,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <span>{pendingKycCount} KYC</span>
               </span>
             )}
+            {pendingEmployerCount > 0 && (
+              <span
+                className={`text-[10px] font-black px-2 py-0.5 rounded-full flex items-center gap-1 ${
+                  activeTab === 'ADVERTISERS' ? 'bg-slate-950 text-indigo-300' : 'bg-indigo-500 text-white'
+                }`}
+                title={`${pendingEmployerCount} dossier(s) Employeur en attente d'examen`}
+              >
+                <Building2 className="w-2.5 h-2.5" />
+                <span>{pendingEmployerCount} Entr.</span>
+              </span>
+            )}
           </button>
 
           {/* TAB 4: FRAUD REPORTS */}
@@ -1962,9 +2353,51 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               }`}
             >
               <MessageSquare className="w-4 h-4" />
-              <span>Infobip SMS (+241)</span>
+              <span>SMS & App Check</span>
             </button>
           )}
+
+          {/* TAB 8: PROMOTIONS & COUPONS (SUPER ADMIN UNIQUEMENT) */}
+          {isSuper && (
+            <button
+              onClick={() => setActiveTab('PROMOTIONS')}
+              className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 border cursor-pointer ${
+                activeTab === 'PROMOTIONS'
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-400 shadow-md'
+                  : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border-slate-800'
+              }`}
+            >
+              <Tag className="w-4 h-4" />
+              <span>Promotions</span>
+              <span
+                className={`text-[10px] font-black px-1.5 py-0.2 rounded-full ${
+                  activeTab === 'PROMOTIONS' ? 'bg-slate-950 text-emerald-400' : 'bg-emerald-500/20 text-emerald-300'
+                }`}
+              >
+                {promotions.filter((p) => p.isActive).length} ON
+              </span>
+            </button>
+          )}
+
+          {/* TAB 9: JOURNAL D'ACTIVITÉ HOLISTIQUE (TOUS ADMINS, LOGS SENSIBLES SUPER ADMIN UNIQUEMENT) */}
+          <button
+            onClick={() => setActiveTab('JOURNAL')}
+            className={`px-4 py-2 rounded-xl text-xs font-extrabold transition-all flex items-center gap-2 border cursor-pointer ${
+              activeTab === 'JOURNAL'
+                ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-md'
+                : 'bg-slate-900/80 hover:bg-slate-800 text-slate-300 border-slate-800'
+            }`}
+          >
+            <Activity className="w-4 h-4" />
+            <span>Journal d&apos;Activité</span>
+            <span
+              className={`text-[10px] font-black px-1.5 py-0.2 rounded-full ${
+                activeTab === 'JOURNAL' ? 'bg-slate-950 text-amber-400' : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              {activityLogs.filter((e) => (isSuper ? true : !e.sensitive)).length}
+            </span>
+          </button>
         </div>
       </div>
 
@@ -2608,12 +3041,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           {/* Journaux récents de modération & d'audit */}
           {moderationLogs.length > 0 && (
             <div className="bg-white rounded-3xl p-5 border border-slate-200 shadow-xs space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h4 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
                   <FileText className="w-4 h-4 text-slate-600" />
                   <span>Derniers journaux de modération ({moderationLogs.length})</span>
                 </h4>
-                <span className="text-[11px] text-slate-500">Audit serveur immuable</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('JOURNAL')}
+                  className="text-xs font-extrabold text-indigo-700 hover:text-indigo-900 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Ouvrir le Journal holistique</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
               <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs">
                 {moderationLogs.slice(0, 20).map((log) => (
@@ -2688,6 +3128,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 }`}
               >
                 ⏳ KYC À Valider ({users.filter((u) => u.idVerificationStatus === 'PENDING').length})
+              </button>
+              <button
+                onClick={() => setAdvKycFilter('EMPLOYER_PENDING')}
+                className={`px-3 py-1 rounded-xl text-xs font-bold transition-all ${
+                  advKycFilter === 'EMPLOYER_PENDING' ? 'bg-blue-600 text-white font-black' : 'bg-white text-blue-700 hover:bg-blue-50 border border-blue-200'
+                }`}
+              >
+                🏢 Employeurs À Valider ({pendingEmployerCount})
               </button>
               <button
                 onClick={() => setAdvKycFilter('VERIFIED')}
@@ -3001,6 +3449,54 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   </button>
                                 </div>
                               )}
+
+                              {u.businessVerificationStatus === 'PENDING' && (
+                                <div className="pt-1 border-t border-slate-100 space-y-1">
+                                  <span className="bg-blue-100 text-blue-900 border border-blue-300 font-extrabold text-[10px] px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                                    <Building2 className="w-3 h-3 text-blue-600" />
+                                    Employeur en attente
+                                  </span>
+                                  {u.businessProofUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewEmployerUser(u)}
+                                      className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <FileText className="w-3 h-3" />
+                                      <span>Voir justificatif entreprise</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              {u.businessVerificationStatus === 'VERIFIED' && (
+                                <div className="pt-1 border-t border-slate-100 flex items-center gap-1 flex-wrap">
+                                  <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                                    u.isEmployerBadgePaused
+                                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                      : 'bg-blue-50 text-blue-800 border-blue-200'
+                                  }`}>
+                                    <Building2 className="w-3 h-3" />
+                                    {u.isEmployerBadgePaused ? 'Employeur (en pause)' : 'Employeur vérifié'}
+                                  </span>
+                                  {u.businessProofUrl && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPreviewEmployerUser(u)}
+                                      className="text-[10px] font-bold text-blue-600 hover:underline cursor-pointer"
+                                    >
+                                      Justificatif
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                              {u.businessVerificationStatus === 'EXPIRED' && (
+                                <div className="pt-1 border-t border-slate-100">
+                                  <span className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    Justificatif expiré
+                                  </span>
+                                </div>
+                              )}
                             </div>
                           )}
                         </td>
@@ -3063,7 +3559,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           </td>
                         )}
 
-                        {/* Actions - Point 6: Exemption & KYC actions reserved for advertisers */}
+                        {/* Actions - Point 6: Exemption & KYC actions reserved for advertisers; Super Admin account deletion for any non-SuperAdmin */}
                         <td className="p-3 text-right">
                           <div className="flex items-center justify-end gap-1.5">
                             {isStaff ? (
@@ -3128,6 +3624,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   </button>
                                 )}
                               </>
+                            )}
+
+                            {/* Super Admin : Supprimer définitivement tout compte (sauf un autre Super Admin) avec mot de passe */}
+                            {isSuper && onDeleteUserAccount && !isUserSuperAdmin(u) && u.id !== currentUser?.id && (
+                              <button
+                                type="button"
+                                disabled={busyIds.has(u.id)}
+                                onClick={() =>
+                                  setDeleteAccountModal({
+                                    user: u,
+                                    password: '',
+                                    reason: '',
+                                    loading: false,
+                                    error: null,
+                                  })
+                                }
+                                className="p-1.5 bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg transition-colors cursor-pointer"
+                                title="Supprimer définitivement ce compte et toutes ses données (Super Admin)"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             )}
                           </div>
                         </td>
@@ -3469,6 +3986,40 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <>
               {/* SECTION 1: SUPER ADMIN INFRASTRUCTURE & BILLING AUDIT */}
               <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pb-5 border-b border-slate-100">
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Annonces réelles</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">{ads.filter((a) => !isTestAd(a)).length}</span>
+                    <span className="text-[10px] text-slate-400 block">{testAdsCount} démo</span>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Utilisateurs</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">{users.length}</span>
+                    <span className="text-[10px] text-slate-400 block">{users.filter((u) => u.isVerifiedEmployer).length} employeurs</span>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Paiements réels</span>
+                    <span className="text-xl font-black text-emerald-700 font-mono">
+                      {(payments || []).filter((p) => p?.status === 'SUCCESS' && !p?.isTest && !p?.isSandbox && String(p?.environment || '').toUpperCase() !== 'SANDBOX').length}
+                    </span>
+                    <span className="text-[10px] text-slate-400 block">confirmés</span>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Signalements</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">{reports.length}</span>
+                    <span className="text-[10px] text-amber-600 block">{reportStats.pending} en attente</span>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Journal</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">{activityLogs.length}</span>
+                    <span className="text-[10px] text-slate-400 block">entrées chargées</span>
+                  </div>
+                  <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Promotions</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">{promotions.length}</span>
+                    <span className="text-[10px] text-emerald-600 block">{promotions.filter((p) => p.isActive).length} actives</span>
+                  </div>
+                </div>
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-100">
                   <div>
                     <div className="flex items-center gap-2">
@@ -3484,7 +4035,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       Capacité, Scalabilité & Suivi des Quotas Firebase
                     </h2>
                     <p className="text-xs text-slate-500 mt-1 max-w-2xl">
-                      Audit en temps réel de la consommation de la plateforme, comparaison avec le forfait gratuit Firebase (Spark) et calcul automatique des frais supplémentaires encourus (Plan Blaze).
+                      Mesures réelles de la plateforme : volume exact du bucket Firebase Storage, requêtes de téléchargement suivies et envois SMS OTP (Infobip).
                     </p>
                   </div>
 
@@ -3533,22 +4084,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                 )}
 
-                {/* THE 4 RELEVANT METRICS CARDS (I-04) */}
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-                  {/* METRIC A: SMS OTP CODES SENT */}
-                  <div className={`p-5 rounded-2xl border transition-all space-y-3 ${
-                    quotaComparison.isSmsQuotaExceeded
-                      ? 'bg-amber-50/60 border-amber-300 shadow-xs'
-                      : 'bg-slate-50 border-slate-200'
-                  }`}>
-                    <div className="flex items-center justify-between">
+                {/* THE 3 ACCURATE METRICS CARDS */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                  {/* METRIC A: SMS OTP CODES SENT (INFOBIP) */}
+                  <div className="p-5 rounded-2xl border transition-all space-y-3 bg-slate-50 border-slate-200">
+                    <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <div className="w-8 h-8 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center font-black text-xs">
                           <Send className="w-4 h-4 text-amber-700" />
                         </div>
                         <div>
                           <h4 className="font-extrabold text-sm text-slate-900">Codes SMS OTP</h4>
-                          <span className="text-[11px] text-slate-500">Auth & Sécurité</span>
+                          <span className="text-[11px] text-slate-500">Infobip SMS · UTC+1</span>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -3574,61 +4121,34 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         >
                           🔄 Réinitialiser
                         </button>
-                        <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
-                          quotaComparison.isSmsQuotaExceeded
-                            ? 'bg-red-500 text-white animate-pulse'
-                            : 'bg-emerald-100 text-emerald-800'
-                        }`}>
-                          {quotaComparison.isSmsQuotaExceeded ? 'DÉPASSÉ' : 'CONFORME'}
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                          EXACT
                         </span>
                       </div>
                     </div>
 
-                    <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1">
+                    <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1.5">
                       <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                        Aujourd'hui (Spark : 10 SMS/j)
+                        Envoyés aujourd'hui (Africa/Libreville)
                       </span>
                       <div className="flex items-baseline gap-2">
-                        <p className={`text-3xl font-black ${
-                          quotaComparison.isSmsQuotaExceeded ? 'text-amber-600' : 'text-slate-900'
-                        }`}>
+                        <p className="text-3xl font-black text-slate-900">
                           {quotaComparison.smsSentToday ?? 0}
                         </p>
-                        <span className="text-xs text-slate-500 font-semibold">
-                          / {quotaComparison.smsDailyQuota ?? 10} inclus
-                        </span>
+                        <span className="text-xs text-slate-500 font-semibold">SMS</span>
                       </div>
-                      <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
+                      <div className="pt-1.5 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
                         <span>Total historique :</span>
                         <span className="font-extrabold text-slate-900">{quotaComparison.smsSentAllTime ?? 0} SMS</span>
                       </div>
                     </div>
 
-                    <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Excédent au-delà du quota :</span>
-                        <span className={`font-black ${(quotaComparison.smsExcessCount ?? 0) > 0 ? 'text-red-600' : 'text-emerald-700'}`}>
-                          {(quotaComparison.smsExcessCount ?? 0) > 0 ? `+${quotaComparison.smsExcessCount} SMS` : '0 SMS'}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Tarif unitaire excédent :</span>
-                        <span className="font-bold text-slate-800">${quotaComparison.smsExtraUnitPriceUSD ?? 0.21} USD / SMS</span>
-                      </div>
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/80 font-black text-slate-900">
-                        <span>Frais supplémentaires SMS :</span>
-                        <span className="text-amber-700">
-                          ${(quotaComparison.smsAccruedCostUSD ?? 0).toFixed(2)} USD ({(quotaComparison.smsAccruedCostFCFA ?? 0).toLocaleString('fr-FR')} FCFA)
-                        </span>
-                      </div>
-                    </div>
-
                     <p className="text-[11px] text-slate-500 leading-tight">
-                      Le plan gratuit Spark inclut 10 SMS/jour. Au-delà, facturation de $0.21 par SMS supplémentaire délivré (+241).
+                      Comptabilise uniquement les SMS OTP réellement expédiés via Infobip. La facturation SMS dépend de votre contrat Infobip (hors quota Firebase).
                     </p>
                   </div>
 
-                  {/* METRIC B: TOTAL STORAGE SIZE */}
+                  {/* METRIC B: EXACT FIREBASE STORAGE SIZE */}
                   <div className={`p-5 rounded-2xl border transition-all space-y-3 ${
                     quotaComparison.isStorageQuotaExceeded
                       ? 'bg-red-50/60 border-red-300 shadow-xs'
@@ -3641,41 +4161,90 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </div>
                         <div>
                           <h4 className="font-extrabold text-sm text-slate-900">Volume Storage</h4>
-                          <span className="text-[11px] text-slate-500">Photos, Vidéos & CV</span>
+                          <span className="text-[11px] text-slate-500">Mesure réelle du bucket</span>
                         </div>
                       </div>
                       <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
-                        quotaComparison.isStorageQuotaExceeded
+                        exactStorageLoading
+                          ? 'bg-slate-200 text-slate-700'
+                          : !quotaComparison.isExactStorageMeasured
+                          ? 'bg-amber-100 text-amber-800'
+                          : quotaComparison.isStorageQuotaExceeded
                           ? 'bg-red-500 text-white'
                           : 'bg-emerald-100 text-emerald-800'
                       }`}>
-                        {quotaComparison.isStorageQuotaExceeded ? 'DÉPASSÉ' : 'CONFORME'}
+                        {exactStorageLoading
+                          ? 'CALCUL...'
+                          : !quotaComparison.isExactStorageMeasured
+                          ? 'INDISPO'
+                          : quotaComparison.isStorageQuotaExceeded
+                          ? 'DÉPASSÉ'
+                          : 'CONFORME'}
                       </span>
                     </div>
 
                     <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1">
                       <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                        Taille Fichiers Stockés
+                        Taille Exacte des Fichiers ({quotaComparison.totalStorageFiles} fichiers)
                       </span>
-                      <div className="flex items-baseline gap-2">
-                        <p className={`text-3xl font-black ${
-                          quotaComparison.isStorageQuotaExceeded ? 'text-red-600' : 'text-indigo-600'
-                        }`}>
-                          {(quotaComparison.totalStorageGB ?? 0) >= 1
-                            ? `${quotaComparison.totalStorageGB} Go`
-                            : `${(((quotaComparison.totalStorageBytes ?? 0) / (1024 * 1024)) || 0).toFixed(1)} Mo`}
-                        </p>
-                        <span className="text-xs text-slate-500 font-semibold">
-                          / {quotaComparison.storageFreeTierGB ?? 5.0} Go inclus
-                        </span>
-                      </div>
-                      <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
-                        <span>Taux d'utilisation gratuit :</span>
-                        <span className="font-extrabold text-slate-900">
-                          {((((quotaComparison.totalStorageGB ?? 0) / (quotaComparison.storageFreeTierGB || 5)) * 100) || 0).toFixed(1)}%
-                        </span>
-                      </div>
+                      {exactStorageError ? (
+                        <p className="text-xs text-rose-700 font-bold py-2">{exactStorageError}</p>
+                      ) : (
+                        <>
+                          <div className="flex items-baseline gap-2">
+                            <p className={`text-3xl font-black ${
+                              quotaComparison.isStorageQuotaExceeded ? 'text-red-600' : 'text-indigo-600'
+                            }`}>
+                              {exactStorageLoading && !quotaComparison.isExactStorageMeasured
+                                ? '—'
+                                : (quotaComparison.totalStorageGB ?? 0) >= 1
+                                ? `${quotaComparison.totalStorageGB} Go`
+                                : `${(((quotaComparison.totalStorageBytes ?? 0) / (1024 * 1024)) || 0).toFixed(2)} Mo`}
+                            </p>
+                            <span className="text-xs text-slate-500 font-semibold">
+                              / {quotaComparison.storageFreeTierGB ?? 5.0} Go inclus
+                            </span>
+                          </div>
+                          <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
+                            <span>Taux d'utilisation gratuit :</span>
+                            <span className="font-extrabold text-slate-900">
+                              {((((quotaComparison.totalStorageGB ?? 0) / (quotaComparison.storageFreeTierGB || 5)) * 100) || 0).toFixed(2)}%
+                            </span>
+                          </div>
+                          <div className="pt-1.5">
+                            <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full transition-all duration-300 ${
+                                  quotaComparison.isStorageQuotaExceeded
+                                    ? 'bg-red-500'
+                                    : ((quotaComparison.totalStorageGB ?? 0) / Math.max(0.01, quotaComparison.storageFreeTierGB || 5)) >= 0.8
+                                    ? 'bg-amber-500'
+                                    : 'bg-indigo-500'
+                                }`}
+                                style={{
+                                  width: `${Math.min(100, Math.round(((quotaComparison.totalStorageGB ?? 0) / Math.max(0.01, quotaComparison.storageFreeTierGB || 5)) * 100))}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
+
+                    {quotaComparison.isExactStorageMeasured && (
+                      <div className="grid grid-cols-2 gap-1.5 text-[10px] text-slate-600">
+                        {Object.entries(quotaComparison.storageByFolder)
+                          .filter(([, m]) => m.count > 0)
+                          .map(([folder, m]) => (
+                            <div key={folder} className="bg-white/90 border border-slate-200 rounded-lg px-2 py-1 flex items-center justify-between">
+                              <span className="font-bold truncate">{folder}</span>
+                              <span className="font-mono text-slate-800 ml-1">
+                                {(m.bytes / (1024 * 1024)).toFixed(1)} Mo
+                              </span>
+                            </div>
+                          ))}
+                      </div>
+                    )}
 
                     <div className="space-y-1.5 text-xs">
                       <div className="flex items-center justify-between text-slate-600">
@@ -3686,19 +4255,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </div>
                       <div className="flex items-center justify-between text-slate-600">
                         <span>Tarif unitaire excédent :</span>
-                        <span className="font-bold text-slate-800">${quotaComparison.storageExtraUnitPriceUSD ?? 0.026} USD / Go</span>
+                        <span className="font-bold text-slate-800">${quotaComparison.storageExtraUnitPriceUSD ?? 0.026} USD / Go / mois</span>
                       </div>
                       <div className="flex items-center justify-between pt-1 border-t border-slate-200/80 font-black text-slate-900">
-                        <span>Frais supplémentaires stockage :</span>
+                        <span>Frais estimés stockage :</span>
                         <span className="text-indigo-700">
                           ${(quotaComparison.storageAccruedCostUSD ?? 0).toFixed(3)} USD ({(quotaComparison.storageAccruedCostFCFA ?? 0).toLocaleString('fr-FR')} FCFA)
                         </span>
                       </div>
                     </div>
-
-                    <p className="text-[11px] text-slate-500 leading-tight">
-                      Photos d'annonces compressées WebP, vidéos descriptives, fiches de poste employeurs (.pdf), CV candidats et KYC.
-                    </p>
                   </div>
 
                   {/* METRIC C: DOWNLOAD REQUESTS AND BANDWIDTH */}
@@ -3714,7 +4279,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </div>
                         <div>
                           <h4 className="font-extrabold text-sm text-slate-900">Téléchargements</h4>
-                          <span className="text-[11px] text-slate-500">CV, Médias & Exports</span>
+                          <span className="text-[11px] text-slate-500">Documents & exports suivis</span>
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -3752,7 +4317,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
                     <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1">
                       <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                        Total Requêtes Visiteurs
+                        Requêtes suivies aujourd'hui (UTC+1)
                       </span>
                       <div className="flex items-baseline gap-2">
                         <p className={`text-3xl font-black ${
@@ -3765,8 +4330,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </span>
                       </div>
                       <div className="pt-1 flex items-center justify-between text-xs border-t border-slate-100 text-slate-600">
-                        <span>Bande passante transférée :</span>
+                        <span>Volume transféré aujourd'hui :</span>
                         <span className="font-extrabold text-slate-900">{quotaComparison.totalDownloadBandwidthGB ?? 0} Go</span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span>Cumul enregistré :</span>
+                        <span className="font-bold text-slate-700">
+                          {quotaComparison.totalDownloadRequestsAllTime ?? 0} req ({quotaComparison.totalDownloadBandwidthAllTimeGB ?? 0} Go)
+                        </span>
+                      </div>
+                      <div className="pt-1.5">
+                        <div className="h-2 w-full bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              quotaComparison.isDownloadQuotaExceeded
+                                ? 'bg-red-500'
+                                : ((quotaComparison.totalDownloadRequests ?? 0) / Math.max(1, quotaComparison.downloadFreeTierOpsPerDay ?? 50000)) >= 0.8
+                                ? 'bg-amber-500'
+                                : 'bg-blue-500'
+                            }`}
+                            style={{
+                              width: `${Math.min(100, Math.round(((quotaComparison.totalDownloadRequests ?? 0) / Math.max(1, quotaComparison.downloadFreeTierOpsPerDay ?? 50000)) * 100))}%`,
+                            }}
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -3782,7 +4369,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </span>
                       </div>
                       <div className="flex items-center justify-between pt-1 border-t border-slate-200/80 font-black text-slate-900">
-                        <span>Frais supplémentaires bande passante :</span>
+                        <span>Frais estimés bande passante :</span>
                         <span className="text-purple-700">
                           ${(quotaComparison.downloadAccruedCostUSD ?? 0).toFixed(3)} USD ({(quotaComparison.downloadAccruedCostFCFA ?? 0).toLocaleString('fr-FR')} FCFA)
                         </span>
@@ -3790,60 +4377,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     </div>
 
                     <p className="text-[11px] text-slate-500 leading-tight">
-                      Comptabilise l'ensemble des clics 'Télécharger fiche de poste', 'Télécharger CV', exports PDF et affichages de médias.
-                    </p>
-                  </div>
-
-                  {/* METRIC D: CLOUD FUNCTIONS INVOCATIONS & QUOTAS (I-04) */}
-                  <div className="p-5 rounded-2xl border transition-all space-y-3 bg-slate-50 border-slate-200">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <div className="w-8 h-8 rounded-xl bg-sky-100 text-sky-800 flex items-center justify-center font-black text-xs">
-                          <Layers className="w-4 h-4 text-sky-700" />
-                        </div>
-                        <div>
-                          <h4 className="font-extrabold text-sm text-slate-900">Cloud Functions (v2)</h4>
-                          <span className="text-[11px] text-slate-500">Invocations & Calcul</span>
-                        </div>
-                      </div>
-                      <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
-                        BLAZE · GCP
-                      </span>
-                    </div>
-
-                    <div className="bg-white p-3.5 rounded-xl border border-slate-200/90 space-y-1">
-                      <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                        Quota Inclus (Plan Blaze / GCP)
-                      </span>
-                      <div className="flex items-baseline gap-2">
-                        <p className="text-lg font-black text-sky-700">
-                          Console GCP requise
-                        </p>
-                      </div>
-                      <p className="text-[11px] text-slate-500">
-                        Quota mensuel inclus : {(quotaComparison.functionsInvocationsFreeTier ?? 2000000).toLocaleString('fr-FR')} appels/mois · {(quotaComparison.functionsComputeFreeTierGBs ?? 400000).toLocaleString('fr-FR')} Go-s.
-                      </p>
-                    </div>
-
-                    <div className="space-y-1.5 text-xs">
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Réseau sortant gratuit :</span>
-                        <span className="font-bold text-slate-800">{(quotaComparison.functionsNetworkFreeTierGB ?? 5).toFixed(1)} Go / mois</span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Tarif unitaire excédent :</span>
-                        <span className="font-bold text-slate-800">${(quotaComparison.functionsUnitPricePerMillion ?? 0.40).toFixed(2)} USD / 1M appels</span>
-                      </div>
-                      <div className="flex items-center justify-between pt-1 border-t border-slate-200/80 font-black text-slate-900">
-                        <span>Suivi consommation réel :</span>
-                        <span className="text-sky-700">
-                          Google Cloud Billing / Monitoring
-                        </span>
-                      </div>
-                    </div>
-
-                    <p className="text-[11px] text-slate-500 leading-tight">
-                      Exécute les callables sécurisées (modération, signalements, KYC, prolongation) et déclencheurs Firestore (compteurs, expirations).
+                      Comptabilise les téléchargements déclenchés dans l'application (CV, fiches de poste, justificatifs).
                     </p>
                   </div>
                 </div>
@@ -3878,40 +4412,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 font-medium text-slate-700">
-                        {/* Row 1: SMS OTP */}
+                        {/* Row 1: SMS OTP (Infobip) */}
                         <tr className="hover:bg-white/80 transition-colors">
                           <td className="py-3 px-3">
                             <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
                               <Send className="w-3.5 h-3.5 text-amber-600" />
-                              <span>Authentification Téléphone (SMS OTP)</span>
+                              <span>SMS OTP (Infobip)</span>
                             </div>
-                            <span className="text-[10px] text-slate-400">Firebase Phone Auth (+241)</span>
+                            <span className="text-[10px] text-slate-400">Fournisseur externe (hors Firebase Phone Auth)</span>
                           </td>
-                          <td className="py-3 px-3 font-bold text-slate-800">10 SMS / jour</td>
-                          <td className="py-3 px-3 font-extrabold text-slate-900">{quotaComparison.smsSentToday ?? 0} SMS aujourd'hui</td>
-                          <td className="py-3 px-3">
-                            {(quotaComparison.smsExcessCount ?? 0) > 0 ? (
-                              <span className="font-black text-red-600 bg-red-100 px-2 py-0.5 rounded">
-                                +{quotaComparison.smsExcessCount} SMS
-                              </span>
-                            ) : (
-                              <span className="text-emerald-700 font-bold">Aucun dépassement</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-3 font-bold text-slate-800">${quotaComparison.smsExtraUnitPriceUSD ?? 0.21} USD / SMS</td>
-                          <td className="py-3 px-3 text-right font-black text-amber-700">
-                            ${(quotaComparison.smsAccruedCostUSD ?? 0).toFixed(2)} USD
+                          <td className="py-3 px-3 font-bold text-slate-700">Selon contrat Infobip</td>
+                          <td className="py-3 px-3 font-extrabold text-slate-900">
+                            {quotaComparison.smsSentToday ?? 0} aujourd'hui
                             <span className="block text-[10px] text-slate-500 font-normal">
-                              ({(quotaComparison.smsAccruedCostFCFA ?? 0).toLocaleString('fr-FR')} FCFA)
+                              ({quotaComparison.smsSentAllTime ?? 0} cumulés)
                             </span>
                           </td>
+                          <td className="py-3 px-3">
+                            <span className="text-slate-600 font-medium">Suivi Infobip</span>
+                          </td>
+                          <td className="py-3 px-3 font-bold text-slate-700">Console Infobip</td>
+                          <td className="py-3 px-3 text-right font-bold text-slate-700">
+                            Facturé par Infobip
+                          </td>
                           <td className="py-3 px-3 text-center">
-                            <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                              quotaComparison.isSmsQuotaExceeded
-                                ? 'bg-red-500 text-white'
-                                : 'bg-emerald-100 text-emerald-800'
-                            }`}>
-                              {quotaComparison.isSmsQuotaExceeded ? 'DÉPASSÉ' : 'CONFORME'}
+                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+                              EXACT
                             </span>
                           </td>
                         </tr>
@@ -3923,13 +4449,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <HardDrive className="w-3.5 h-3.5 text-indigo-600" />
                               <span>Cloud Storage (Fichiers & Médias)</span>
                             </div>
-                            <span className="text-[10px] text-slate-400">Photos, Vidéos, Fiches de poste, CV, KYC</span>
+                            <span className="text-[10px] text-slate-400">Mesure réelle du bucket ({quotaComparison.totalStorageFiles} fichiers)</span>
                           </td>
                           <td className="py-3 px-3 font-bold text-slate-800">5.0 Go inclus</td>
                           <td className="py-3 px-3 font-extrabold text-slate-900">
-                            {(quotaComparison.totalStorageGB ?? 0) >= 1
+                            {!quotaComparison.isExactStorageMeasured
+                              ? 'En attente de mesure'
+                              : (quotaComparison.totalStorageGB ?? 0) >= 1
                               ? `${quotaComparison.totalStorageGB} Go`
-                              : `${(((quotaComparison.totalStorageBytes ?? 0) / (1024 * 1024)) || 0).toFixed(1)} Mo`}
+                              : `${(((quotaComparison.totalStorageBytes ?? 0) / (1024 * 1024)) || 0).toFixed(2)} Mo`}
                           </td>
                           <td className="py-3 px-3">
                             {(quotaComparison.storageExcessGB ?? 0) > 0 ? (
@@ -3949,11 +4477,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           </td>
                           <td className="py-3 px-3 text-center">
                             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                              quotaComparison.isStorageQuotaExceeded
+                              !quotaComparison.isExactStorageMeasured
+                                ? 'bg-amber-100 text-amber-800'
+                                : quotaComparison.isStorageQuotaExceeded
                                 ? 'bg-red-500 text-white'
                                 : 'bg-emerald-100 text-emerald-800'
                             }`}>
-                              {quotaComparison.isStorageQuotaExceeded ? 'DÉPASSÉ' : 'CONFORME'}
+                              {!quotaComparison.isExactStorageMeasured
+                                ? 'EN ATTENTE'
+                                : quotaComparison.isStorageQuotaExceeded
+                                ? 'DÉPASSÉ'
+                                : 'CONFORME'}
                             </span>
                           </td>
                         </tr>
@@ -3965,7 +4499,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               <DownloadCloud className="w-3.5 h-3.5 text-purple-600" />
                               <span>Requêtes Téléchargement & Bande Passante</span>
                             </div>
-                            <span className="text-[10px] text-slate-400">Téléchargements fiches, CV et transferts</span>
+                            <span className="text-[10px] text-slate-400">Téléchargements suivis aujourd'hui (UTC+1)</span>
                           </td>
                           <td className="py-3 px-3 font-bold text-slate-800">
                             50 000 req/j & 1.0 Go/j
@@ -3996,31 +4530,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 : 'bg-emerald-100 text-emerald-800'
                             }`}>
                               {quotaComparison.isDownloadQuotaExceeded ? 'DÉPASSÉ' : 'CONFORME'}
-                            </span>
-                          </td>
-                        </tr>
-
-                        {/* Row 4: Cloud Functions (I-04) */}
-                        <tr className="hover:bg-white/80 transition-colors">
-                          <td className="py-3 px-3">
-                            <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
-                              <Layers className="w-3.5 h-3.5 text-sky-600" />
-                              <span>Cloud Functions v2 (Serveur Serverless)</span>
-                            </div>
-                            <span className="text-[10px] text-slate-400">Modération, KYC, Signalements, Vues, Expirations</span>
-                          </td>
-                          <td className="py-3 px-3 font-bold text-slate-800">2 000 000 appels / mois & 400 000 Go-s</td>
-                          <td className="py-3 px-3 font-bold text-slate-700">Suivi via Console GCP</td>
-                          <td className="py-3 px-3">
-                            <span className="text-slate-600 font-medium">Non mesuré en local</span>
-                          </td>
-                          <td className="py-3 px-3 font-bold text-slate-800">${(quotaComparison.functionsUnitPricePerMillion ?? 0.40).toFixed(2)} USD / 1M appels</td>
-                          <td className="py-3 px-3 text-right font-bold text-slate-700">
-                            Voir Console GCP
-                          </td>
-                          <td className="py-3 px-3 text-center">
-                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
-                              BLAZE
                             </span>
                           </td>
                         </tr>
@@ -4119,7 +4628,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         3
                       </div>
                       <div>
-                        <h4 className="font-extrabold text-sm text-slate-900">Passerelle SMS (+241)</h4>
+                        <h4 className="font-extrabold text-sm text-slate-900">SMS & App Check</h4>
                         <span className="text-[11px] text-amber-700 font-bold">Airtel Gabon & Moov Africa</span>
                       </div>
                     </div>
@@ -5407,6 +5916,112 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         <InfobipAdminPanel isSuper={isSuper} onShowAlert={showAlert} />
       )}
 
+      {/* VIEW 8: PROMOTIONS & COUPONS (SUPER ADMIN UNIQUEMENT) */}
+      {activeTab === 'PROMOTIONS' && isSuper && (
+        <PromotionsAdminPanel promotions={promotions} />
+      )}
+
+      {/* VIEW 9: JOURNAL D'ACTIVITÉ HOLISTIQUE (TOUS ADMINS, SENSIBLE = SUPER ADMIN) */}
+      {activeTab === 'JOURNAL' && (
+        <ActivityJournalPanel entries={activityLogs} isSuper={isSuper} />
+      )}
+
+      {/* MODAL SUPPRESSION DE COMPTE SUPER ADMIN (MOT DE PASSE REQUIS) */}
+      {deleteAccountModal.user && (
+        <div className="fixed inset-0 z-60 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-red-200 overflow-hidden my-auto">
+            <div className="bg-red-700 text-white p-5 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="w-5 h-5 text-red-200" />
+                <div>
+                  <h3 className="font-black text-base">Supprimer ce compte définitivement</h3>
+                  <p className="text-[11px] text-red-100">Action irréversible • Journalisée (Super Admin)</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={deleteAccountModal.loading}
+                onClick={() => setDeleteAccountModal({ user: null, password: '', reason: '', loading: false, error: null })}
+                className="p-1.5 rounded-xl hover:bg-red-600 text-red-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmDeleteAccount} className="p-5 space-y-4">
+              <div className="bg-red-50 border border-red-200 rounded-2xl p-3.5 text-xs text-red-900 space-y-1.5">
+                <div className="font-black">
+                  Compte ciblé : {deleteAccountModal.user.name || 'Sans nom'} (
+                  {isUserAdmin(deleteAccountModal.user) ? 'Modérateur' : 'Annonceur'})
+                </div>
+                <div className="font-mono text-[11px] text-red-800">
+                  {deleteAccountModal.user.contactPhone || deleteAccountModal.user.phoneNumber || deleteAccountModal.user.id}
+                </div>
+                <p className="text-[11px] text-red-800 leading-relaxed pt-1">
+                  Seront supprimés : profil utilisateur, favoris, préférences, brouillons, toutes ses annonces passées et en ligne (+ photos/vidéos/CVs), pièce KYC et accès Auth. Les paiements seront préservés et anonymisés pour l&apos;audit comptable.
+                </p>
+              </div>
+
+              {deleteAccountModal.error && (
+                <div className="bg-red-100 border border-red-300 text-red-900 text-xs font-bold rounded-xl p-3">
+                  {deleteAccountModal.error}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Motif de la suppression (optionnel)
+                </label>
+                <input
+                  type="text"
+                  value={deleteAccountModal.reason}
+                  onChange={(e) => setDeleteAccountModal((prev) => ({ ...prev, reason: e.target.value }))}
+                  placeholder="Ex: Demande utilisateur / Fraude avérée..."
+                  className="w-full border border-slate-300 rounded-xl px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Mot de passe Super Administrateur *
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    required
+                    autoFocus
+                    value={deleteAccountModal.password}
+                    onChange={(e) => setDeleteAccountModal((prev) => ({ ...prev, password: e.target.value }))}
+                    placeholder="Saisissez votre mot de passe pour confirmer"
+                    className="w-full pl-9 pr-3 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:ring-red-500 focus:outline-hidden"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={deleteAccountModal.loading}
+                  onClick={() => setDeleteAccountModal({ user: null, password: '', reason: '', loading: false, error: null })}
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={deleteAccountModal.loading || !deleteAccountModal.password}
+                  className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {deleteAccountModal.loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  <span>Supprimer définitivement</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 1: REJECTION / SUSPENSION REASON FOR AD */}
       {rejectingAd && (
         <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -5493,12 +6108,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
-      {/* MODAL 2: FULL-SIZE KYC DOCUMENT VIEWER (S-06, S-14) */}
+      {/* MODAL 2: FULL-SIZE KYC DOCUMENT VIEWER (S-06, S-14, Signed URLs & PDF) */}
       {previewKycUser && (() => {
-        const isStorageSafe = isValidStorageUrl(previewKycUser.idDocumentUrl);
+        const isStorageSafe = isValidPrivateDocumentRef(previewKycUser.idDocumentUrl, ['kyc']);
+        const isPdf = (previewKycUser.idDocumentUrl || '').toLowerCase().includes('.pdf');
         const kycStatus = (previewKycUser.idVerificationStatus || '').toUpperCase();
         const isPending = kycStatus === 'PENDING';
-        const canApprove = isPending && isStorageSafe && kycImageLoaded && !kycImageError && !busyIds.has(previewKycUser.id);
+        const canApprove = isPending && isStorageSafe && Boolean(kycSignedUrl) && kycImageLoaded && !kycImageError && !busyIds.has(previewKycUser.id);
 
         return (
           <div className="fixed inset-0 z-60 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -5533,25 +6149,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   ) : kycImageError ? (
                     <div className="p-4 text-center text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl max-w-md">
                       <p className="font-bold mb-1">Échec du chargement du document (S-06)</p>
-                      <p className="text-[11px] text-rose-600">Impossible de charger la pièce d'identité (erreur réseau, URL expirée ou fichier inaccessible). La validation est strictement conditionnée à la visualisation intégrale du document.</p>
+                      <p className="text-[11px] text-rose-600">{kycDocErrorMsg || "Impossible de charger la pièce d'identité (erreur réseau, URL expirée ou fichier inaccessible). La validation est strictement conditionnée à la visualisation intégrale du document."}</p>
                     </div>
                   ) : (
                     <>
-                      {!kycImageLoaded && (
+                      {(kycDocLoading || !kycImageLoaded || !kycSignedUrl) && (
                         <div className="py-12 flex flex-col items-center justify-center gap-2 text-slate-500 text-xs">
                           <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
                           <span>Chargement sécurisé du document...</span>
                         </div>
                       )}
-                      <img
-                        key={previewKycUser.idDocumentUrl}
-                        src={previewKycUser.idDocumentUrl}
-                        alt="Pièce d'identité"
-                        referrerPolicy="no-referrer"
-                        onLoad={() => setKycImageLoaded(true)}
-                        onError={() => setKycImageError(true)}
-                        className={`max-h-[60vh] max-w-full object-contain rounded-xl shadow-sm transition-opacity duration-200 ${!kycImageLoaded ? 'opacity-0 absolute pointer-events-none' : 'opacity-100'}`}
-                      />
+                      {kycSignedUrl && (isPdf ? (
+                        <iframe
+                          src={kycSignedUrl}
+                          title="Pièce d'identité PDF"
+                          className="w-full h-[60vh] rounded-xl border border-slate-200 bg-white"
+                        />
+                      ) : (
+                        <img
+                          key={kycSignedUrl}
+                          src={kycSignedUrl}
+                          alt="Pièce d'identité"
+                          referrerPolicy="no-referrer"
+                          onLoad={() => setKycImageLoaded(true)}
+                          onError={() => setKycImageError(true)}
+                          className={`max-h-[60vh] max-w-full object-contain rounded-xl shadow-sm transition-opacity duration-200 ${!kycImageLoaded ? 'opacity-0 absolute pointer-events-none' : 'opacity-100'}`}
+                        />
+                      ))}
                     </>
                   )}
                 </div>
@@ -5745,6 +6369,212 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
+      {/* MODAL 3B: EMPLOYER / BUSINESS VERIFICATION PREVIEW & APPROVAL */}
+      {previewEmployerUser && (() => {
+        const isSafe = isValidPrivateDocumentRef(previewEmployerUser.businessProofUrl, ['business_verifications']);
+        const isPdf = (previewEmployerUser.businessProofUrl || '').toLowerCase().includes('.pdf');
+        const isPending = previewEmployerUser.businessVerificationStatus === 'PENDING';
+        const canApprove =
+          isPending &&
+          isSafe &&
+          Boolean(employerSignedUrl) &&
+          employerDocLoaded &&
+          !employerDocError &&
+          !busyIds.has(previewEmployerUser.id) &&
+          (employerNoExpiry || Boolean(employerExpiryDate));
+
+        return (
+          <div className="fixed inset-0 z-60 bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+            <div className="bg-white w-full max-w-2xl rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh]">
+              <div className="bg-blue-900 text-white p-5 flex items-center justify-between">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="bg-blue-500 text-white text-[10px] font-black uppercase px-2 py-0.5 rounded">
+                      {previewEmployerUser.businessProofType || 'RCCM'}
+                    </span>
+                    <h3 className="font-extrabold text-base">Dossier Employeur / Entreprise</h3>
+                  </div>
+                  <p className="text-xs text-blue-200 mt-0.5">
+                    {previewEmployerUser.name} ({previewEmployerUser.companyPhone || previewEmployerUser.contactPhone})
+                  </p>
+                </div>
+                <button onClick={() => setPreviewEmployerUser(null)} className="text-blue-200 hover:text-white cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-6 overflow-y-auto flex-1 space-y-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-xs space-y-1 text-slate-700">
+                  <p><strong>Téléphone entreprise :</strong> {previewEmployerUser.companyPhone || previewEmployerUser.contactPhone || '—'}</p>
+                  <p><strong>Adresse :</strong> {previewEmployerUser.businessAddress || '—'}</p>
+                  <p><strong>N° RCCM / NIF :</strong> {previewEmployerUser.businessRegistrationNumber || '—'}</p>
+                  <p><strong>Statut :</strong> {previewEmployerUser.businessVerificationStatus}</p>
+                </div>
+
+                <div className="bg-slate-100 rounded-2xl overflow-hidden border border-slate-200 flex flex-col items-center justify-center p-2 min-h-60 relative">
+                  {!isSafe ? (
+                    <p className="p-4 text-xs text-rose-700 font-bold text-center">Référence de justificatif invalide ou non sécurisée.</p>
+                  ) : employerDocError ? (
+                    <div className="p-4 text-center space-y-1 max-w-md bg-rose-50 border border-rose-200 rounded-xl">
+                      <p className="text-xs text-rose-700 font-bold">Impossible de charger le justificatif entreprise.</p>
+                      {employerDocErrorMsg && (
+                        <p className="text-[11px] text-rose-600 break-words">{employerDocErrorMsg}</p>
+                      )}
+                      <p className="text-[10px] text-slate-500 font-mono break-all pt-1">
+                        {previewEmployerUser.businessProofUrl}
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      {(employerDocLoading || !employerDocLoaded || !employerSignedUrl) && (
+                        <div className="py-10 flex flex-col items-center gap-2 text-xs text-slate-500">
+                          <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+                          <span>Chargement sécurisé du justificatif...</span>
+                        </div>
+                      )}
+                      {employerSignedUrl && (isPdf ? (
+                        <iframe
+                          src={employerSignedUrl}
+                          title="Justificatif Entreprise PDF"
+                          className="w-full h-[55vh] rounded-xl border border-slate-200 bg-white"
+                        />
+                      ) : (
+                        <img
+                          key={employerSignedUrl}
+                          src={employerSignedUrl}
+                          alt="Justificatif entreprise"
+                          referrerPolicy="no-referrer"
+                          onLoad={() => setEmployerDocLoaded(true)}
+                          onError={() => setEmployerDocError(true)}
+                          className={`max-h-[55vh] max-w-full object-contain rounded-xl ${!employerDocLoaded ? 'opacity-0 absolute pointer-events-none' : 'opacity-100'}`}
+                        />
+                      ))}
+                    </>
+                  )}
+                </div>
+
+                {isPending && (
+                  <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4 space-y-2.5">
+                    <p className="text-xs font-black text-blue-950">Validité du justificatif (fixée par l'Admin)</p>
+                    <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={employerNoExpiry}
+                        onChange={(e) => setEmployerNoExpiry(e.target.checked)}
+                        className="rounded border-slate-300 text-blue-600"
+                      />
+                      <span>Sans date d'expiration</span>
+                    </label>
+                    {!employerNoExpiry && (
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs font-bold text-slate-700">Date d'expiration :</label>
+                        <input
+                          type="date"
+                          value={employerExpiryDate}
+                          onChange={(e) => setEmployerExpiryDate(e.target.value)}
+                          className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between">
+                <button type="button" onClick={() => setPreviewEmployerUser(null)} className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 cursor-pointer">
+                  Fermer
+                </button>
+                <div className="flex items-center gap-2">
+                  {onRejectEmployer && isPending && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRejectingEmployerUser(previewEmployerUser);
+                        setPreviewEmployerUser(null);
+                      }}
+                      className="px-4 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold rounded-xl cursor-pointer"
+                    >
+                      Refuser le dossier
+                    </button>
+                  )}
+                  {onApproveEmployer && isPending && (
+                    <button
+                      type="button"
+                      disabled={!canApprove}
+                      onClick={async () => {
+                        const target = previewEmployerUser;
+                        const expiryIso = employerNoExpiry || !employerExpiryDate
+                          ? null
+                          : new Date(`${employerExpiryDate}T23:59:59.000Z`).toISOString();
+                        setPreviewEmployerUser(null);
+                        setBusy(target.id, true);
+                        try {
+                          await onApproveEmployer(target.id, expiryIso);
+                        } finally {
+                          setBusy(target.id, false);
+                        }
+                      }}
+                      className="px-5 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-black rounded-xl shadow-sm cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>Valider l'Entreprise</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* MODAL 3C: EMPLOYER REJECTION REASON */}
+      {rejectingEmployerUser && onRejectEmployer && (
+        <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-red-600">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="font-extrabold text-base text-slate-900">Motif du rejet Employeur</h3>
+              </div>
+              <button onClick={() => setRejectingEmployerUser(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Précisez le motif de refus pour le dossier entreprise de <strong>{rejectingEmployerUser.name}</strong>.
+            </p>
+            <textarea
+              rows={3}
+              value={employerRejectionReason}
+              onChange={(e) => setEmployerRejectionReason(e.target.value)}
+              className="w-full p-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-medium text-slate-800"
+            />
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button type="button" onClick={() => setRejectingEmployerUser(null)} className="px-4 py-2 text-xs font-bold text-slate-600 cursor-pointer">
+                Annuler
+              </button>
+              <button
+                type="button"
+                disabled={busyIds.has(rejectingEmployerUser.id) || employerRejectionReason.trim().length < 5}
+                onClick={async () => {
+                  const target = rejectingEmployerUser;
+                  setBusy(target.id, true);
+                  try {
+                    await onRejectEmployer(target.id, employerRejectionReason.trim());
+                    setRejectingEmployerUser(null);
+                  } finally {
+                    setBusy(target.id, false);
+                  }
+                }}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer"
+              >
+                Confirmer le refus
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 3: KYC REJECTION REASON */}
       {rejectingKycUser && (
         <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
@@ -5801,7 +6631,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         onClose={() => setIsLogoutConfirmOpen(false)}
         onConfirm={() => signOut(auth)}
         title="Déconnexion de l'Administration"
-        message="Êtes-vous certain de vouloir fermer votre session d'administration BizBooster Gabon ?"
+        message="Êtes-vous certain de vouloir fermer votre session d'administration BizBooster ?"
         confirmText="Déconnexion"
         cancelText="Annuler"
       />

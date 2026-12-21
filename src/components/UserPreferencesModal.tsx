@@ -13,6 +13,8 @@ interface UserPreferencesModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSavePreferences: (prefs: UserPreferences) => void;
+  onSkipPreferences?: () => void;
+  initialPreferences?: UserPreferences | null;
 }
 
 const CATEGORY_CHOICES: { id: MainCategory; label: string; icon: React.ReactNode }[] = [
@@ -31,27 +33,22 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
   isOpen,
   onClose,
   onSavePreferences,
+  onSkipPreferences,
+  initialPreferences,
 }) => {
-  const [selectedCats, setSelectedCats] = useState<MainCategory[]>(() => {
-    try {
-      const raw = localStorage.getItem('bizbooster_user_preferences');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.preferredCategories)) return parsed.preferredCategories;
-      }
-    } catch {}
-    return [];
-  });
-  const [selectedProvinces, setSelectedProvinces] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem('bizbooster_user_preferences');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.preferredProvinces)) return parsed.preferredProvinces;
-      }
-    } catch {}
-    return [];
-  });
+  const [selectedCats, setSelectedCats] = useState<MainCategory[]>(() =>
+    Array.isArray(initialPreferences?.preferredCategories) ? initialPreferences.preferredCategories : []
+  );
+  const [selectedProvinces, setSelectedProvinces] = useState<string[]>(() =>
+    Array.isArray(initialPreferences?.preferredProvinces) ? initialPreferences.preferredProvinces : []
+  );
+
+  useEffect(() => {
+    if (isOpen && initialPreferences) {
+      setSelectedCats(Array.isArray(initialPreferences.preferredCategories) ? initialPreferences.preferredCategories : []);
+      setSelectedProvinces(Array.isArray(initialPreferences.preferredProvinces) ? initialPreferences.preferredProvinces : []);
+    }
+  }, [isOpen, initialPreferences]);
 
   if (!isOpen) return null;
 
@@ -73,17 +70,12 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
       preferredProvinces: selectedProvinces,
       configuredAt: new Date().toISOString(),
     };
-    try {
-      localStorage.setItem('bizbooster_user_preferences', JSON.stringify(prefs));
-    } catch (_) {}
     onSavePreferences(prefs);
     onClose();
   };
 
   const handleSkip = () => {
-    try {
-      localStorage.setItem('bizbooster_user_preferences_skipped', 'true');
-    } catch (_) {}
+    onSkipPreferences?.();
     onClose();
   };
 

@@ -31,15 +31,6 @@ interface RealTimeAnalyticsProps {
   payments?: any[];
 }
 
-interface ActivityEvent {
-  id: string;
-  time: string;
-  type: 'NEW_AD' | 'PAYMENT' | 'USER' | 'EXTENSION';
-  text: string;
-  location: string;
-  timestamp: number;
-}
-
 export const OFFICIAL_CATEGORIES: { key: MainCategory; label: string; color: string }[] = [
   { key: 'IMMOBILIER', label: 'Immobilier', color: '#059669' },
   { key: 'MATERIEL_ROULANT', label: 'Matériel Roulant', color: '#0284c7' },
@@ -52,8 +43,21 @@ export const OFFICIAL_CATEGORIES: { key: MainCategory; label: string; color: str
   { key: 'EVENEMENTS', label: 'Événements', color: '#c026d3' },
 ];
 
+function isTestOrSandboxPayment(p: any, testAdIds: Set<string>): boolean {
+  if (!p) return true;
+  if (p.isTest === true || p.isSandbox === true) return true;
+  const env = String(p.environment || p.mode || '').toUpperCase();
+  if (env === 'SANDBOX' || env === 'TEST') return true;
+  const ref = String(p.reference || p.id || '').toUpperCase();
+  if (ref.startsWith('TEST-') || ref.startsWith('SBX-') || ref.startsWith('DEMO-')) return true;
+  if (p.adId && testAdIds.has(String(p.adId))) return true;
+  if (p.metadata?.adId && testAdIds.has(String(p.metadata.adId))) return true;
+  return false;
+}
+
 export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users = [], payments }) => {
   // Filtrer les annonces de test partout (I-01)
+  const testAdIds = useMemo(() => new Set(ads.filter((ad) => isTestAd(ad)).map((ad) => ad.id)), [ads]);
   const realAds = useMemo(() => ads.filter((ad) => !isTestAd(ad)), [ads]);
 
   // 1. KPI réels sans annonces de test
@@ -87,7 +91,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
     const hasPaymentsFeed = Array.isArray(payments) && payments.length > 0;
     const totalRevenue = hasPaymentsFeed
       ? payments
-          .filter((p) => p?.status === 'SUCCESS')
+          .filter((p) => p?.status === 'SUCCESS' && !isTestOrSandboxPayment(p, testAdIds))
           .reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
       : adPaidRevenue;
 
@@ -110,7 +114,7 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       advertisersCount,
       testAdsCount: ads.length - realAds.length,
     };
-  }, [ads, realAds, users, payments]);
+  }, [ads, realAds, testAdIds, users, payments]);
 
   // 2. Répartition par Province (9 Provinces) sans repli forcé sur Estuaire (I-01)
   const provinceChartData = useMemo(() => {
@@ -215,86 +219,6 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       prixVenteMoyen: data.venteCount > 0 ? Math.round(data.venteTotal / data.venteCount) : 0,
       totalAnnonces: data.loyerCount + data.venteCount,
     }));
-  }, [realAds]);
-
-  // 6. Flux d'activité sur annonces réelles uniquement (I-01)
-  const realActivityEvents = useMemo(() => {
-    const events: ActivityEvent[] = [];
-
-    realAds.forEach((ad) => {
-      const adTime = ad.publishedAt || ad.moderatedAt || new Date().toISOString();
-      const ts = new Date(adTime).getTime() || Date.now();
-      const loc = ad.location?.city ? `${ad.location.city} (${ad.location.neighborhood || ad.location.province || 'Gabon'})` : 'Gabon';
-
-      events.push({
-        id: `ad-${ad.id}`,
-        time: new Date(adTime).toLocaleString('fr-FR', {
-          day: '2-digit',
-          month: 'short',
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-        type: 'NEW_AD',
-        text: `Annonce "${ad.title}" (${
-          ad.status === 'ACTIVE'
-            ? 'En ligne'
-            : ad.status === 'PENDING_REVIEW'
-            ? 'En attente'
-            : ad.status === 'PENDING_PAYMENT'
-            ? 'Paiement requis'
-            : ad.status === 'SUSPENDED'
-            ? 'Suspendue'
-            : ad.status === 'EXPIRED'
-            ? 'Expirée'
-            : 'Rejetée'
-        })`,
-        location: loc,
-        timestamp: ts,
-      });
-
-      if (ad.paidAmount && ad.paidAmount > 0) {
-        const op =
-          ad.paymentMethod === 'AIRTEL_MONEY'
-            ? 'Airtel Money'
-            : ad.paymentMethod === 'MOOV_MONEY'
-              ? 'Moov Money'
-              : ad.paymentMethod === 'VISA_MASTERCARD'
-                ? 'Visa / Mastercard'
-                : 'Mobile Money';
-        events.push({
-          id: `pay-${ad.id}`,
-          time: new Date(adTime).toLocaleString('fr-FR', {
-            day: '2-digit',
-            month: 'short',
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
-          type: 'PAYMENT',
-          text: `Paiement ${op} (${formatFCFA(ad.paidAmount)}) encaissé pour "${ad.title}"`,
-          location: loc,
-          timestamp: ts + 1,
-        });
-      }
-
-      if (ad.pendingExtension) {
-        events.push({
-          id: `ext-${ad.id}`,
-          time: new Date(ad.pendingExtension.requestedAt || adTime).toLocaleString('fr-FR', {
-            day: '2-digit',
-            month: 'short',
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
-          type: 'EXTENSION',
-          text: `Demande de prolongation (${ad.pendingExtension.days} jours) pour "${ad.title}"`,
-          location: loc,
-          timestamp: ts + 2,
-        });
-      }
-    });
-
-    events.sort((a, b) => b.timestamp - a.timestamp);
-    return events.slice(0, 15);
   }, [realAds]);
 
   return (
@@ -561,48 +485,6 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
-      </div>
-
-      {/* Third Row: Flux d'Activité Réel */}
-      <div className="bg-slate-900 text-white rounded-3xl p-5 sm:p-6 border border-slate-800 shadow-xs">
-        <div className="flex items-center justify-between pb-3 border-b border-slate-800 mb-3">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-emerald-400" />
-            <h4 className="font-extrabold text-xs uppercase tracking-wider text-slate-200">
-              Journal d'Activité Réel (Base de Données en Direct)
-            </h4>
-          </div>
-          <span className="text-[10px] font-bold text-emerald-400 flex items-center gap-1 bg-emerald-950 px-2 py-0.5 rounded border border-emerald-800">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            En direct
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-72 overflow-y-auto pr-1">
-          {realActivityEvents.length > 0 ? (
-            realActivityEvents.map((evt) => (
-              <div
-                key={evt.id}
-                className="bg-slate-800/80 border border-slate-700/80 rounded-xl p-3 transition-all text-xs hover:border-emerald-500/50"
-              >
-                <div className="flex items-center justify-between text-[10px] text-slate-400 mb-1">
-                  <span className="text-emerald-400 font-bold truncate max-w-[140px]">{evt.location}</span>
-                  <span className="shrink-0">{evt.time}</span>
-                </div>
-                <p className="text-slate-200 font-medium leading-tight">{evt.text}</p>
-              </div>
-            ))
-          ) : (
-            <div className="p-6 text-center text-slate-500 text-xs col-span-3">
-              En attente des premières actions utilisateurs
-            </div>
-          )}
-        </div>
-
-        <div className="pt-3 border-t border-slate-800 text-[11px] text-slate-400 flex items-center justify-between mt-3">
-          <span>Passerelle Paiements</span>
-          <span className="text-emerald-400 font-bold">Airtel Money & Moov Money</span>
         </div>
       </div>
     </div>

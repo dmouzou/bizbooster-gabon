@@ -1,6 +1,8 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
+import { txWriteActivityLog } from "./activityJournal";
+import { ALLOWED_CORS_ORIGINS } from "./securityHelpers";
 
 export const setRole = onCall(
   {
@@ -8,7 +10,7 @@ export const setRole = onCall(
     maxInstances: 5,
     memory: "256MiB" as const,
     timeoutSeconds: 30,
-    cors: true,
+    cors: ALLOWED_CORS_ORIGINS,
   },
   async (request) => {
   if (!request.auth || !request.auth.uid) {
@@ -106,6 +108,25 @@ export const setRole = onCall(
       role,
       actorUid: request.auth!.uid,
       timestamp: FieldValue.serverTimestamp(),
+    });
+
+    txWriteActivityLog(tx, db, {
+      action: "SET_ROLE",
+      category: "SECURITY",
+      source: "ADMIN_PANEL",
+      severity: "CRITICAL",
+      sensitive: true,
+      summary: `Rôle système modifié (${currentRole} → ${role}) pour ${currentData.name || targetUid}`,
+      actorId: request.auth!.uid,
+      actorEmail: (request.auth!.token as any)?.email || null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "USER",
+      targetId: targetUid,
+      targetLabel: (currentData.name as string) || targetUid,
+      metadata: {
+        before: {role: currentRole},
+        after: {role},
+      },
     });
   });
 

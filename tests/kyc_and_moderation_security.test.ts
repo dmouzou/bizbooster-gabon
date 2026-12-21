@@ -53,9 +53,10 @@ describe('Étape 4.5 : Onglet Scalabilité & Quotas (I-04, S-07)', () => {
     const { DEFAULT_QUOTA_COMPARISON } = await import('../src/services/platformMetrics');
     expect(DEFAULT_QUOTA_COMPARISON.smsSentToday).toBe(0);
     expect(DEFAULT_QUOTA_COMPARISON.totalStorageGB).toBe(0);
+    expect(DEFAULT_QUOTA_COMPARISON.totalStorageFiles).toBe(0);
+    expect(DEFAULT_QUOTA_COMPARISON.isExactStorageMeasured).toBe(false);
     expect(DEFAULT_QUOTA_COMPARISON.totalDownloadRequests).toBe(0);
-    expect(DEFAULT_QUOTA_COMPARISON.functionsInvocationsFreeTier).toBe(2000000);
-    expect(DEFAULT_QUOTA_COMPARISON.functionsUnitPricePerMillion).toBe(0.40);
+    expect(DEFAULT_QUOTA_COMPARISON.totalDownloadRequestsAllTime).toBe(0);
     expect(DEFAULT_QUOTA_COMPARISON.totalAccruedCostUSD).toBe(0);
     expect(DEFAULT_QUOTA_COMPARISON.isAnyQuotaExceeded).toBe(false);
   });

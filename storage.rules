@@ -1,54 +1,84 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    function isStorageAdmin() {
+      return request.auth != null
+             && 'role' in request.auth.token
+             && (request.auth.token.role == 'ADMIN'
+                 || request.auth.token.role == 'SUPER_ADMIN'
+                 || request.auth.token.role == 'SUPER ADMIN');
+    }
+
     // Annonces : images JPEG/PNG/WebP uniquement (B5 & S19: get public mais list interdit, SVG bloqué)
     match /ads/{userId}/{allPaths=**} {
       allow get: if true;
       allow list: if false;
-      allow write: if request.auth != null
-                   && request.auth.uid == userId
-                   && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
-                   && request.resource.size < 10 * 1024 * 1024;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+                            && request.resource.size < 10 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
     // Vidéos descriptives d'annonces (B5: get public mais list interdit)
     match /videos/{userId}/{allPaths=**} {
       allow get: if true;
       allow list: if false;
-      allow write: if request.auth != null
-                   && request.auth.uid == userId
-                   && request.resource.contentType.matches('video/.*')
-                   && request.resource.size < 50 * 1024 * 1024;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && request.resource.contentType.matches('video/.*')
+                            && request.resource.size < 50 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
     // CVs et documents professionnels (B5: accès restreint au propriétaire et aux admins, list interdit)
     match /cvs/{userId}/{allPaths=**} {
-      allow get: if request.auth != null && (
-        request.auth.uid == userId ||
-        ('role' in request.auth.token && (request.auth.token.role == 'ADMIN' || request.auth.token.role == 'SUPER_ADMIN'))
-      );
+      allow get: if request.auth != null && (request.auth.uid == userId || isStorageAdmin());
       allow list: if false;
-      allow write: if request.auth != null
-                   && request.auth.uid == userId
-                   && (request.resource.contentType == 'application/pdf'
-                       || request.resource.contentType == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-                       || request.resource.contentType == 'application/msword'
-                       || request.resource.contentType == 'text/markdown'
-                       || request.resource.contentType == 'text/plain')
-                   && request.resource.size < 15 * 1024 * 1024;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && (request.resource.contentType == 'application/pdf'
+                                || request.resource.contentType == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                                || request.resource.contentType == 'application/msword'
+                                || request.resource.contentType == 'text/markdown'
+                                || request.resource.contentType == 'text/plain')
+                            && request.resource.size < 15 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
-    // Documents KYC d'identité (accès restreint au propriétaire et aux admins, list interdit)
+    // Documents KYC d'identité (accès restreint au propriétaire et aux admins, SVG bloqué)
     match /kyc/{userId}/{allPaths=**} {
-      allow get: if request.auth != null && (
-        request.auth.uid == userId ||
-        ('role' in request.auth.token && (request.auth.token.role == 'ADMIN' || request.auth.token.role == 'SUPER_ADMIN'))
-      );
+      allow get: if request.auth != null && (request.auth.uid == userId || isStorageAdmin());
       allow list: if false;
-      allow write: if request.auth != null
-                   && request.auth.uid == userId
-                   && (request.resource.contentType.matches('image/.*') || request.resource.contentType == 'application/pdf')
-                   && request.resource.size < 10 * 1024 * 1024;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && (request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+                                || request.resource.contentType == 'application/pdf')
+                            && request.resource.size < 10 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Justificatifs Employeurs / Entreprises (RCCM, contrat, patente, etc. — accès restreint, SVG bloqué)
+    match /business_verifications/{userId}/{allPaths=**} {
+      allow get: if request.auth != null && (request.auth.uid == userId || isStorageAdmin());
+      allow list: if false;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && (request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+                                || request.resource.contentType == 'application/pdf')
+                            && request.resource.size < 10 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Logos publics des pages vitrines Entreprises (SVG bloqué, max 3 Mo)
+    match /company_logos/{userId}/{allPaths=**} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if request.auth != null
+                            && request.auth.uid == userId
+                            && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)')
+                            && request.resource.size < 3 * 1024 * 1024;
+      allow delete: if request.auth != null && request.auth.uid == userId;
     }
   }
 }

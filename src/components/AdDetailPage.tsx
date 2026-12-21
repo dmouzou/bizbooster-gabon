@@ -18,8 +18,13 @@ import {
   FileText,
   X,
   Maximize2,
+  Building2,
+  ExternalLink,
+  Lock,
+  Loader2,
+  Send,
 } from 'lucide-react';
-import { Ad, UserProfile } from '../types';
+import { Ad, UserProfile, isUserAdmin } from '../types';
 import {
   formatAdPrice,
   formatPriceUnit,
@@ -33,7 +38,13 @@ import {
   isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { isAdVipCornerEligible } from '../utils/vipCorner';
-import { isValidStorageUrl, isTrustedMediaUrl } from '../utils/ads';
+import { isTestAd, isTrustedMediaUrl } from '../utils/ads';
+import {
+  getAdContactPhones,
+  isValidPrivateDocumentRef,
+  resolveSignedDocumentUrl,
+  sanitizeHttpsUrl,
+} from '../utils/privateDocs';
 import { getAdIllustration, getAdIllustrationBackground } from '../utils/adIllustrations';
 import { Pill } from './ui/Pill';
 import { IconButton } from './ui/IconButton';
@@ -41,7 +52,10 @@ import { Button } from './ui/Button';
 import { ShareAdModal } from './ShareAdModal';
 import { ReportAdModal } from './ReportAdModal';
 import { VerifiedAdvertiserModal } from './VerifiedAdvertiserModal';
+import { CompanyApplyModal } from './CompanyApplyModal';
+import { getTierBadgeConfig, trackAdContactClick } from '../utils/clickTracking';
 import { trackDownloadRequest } from '../services/platformMetrics';
+import { showToast } from './ui/Toast';
 
 export interface AdDetailPageProps {
   ad: Ad;
@@ -51,6 +65,9 @@ export interface AdDetailPageProps {
   currentUser?: UserProfile | null;
   isFavorite?: boolean;
   onToggleFavorite?: (adId: string) => void;
+  onRequireAuth?: () => void;
+  onOpenCompanyPage?: (slugOrId: string) => void;
+  onOpenKyc?: () => void;
 }
 
 export const AdDetailPage: React.FC<AdDetailPageProps> = ({
@@ -61,6 +78,9 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
   currentUser,
   isFavorite = false,
   onToggleFavorite,
+  onRequireAuth,
+  onOpenCompanyPage,
+  onOpenKyc,
 }) => {
   const [activeImageIndex, setActiveImageIndex] = useState(0);
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false);
@@ -68,15 +88,19 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
   const [isReportOpen, setIsReportOpen] = useState(false);
   const [showVerifiedModal, setShowVerifiedModal] = useState(false);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
+  const [isFetchingDoc, setIsFetchingDoc] = useState(false);
+  const [isApplyModalOpen, setIsApplyModalOpen] = useState(false);
   const galleryRef = useRef<HTMLDivElement>(null);
+  const tierBadge = getTierBadgeConfig(ad);
 
+  const isDemoAd = isTestAd(ad);
   const images = useMemo(() => {
     if (!ad?.images || !Array.isArray(ad.images) || ad.images.length === 0) {
       return [getAdIllustration(ad)];
     }
-    const valid = ad.images.filter((img) => isTrustedMediaUrl(img));
+    const valid = ad.images.filter((img) => isTrustedMediaUrl(img, isDemoAd));
     return valid.length > 0 ? valid : [getAdIllustration(ad)];
-  }, [ad]);
+  }, [ad, isDemoAd]);
 
   const { isExpired, label: remainingTimeLabel } = formatRemainingTime(ad.expiresAt);
   const isOwner = isAdOwner(ad, currentUser);
@@ -96,16 +120,22 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
     }
   };
 
+  const contactPhones = isDemoAd ? [] : getAdContactPhones(ad);
+  const portalHref = isDemoAd ? null : sanitizeHttpsUrl(ad.applicationPortalUrl);
+
   const handleWhatsApp = () => {
-    const url = getWhatsAppUrl(ad.contactPhone || '', ad.title || 'Annonce');
+    const target = contactPhones[0] || '';
+    const url = target ? getWhatsAppUrl(target, ad.title || 'Annonce') : '';
     if (url) {
+      void trackAdContactClick(ad.id, 'WHATSAPP');
       window.open(url, '_blank', 'noopener,noreferrer');
     }
   };
 
   const handleCall = () => {
-    if (ad.contactPhone) {
-      window.location.href = `tel:${ad.contactPhone}`;
+    if (contactPhones[0]) {
+      void trackAdContactClick(ad.id, 'PHONE');
+      window.location.href = `tel:${contactPhones[0]}`;
     }
   };
 
@@ -259,9 +289,19 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
                   VIP Corner
                 </Pill>
               )}
+              {tierBadge && (
+                <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full border ${tierBadge.className}`}>
+                  {tierBadge.detailLabel}
+                </span>
+              )}
               {isVerified && (
                 <Pill variant="verified" icon={<ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />}>
                   Vérifié
+                </Pill>
+              )}
+              {ad.isEmployerVerified && (
+                <Pill variant="neutral" icon={<Building2 className="w-3.5 h-3.5 text-blue-700" />}>
+                  Employeur vérifié
                 </Pill>
               )}
             </div>
@@ -377,30 +417,182 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
           </div>
         )}
 
-        {/* Seller Block */}
-        <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-800 font-black text-lg flex items-center justify-center shrink-0">
-              {(ad.contactName || 'A').charAt(0).toUpperCase()}
+        {/* CV / Fiche de poste sécurisée */}
+        {(ad.cvUrl || ad.jobDocUrl || ad.autresEmploisData?.cvUrl || ad.autresEmploisData?.jobDocUrl) && (() => {
+          const isSeeker =
+            ad.autresEmploisData?.subCategory === "Demandeur d'emploi" ||
+            ad.transactionType === 'CHERCHE_EMPLOI';
+          const docUrl = isSeeker
+            ? ad.cvUrl || ad.autresEmploisData?.cvUrl
+            : ad.jobDocUrl || ad.autresEmploisData?.jobDocUrl || ad.cvUrl;
+          const docFileName =
+            ad.jobDocFileName ||
+            ad.autresEmploisData?.jobDocFileName ||
+            ad.cvFileName ||
+            (isSeeker ? 'Curriculum_Vitae_candidat' : 'Fiche_Poste_Emploi');
+          const docFileSize = ad.jobDocFileSize || ad.autresEmploisData?.jobDocFileSize || ad.cvFileSize;
+          const visibility = ad.cvVisibility || 'SIGNED_IN';
+          const isVerifiedEmp = Boolean(
+            currentUser?.isVerifiedEmployer || currentUser?.businessVerificationStatus === 'VERIFIED'
+          );
+          const canDownload = !isSeeker
+            ? true
+            : isOwner || isUserAdmin(currentUser)
+              ? true
+              : visibility === 'PUBLIC'
+                ? true
+                : visibility === 'EMPLOYERS_ONLY'
+                  ? isVerifiedEmp
+                  : Boolean(currentUser);
+
+          if (!docUrl || !isValidPrivateDocumentRef(docUrl, ['cvs'])) return null;
+
+          return (
+            <div className="bg-teal-50 border border-teal-200 rounded-2xl p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <FileText className="w-4 h-4 text-teal-700 shrink-0" />
+                  <span className="text-xs font-extrabold text-teal-950 truncate">{docFileName}</span>
+                </div>
+                <span className="text-[10px] font-bold bg-white text-teal-800 border border-teal-200 px-2 py-0.5 rounded-full shrink-0">
+                  {!isSeeker
+                    ? 'Accès public'
+                    : visibility === 'PUBLIC'
+                      ? 'Public'
+                      : visibility === 'EMPLOYERS_ONLY'
+                        ? 'Employeurs vérifiés'
+                        : 'Membres connectés'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isFetchingDoc}
+                onClick={async () => {
+                  if (!canDownload) {
+                    if (!currentUser) {
+                      showToast(
+                        visibility === 'EMPLOYERS_ONLY'
+                          ? 'Connectez-vous avec un compte Employeur vérifié pour consulter ce CV.'
+                          : 'Connectez-vous pour consulter ce CV.'
+                      );
+                      onRequireAuth?.();
+                    } else {
+                      showToast('Ce CV est réservé aux comptes Employeurs / Entreprises vérifiés.');
+                    }
+                    return;
+                  }
+                  trackDownloadRequest(docFileSize || 250000);
+                  setIsFetchingDoc(true);
+                  try {
+                    const signed = await resolveSignedDocumentUrl({
+                      pathOrUrl: docUrl,
+                      folder: 'cvs',
+                      adId: ad.id,
+                    });
+                    window.open(signed, '_blank', 'noopener,noreferrer');
+                  } catch (err: any) {
+                    showToast(err?.message || 'Document inaccessible ou expiré.');
+                  } finally {
+                    setIsFetchingDoc(false);
+                  }
+                }}
+                className="w-full py-2.5 bg-teal-700 hover:bg-teal-800 text-white rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {isFetchingDoc ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : canDownload ? (
+                  <Download className="w-4 h-4" />
+                ) : (
+                  <Lock className="w-4 h-4" />
+                )}
+                <span>
+                  {!isSeeker
+                    ? 'Télécharger la fiche de poste'
+                    : canDownload
+                      ? 'Télécharger le CV'
+                      : !currentUser
+                        ? 'Se connecter pour voir le CV'
+                        : 'Réservé aux Employeurs vérifiés'}
+                </span>
+              </button>
             </div>
-            <div className="min-w-0">
-              <h4 className="text-sm font-bold text-slate-900 truncate">
-                {ad.contactName || 'Annonceur'}
-              </h4>
-              <p className="text-xs text-slate-500">
-                {isVerified ? 'Identité vérifiée par BIZBOOSTER' : 'Annonceur Particulier'}
-              </p>
+          );
+        })()}
+
+        {/* Seller Block */}
+        <div className="bg-white p-4 rounded-2xl border border-slate-200/90 shadow-2xs space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-800 font-black text-lg flex items-center justify-center shrink-0">
+                {(ad.contactName || 'A').charAt(0).toUpperCase()}
+              </div>
+              <div className="min-w-0">
+                <h4 className="text-sm font-bold text-slate-900 truncate">
+                  {ad.companyName || ad.contactName || 'Annonceur'}
+                </h4>
+                <p className="text-xs text-slate-500">
+                  {ad.isEmployerVerified
+                    ? 'Employeur / Entreprise vérifié'
+                    : isVerified
+                      ? 'Identité vérifiée par BIZBOOSTER'
+                      : 'Annonceur Particulier'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+              {ad.isEmployerVerified && (ad.companySlug || ad.companyId || ad.userId) && onOpenCompanyPage && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCompanyPage(ad.companySlug || ad.companyId || ad.userId)}
+                  className="text-xs font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-xl border border-blue-200 cursor-pointer flex items-center gap-1"
+                >
+                  <Building2 className="w-3.5 h-3.5" />
+                  <span>Voir la vitrine</span>
+                </button>
+              )}
+              {isVerified && (
+                <button
+                  type="button"
+                  onClick={() => setShowVerifiedModal(true)}
+                  className="text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 rounded-xl border border-emerald-200 shrink-0 cursor-pointer"
+                >
+                  Voir badge
+                </button>
+              )}
             </div>
           </div>
 
-          {isVerified && (
+          {!isDemoAd && isJobAd(ad) && ad.isEmployerVerified && !isOwner && (
             <button
               type="button"
-              onClick={() => setShowVerifiedModal(true)}
-              className="text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 rounded-xl border border-emerald-200 shrink-0 cursor-pointer"
+              onClick={() => {
+                if (!currentUser) {
+                  onRequireAuth?.();
+                  return;
+                }
+                setIsApplyModalOpen(true);
+              }}
+              className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black text-xs rounded-xl flex items-center justify-center gap-2 shadow-xs cursor-pointer"
             >
-              Voir badge
+              <Send className="w-3.5 h-3.5" />
+              <span>Postuler en 1 clic</span>
             </button>
+          )}
+
+          {contactPhones.length > 1 && (
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap gap-2">
+              {contactPhones.slice(1).map((ph, idx) => (
+                <a
+                  key={idx}
+                  href={`tel:${ph}`}
+                  className="text-xs font-mono font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Phone className="w-3.5 h-3.5" />
+                  <span>{ph}</span>
+                </a>
+              ))}
+            </div>
           )}
         </div>
 
@@ -441,9 +633,22 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
         </div>
       </div>
 
-      {/* 4. Sticky bottom action bar (Safe area aware, flex WhatsApp + Call) */}
+      {/* 4. Sticky bottom action bar (Safe area aware, flex WhatsApp + Call + Portal) */}
       <div className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200/90 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] flex items-center gap-2.5 shadow-xl max-w-lg mx-auto sm:max-w-xl">
-        {ad.hasWhatsapp !== false ? (
+        {portalHref && (
+            <a
+            href={portalHref}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            onClick={() => { void trackAdContactClick(ad.id, 'PORTAL'); }}
+            className="flex-1 min-h-[48px] bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm px-4 py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2 shadow-xs cursor-pointer"
+          >
+            <ExternalLink className="w-4 h-4" />
+            <span>Portail / Postuler</span>
+          </a>
+        )}
+
+        {contactPhones[0] && ad.hasWhatsapp !== false ? (
           <button
             type="button"
             onClick={handleWhatsApp}
@@ -452,13 +657,19 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
             <MessageCircle className="w-5 h-5 text-white" />
             <span>{isNecrologie ? 'Condoléances' : isAvisRecherche ? 'Signaler' : 'WhatsApp'}</span>
           </button>
-        ) : (
-          <div className="flex-1 min-h-[48px] bg-slate-100 text-slate-600 font-bold text-sm px-4 py-2.5 rounded-xl flex items-center justify-center gap-2">
-            <span>Contact Direct</span>
+        ) : !portalHref ? (
+          <div className="flex-1 min-h-[48px] bg-slate-100 text-slate-600 font-bold text-xs px-4 py-2.5 rounded-xl flex items-center justify-center gap-2 text-center">
+            <span>
+              {isDemoAd
+                ? 'Annonce de démonstration — contact désactivé'
+                : ad.isEmployerVerified
+                ? 'Entreprise vérifiée (sans numéro direct)'
+                : 'Contact Direct'}
+            </span>
           </div>
-        )}
+        ) : null}
 
-        {ad.contactPhone && (
+        {contactPhones[0] && (
           <button
             type="button"
             onClick={handleCall}
@@ -518,6 +729,17 @@ export const AdDetailPage: React.FC<AdDetailPageProps> = ({
           isOpen={showVerifiedModal}
           onClose={() => setShowVerifiedModal(false)}
           advertiserName={ad.contactName || 'Annonceur'}
+        />
+      )}
+
+      {isApplyModalOpen && (
+        <CompanyApplyModal
+          ad={ad}
+          currentUser={currentUser || null}
+          onClose={() => setIsApplyModalOpen(false)}
+          onRequireAuth={onRequireAuth}
+          onOpenKyc={onOpenKyc}
+          onSuccess={(msg) => showToast(msg, 'success')}
         />
       )}
     </div>

@@ -93,6 +93,49 @@ const PRODUCT_ALIASES: Record<string, string> = {
   SINGLE: "BOOST_SINGLE",
 };
 
+export type PromotionScope =
+  | "AD_PUBLISH"
+  | "AD_EXTEND"
+  | "AD_REACTIVATE"
+  | "SUBSCRIPTION"
+  | "BOOST"
+  | "ALL";
+
+export type DiscountType = "PERCENT" | "FIXED_FCFA";
+
+export interface PromotionRule {
+  id: string;
+  kind: "PROMOTION" | "COUPON";
+  name: string;
+  code?: string;
+  discountType: DiscountType;
+  discountValue: number;
+  scopes: PromotionScope[];
+  applyToBaseOnly?: boolean;
+  isActive: boolean;
+  isWelcomeFirst100?: boolean;
+  maxTotalUses?: number | null;
+  maxUsesPerUser?: number | null;
+  currentUsesCount?: number;
+  minAmountFcfa?: number | null;
+  startsAt?: string | null;
+  endsAt?: string | null;
+}
+
+export interface AppliedPromoSummary {
+  id: string;
+  kind: "PROMOTION" | "COUPON";
+  name: string;
+  code?: string;
+  discountType: DiscountType;
+  discountValue: number;
+  discountFcfa: number;
+  originalAmount: number;
+  finalAmount: number;
+  applyToBaseOnly: boolean;
+  isWelcomeFirst100?: boolean;
+}
+
 export interface PriceContext {
   /** Partenaire VIP exonéré : montant forcé à 0. */
   isExempt: boolean;
@@ -112,6 +155,20 @@ export interface PriceContext {
   adPhotoCount?: number;
   /** AD_REACTIVATE : présence d'une vidéo sur l'annonce. */
   adHasVideo?: boolean;
+  /** Offre de bienvenue 100 premiers comptes verrouillée à l'inscription. */
+  welcomePromoEligible?: boolean;
+  /** Nombre d'annonces restantes avec -60% (0..3). */
+  welcomePromoRemainingAds?: number;
+  /** Nombre d'utilisations par ID de promotion/coupon pour cet utilisateur. */
+  promoUsageCounts?: Record<string, number>;
+  /** Promotions automatiques actives chargées côté serveur. */
+  activePromotions?: PromotionRule[];
+  /** Coupon demandé par l'utilisateur (résolu côté serveur). */
+  requestedCoupon?: PromotionRule | null;
+  /** Erreur de recherche si un code coupon inexistant a été fourni. */
+  couponLookupError?: string | null;
+  /** Horodatage courant optionnel pour tests déterministes. */
+  nowMs?: number;
 }
 
 export interface QuoteLine {
@@ -125,6 +182,8 @@ export interface Quote {
   /** Métadonnées assainies : seule source autorisée pour l'attribution. */
   metadata: Record<string, unknown>;
   lines: QuoteLine[];
+  /** Résumé de promotion/coupon appliqué (si applicable). */
+  appliedPromo?: AppliedPromoSummary;
 }
 
 /**
@@ -393,6 +452,7 @@ function quoteAdPublish(
 
   const lines: QuoteLine[] = [];
   let amount = 0;
+  let basePublicationAmount = 0;
   let benefitTier = ctx.effectiveTier;
   let usesFreeQuota = false;
   let selectedTier: string | undefined;
@@ -408,6 +468,7 @@ function quoteAdPublish(
     lines.push({label: "Publication incluse dans votre quota", amount: 0});
   } else {
     const base = PRICING_DURATIONS[durationDays];
+    basePublicationAmount = base;
     amount += base;
     lines.push({label: `Publication ${durationDays} jours`, amount: base});
   }
@@ -440,10 +501,115 @@ function quoteAdPublish(
     requiresSubscription,
     boostSource,
     usesFreeQuota,
+    basePublicationAmount,
   };
   if (selectedTier) metadata.selectedTierToBuy = selectedTier;
 
   return {productId: "AD_PUBLISH", amount, metadata, lines};
+}
+
+/**
+ * Détermine la portée promotionnelle correspondant à un devis.
+ */
+export function resolvePromotionScope(
+  productId: string,
+  metadata: Record<string, unknown>
+): PromotionScope {
+  if (productId.startsWith("SUB_")) return "SUBSCRIPTION";
+  if (BOOST_PRODUCTS[productId]) return "BOOST";
+  if (productId === "AD_EXTEND") return "AD_EXTEND";
+  if (productId === "AD_REACTIVATE") return "AD_REACTIVATE";
+  if (productId === "AD_PUBLISH") {
+    return metadata.requiresSubscription ? "SUBSCRIPTION" : "AD_PUBLISH";
+  }
+  return "ALL";
+}
+
+function checkPromoEligibility(
+  rule: PromotionRule,
+  scope: PromotionScope,
+  subtotal: number,
+  baseAmount: number,
+  ctx: PriceContext,
+  nowMs: number,
+  strictThrow: boolean
+): number {
+  const fail = (msg: string): number => {
+    if (strictThrow) throw new PricingError(msg);
+    return 0;
+  };
+
+  if (!rule.isActive) {
+    return fail("Cette promotion ou ce code promo n'est plus actif.");
+  }
+
+  if (rule.startsAt) {
+    const startMs = Date.parse(rule.startsAt);
+    if (!Number.isNaN(startMs) && nowMs < startMs) {
+      return fail("Ce code promo n'est pas encore actif.");
+    }
+  }
+
+  if (rule.endsAt) {
+    const endMs = Date.parse(rule.endsAt);
+    if (!Number.isNaN(endMs) && nowMs > endMs) {
+      return fail("Ce code promo a expiré.");
+    }
+  }
+
+  const scopes = Array.isArray(rule.scopes) && rule.scopes.length > 0 ?
+    rule.scopes :
+    ["ALL"];
+  if (!scopes.includes("ALL") && !scopes.includes(scope)) {
+    return fail("Ce code promo ne s'applique pas à ce type d'opération.");
+  }
+
+  if (
+    rule.maxTotalUses !== undefined &&
+    rule.maxTotalUses !== null &&
+    (rule.currentUsesCount || 0) >= rule.maxTotalUses
+  ) {
+    return fail("Ce code promo a atteint sa limite maximale d'utilisations.");
+  }
+
+  if (rule.isWelcomeFirst100) {
+    if (!ctx.welcomePromoEligible || (ctx.welcomePromoRemainingAds || 0) <= 0) {
+      return fail("Votre compte n'est plus éligible à l'offre de bienvenue.");
+    }
+  } else if (rule.maxUsesPerUser !== undefined && rule.maxUsesPerUser !== null) {
+    const usedByUser = Number(ctx.promoUsageCounts?.[rule.id] || 0);
+    if (usedByUser >= rule.maxUsesPerUser) {
+      return fail("Vous avez déjà utilisé ce code promo le nombre maximum de fois.");
+    }
+  }
+
+  if (
+    rule.minAmountFcfa !== undefined &&
+    rule.minAmountFcfa !== null &&
+    subtotal < rule.minAmountFcfa
+  ) {
+    return fail(
+      `Montant minimum requis de ${rule.minAmountFcfa} FCFA pour utiliser ce code promo.`
+    );
+  }
+
+  const applyToBaseOnly = rule.isWelcomeFirst100 ?
+    true :
+    Boolean(rule.applyToBaseOnly);
+  const eligibleAmount =
+    scope === "AD_PUBLISH" && applyToBaseOnly ? baseAmount : subtotal;
+
+  if (eligibleAmount <= 0) {
+    return fail("Aucune réduction applicable sur ce tarif.");
+  }
+
+  if (rule.discountType === "PERCENT") {
+    const pct = Math.max(0, Math.min(100, Number(rule.discountValue) || 0));
+    return Math.min(eligibleAmount, Math.round((eligibleAmount * pct) / 100));
+  }
+
+  const fixed = Math.max(0, Math.round(Number(rule.discountValue) || 0));
+  return Math.min(eligibleAmount, fixed);
 }
 
 /**
@@ -479,7 +645,113 @@ export function quoteOrder(
     throw new PricingError("Produit inconnu.");
   }
 
-  if (ctx.isExempt) quote.amount = 0;
+  if (ctx.isExempt) {
+    quote.amount = 0;
+    delete quote.metadata.basePublicationAmount;
+    return quote;
+  }
+
+  const subtotal = quote.amount;
+  const baseAmount =
+    productId === "AD_PUBLISH" ?
+      Number(quote.metadata.basePublicationAmount || 0) :
+      subtotal;
+  delete quote.metadata.basePublicationAmount;
+
+  const scope = resolvePromotionScope(productId, quote.metadata);
+  const nowMs = ctx.nowMs ?? Date.now();
+  const rawCouponCode =
+    typeof meta.couponCode === "string" ? meta.couponCode.trim().toUpperCase() : "";
+
+  let bestRule: PromotionRule | null = null;
+  let bestDiscount = 0;
+
+  if (rawCouponCode) {
+    if (ctx.couponLookupError) {
+      throw new PricingError(ctx.couponLookupError);
+    }
+    if (!ctx.requestedCoupon) {
+      throw new PricingError(`Code promo « ${rawCouponCode} » introuvable.`);
+    }
+    const couponDiscount = checkPromoEligibility(
+      ctx.requestedCoupon,
+      scope,
+      subtotal,
+      baseAmount,
+      ctx,
+      nowMs,
+      true
+    );
+    if (couponDiscount > 0) {
+      bestRule = ctx.requestedCoupon;
+      bestDiscount = couponDiscount;
+    }
+  }
+
+  if (Array.isArray(ctx.activePromotions)) {
+    for (const promo of ctx.activePromotions) {
+      if (promo.kind !== "PROMOTION") continue;
+      const d = checkPromoEligibility(
+        promo,
+        scope,
+        subtotal,
+        baseAmount,
+        ctx,
+        nowMs,
+        false
+      );
+      if (d > bestDiscount) {
+        bestDiscount = d;
+        bestRule = promo;
+      }
+    }
+  }
+
+  if (bestRule && bestDiscount > 0) {
+    const finalAmount = Math.max(0, subtotal - bestDiscount);
+    const applyToBaseOnly = bestRule.isWelcomeFirst100 ?
+      true :
+      Boolean(bestRule.applyToBaseOnly);
+    const discountLabel =
+      bestRule.kind === "COUPON" && bestRule.code ?
+        `Code promo ${bestRule.code}` :
+        bestRule.name;
+    const pctNote =
+      bestRule.discountType === "PERCENT" ?
+        ` (-${bestRule.discountValue}%${
+          scope === "AD_PUBLISH" && applyToBaseOnly ? " frais de base" : ""
+        })` :
+        "";
+
+    quote.amount = finalAmount;
+    quote.lines.push({
+      label: `${discountLabel}${pctNote}`,
+      amount: -bestDiscount,
+    });
+    quote.appliedPromo = {
+      id: bestRule.id,
+      kind: bestRule.kind,
+      name: bestRule.name,
+      ...(bestRule.code ? {code: bestRule.code} : {}),
+      discountType: bestRule.discountType,
+      discountValue: bestRule.discountValue,
+      discountFcfa: bestDiscount,
+      originalAmount: subtotal,
+      finalAmount,
+      applyToBaseOnly,
+      ...(bestRule.isWelcomeFirst100 ? {isWelcomeFirst100: true} : {}),
+    };
+    quote.metadata.appliedPromoId = bestRule.id;
+    quote.metadata.appliedPromoKind = bestRule.kind;
+    quote.metadata.appliedPromoName = bestRule.name;
+    if (bestRule.code) quote.metadata.appliedPromoCode = bestRule.code;
+    quote.metadata.discountFcfa = bestDiscount;
+    quote.metadata.originalAmount = subtotal;
+    if (bestRule.isWelcomeFirst100) {
+      quote.metadata.isWelcomeFirst100 = true;
+    }
+  }
+
   return quote;
 }
 

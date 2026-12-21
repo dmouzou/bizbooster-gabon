@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   signInWithCustomToken,
   signInWithEmailAndPassword,
@@ -8,7 +8,8 @@ import {
   signOut,
 } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
-import { auth, db } from '../services/firebase';
+import { httpsCallable } from 'firebase/functions';
+import { auth, db, functions } from '../services/firebase';
 import { sendInfobipOtp, resendInfobipOtp, verifyInfobipOtp } from '../services/infobipAuth';
 import {
   X,
@@ -23,8 +24,14 @@ import {
   Eye,
   EyeOff,
   ChevronDown,
+  Building2,
+  MapPin,
+  Upload,
+  ShieldCheck,
 } from 'lucide-react';
-import { UserProfile } from '../types';
+import { EmployerProofType, UserProfile } from '../types';
+import { compressImageForUpload } from '../utils/imageCompressor';
+import { uploadPrivateDocument } from '../utils/privateDocs';
 import { COUNTRY_LOCATIONS } from '../data/countryLocations';
 import { CGU_METADATA } from '../data/cguData';
 import { CguModal } from './CguModal';
@@ -40,6 +47,8 @@ import {
   GabonOperator,
   SupportedCountry,
   COUNTRIES,
+  DEFAULT_ALLOWED_AUTH_COUNTRIES,
+  sanitizeAllowedAuthCountries,
 } from '../utils/phone';
 
 interface PhoneAuthModalProps {
@@ -47,6 +56,7 @@ interface PhoneAuthModalProps {
   onClose: () => void;
   onSuccessLogin?: (user: UserProfile) => void;
   initialMode?: 'LOGIN' | 'PUBLISH_TRIGGER' | 'REGISTER';
+  allowedAuthCountries?: SupportedCountry[];
 }
 
 const OTP_SESSION_STORAGE_KEY = 'bizbooster_otp_challenge_v1';
@@ -55,6 +65,7 @@ interface StoredOtpChallenge {
   challengeId: string;
   mode: 'REGISTER' | 'FORGOT_PASSWORD';
   country: SupportedCountry;
+  accountType?: 'INDIVIDUAL' | 'EMPLOYER';
   maskedPhone: string;
   pinLength: number;
   expiresAt: number;
@@ -91,13 +102,22 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   isOpen,
   onClose,
   initialMode = 'LOGIN',
+  allowedAuthCountries = DEFAULT_ALLOWED_AUTH_COUNTRIES,
 }) => {
+  const enabledCountries = useMemo(
+    () => sanitizeAllowedAuthCountries(allowedAuthCountries),
+    [allowedAuthCountries]
+  );
+
   const [authMode, setAuthMode] = useState<'LOGIN' | 'REGISTER' | 'FORGOT_PASSWORD'>(
     initialMode === 'REGISTER' ? 'REGISTER' : 'LOGIN'
   );
+  const [accountSection, setAccountSection] = useState<'INDIVIDUAL' | 'EMPLOYER'>('INDIVIDUAL');
 
-  // Pays sélectionné (Gabon par défaut, ou l'un des 6 autres pays autorisés)
-  const [selectedCountry, setSelectedCountry] = useState<SupportedCountry>('GA');
+  // Pays sélectionné (Gabon uniquement par défaut, configurable par le Super Admin)
+  const [selectedCountry, setSelectedCountry] = useState<SupportedCountry>(
+    () => sanitizeAllowedAuthCountries(allowedAuthCountries)[0] || 'GA'
+  );
 
   // Étapes :
   // REGISTER: 1 = Saisie numéro -> 2 = Code SMS OTP -> 3 = Profil & Mot de passe
@@ -115,6 +135,14 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   const [maskedTargetPhone, setMaskedTargetPhone] = useState<string>('');
   const [pinLength, setPinLength] = useState<number>(6);
   const [fullName, setFullName] = useState('');
+
+  // Champs Employeur / Entreprise (compulsory lors de l'inscription Entreprise)
+  const [companyPhone, setCompanyPhone] = useState('');
+  const [businessAddress, setBusinessAddress] = useState('');
+  const [businessRegNumber, setBusinessRegNumber] = useState('');
+  const [businessProofType, setBusinessProofType] = useState<EmployerProofType>('RCCM');
+  const [businessProofFile, setBusinessProofFile] = useState<File | null>(null);
+  const [businessProofName, setBusinessProofName] = useState('');
 
   // Initialisation localisation
   const initialRegions = COUNTRY_LOCATIONS.GA || [];
@@ -140,7 +168,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   const isCurrentPhoneValid = isValidPhone(contactPhone, selectedCountry);
 
   const handleSelectCountry = (country: SupportedCountry) => {
-    if (country === selectedCountry) return;
+    if (!enabledCountries.includes(country) || country === selectedCountry) return;
     setSelectedCountry(country);
     setContactPhone('');
     setErrorMessage(null);
@@ -151,9 +179,20 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     setSelectedCity(countryRegions[0]?.cities[0]?.name || '');
   };
 
+  useEffect(() => {
+    if (!enabledCountries.includes(selectedCountry)) {
+      const fallback = enabledCountries[0] || 'GA';
+      setSelectedCountry(fallback);
+      setContactPhone('');
+      const countryRegions = COUNTRY_LOCATIONS[fallback] || [];
+      setSelectedProvince(countryRegions[0]?.name || '');
+      setSelectedCity(countryRegions[0]?.cities[0]?.name || '');
+    }
+  }, [enabledCountries, selectedCountry]);
+
   const handlePhoneChange = (val: string) => {
     const detected = detectCountryFromPhone(val);
-    if (detected && detected !== selectedCountry) {
+    if (detected && enabledCountries.includes(detected) && detected !== selectedCountry) {
       setSelectedCountry(detected);
       const countryRegions = COUNTRY_LOCATIONS[detected] || [];
       setSelectedProvince(countryRegions[0]?.name || '');
@@ -181,7 +220,12 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     const stored = readStoredChallenge();
     if (stored && !challengeId && stage === 1) {
       setAuthMode(stored.mode);
-      setSelectedCountry(stored.country);
+      setSelectedCountry(
+        enabledCountries.includes(stored.country) ? stored.country : enabledCountries[0] || 'GA'
+      );
+      if (stored.accountType === 'EMPLOYER' || stored.accountType === 'INDIVIDUAL') {
+        setAccountSection(stored.accountType);
+      }
       setChallengeId(stored.challengeId);
       setMaskedTargetPhone(stored.maskedPhone);
       setPinLength(stored.pinLength === 4 ? 4 : 6);
@@ -207,6 +251,13 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
     setContactPhone('');
     setFullName('');
+    setCompanyPhone('');
+    setBusinessAddress('');
+    setBusinessRegNumber('');
+    setBusinessProofType('RCCM');
+    setBusinessProofFile(null);
+    setBusinessProofName('');
+    setAccountSection('INDIVIDUAL');
     setTermsAccepted(false);
     setPassword('');
     setConfirmPassword('');
@@ -277,6 +328,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         challengeId: res.challengeId,
         mode: targetMode,
         country: selectedCountry,
+        accountType: accountSection,
         maskedPhone: res.maskedPhone || smsE164,
         pinLength: resolvedPinLen,
         expiresAt: Date.now() + 10 * 60 * 1000,
@@ -361,6 +413,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     try {
       const syntheticEmail = toSyntheticEmail(digitsToLogin, selectedCountry);
       await signInWithEmailAndPassword(auth, syntheticEmail, password);
+      httpsCallable(functions, 'logAuthActivity')({ eventType: 'USER_LOGIN' }).catch(() => {});
       handleModalClose();
     } catch (err: unknown) {
       console.error('Erreur connexion:', err);
@@ -427,6 +480,10 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       clearChallengeState();
 
       if (authMode === 'REGISTER') {
+        const verifiedPhone = contactPhone || verifyRes.e164 || '';
+        if (verifiedPhone && !companyPhone) {
+          setCompanyPhone(verifiedPhone);
+        }
         setSuccessNotice('Numéro vérifié par SMS avec succès.');
         setStage(3);
       } else if (authMode === 'FORGOT_PASSWORD') {
@@ -451,8 +508,31 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     setErrorMessage(null);
 
     if (!fullName.trim()) {
-      setErrorMessage('Veuillez renseigner votre nom complet ou raison sociale.');
+      setErrorMessage(
+        accountSection === 'EMPLOYER'
+          ? "Veuillez renseigner le nom ou la raison sociale de l'entreprise."
+          : 'Veuillez renseigner votre nom complet ou raison sociale.'
+      );
       return;
+    }
+
+    if (accountSection === 'EMPLOYER') {
+      const effectiveCompanyPhone = (companyPhone.trim() || contactPhone || '').trim();
+      const compDigits = effectiveCompanyPhone.replace(/\D/g, '');
+      if (!effectiveCompanyPhone || compDigits.length < 8 || compDigits.length > 15) {
+        setErrorMessage('Veuillez saisir un numéro de société valide (8 à 15 chiffres).');
+        return;
+      }
+      if (businessAddress.trim().length < 5) {
+        setErrorMessage("Veuillez renseigner l'adresse professionnelle complète de l'entreprise (min. 5 caractères).");
+        return;
+      }
+      if (!businessProofFile) {
+        setErrorMessage(
+          'Veuillez joindre un justificatif professionnel valide (RCCM, contrat, patente ou agrément).'
+        );
+        return;
+      }
     }
 
     if (!password || password.length < 6) {
@@ -515,6 +595,50 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         }
       }
 
+      const nowIso = new Date().toISOString();
+      const primaryE164 = toE164(digitsForReg, selectedCountry);
+
+      let employerFields: Record<string, unknown> = {
+        accountType: 'INDIVIDUAL',
+        isEmployerAccount: false,
+      };
+
+      if (accountSection === 'EMPLOYER' && businessProofFile) {
+        let uploadBlob: File | Blob = businessProofFile;
+        let finalFileName = businessProofFile.name;
+        const isImage =
+          businessProofFile.type.startsWith('image/') ||
+          /\.(jpe?g|png|webp)$/i.test(businessProofFile.name);
+        if (isImage) {
+          const compressed = await compressImageForUpload(businessProofFile, 1600, 0.88);
+          uploadBlob = compressed.blob;
+          const ext = compressed.mimeType === 'image/webp' ? 'webp' : 'jpg';
+          finalFileName = `business_proof.${ext}`;
+        }
+        const proofPath = await uploadPrivateDocument(
+          uploadBlob,
+          'business_verifications',
+          user.uid,
+          finalFileName
+        );
+        const rawCompPhone = (companyPhone.trim() || primaryE164).trim();
+        const normalizedCompanyE164 = rawCompPhone.startsWith('+')
+          ? rawCompPhone
+          : toE164(normalizePhone(rawCompPhone, selectedCountry), selectedCountry);
+
+        employerFields = {
+          accountType: 'EMPLOYER',
+          isEmployerAccount: true,
+          companyPhone: normalizedCompanyE164,
+          businessAddress: businessAddress.trim(),
+          ...(businessRegNumber.trim() ? { businessRegistrationNumber: businessRegNumber.trim() } : {}),
+          businessProofType,
+          businessProofUrl: proofPath,
+          businessVerificationStatus: 'PENDING',
+          businessSubmittedAt: nowIso,
+        };
+      }
+
       await setDoc(doc(db, 'users', user.uid), {
         name: fullName.trim(),
         country: selectedCountry,
@@ -522,16 +646,23 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         role: 'USER',
         termsAccepted: true,
         termsVersion: CGU_METADATA.version,
-        termsAcceptedAt: new Date().toISOString(),
-        createdAt: new Date().toISOString(),
-        contactPhone: toE164(digitsForReg, selectedCountry),
-        phoneNumber: toE164(digitsForReg, selectedCountry),
+        termsAcceptedAt: nowIso,
+        createdAt: nowIso,
+        contactPhone: primaryE164,
+        phoneNumber: primaryE164,
         phoneVerified: true,
         location: {
           province: selectedProvince,
           city: selectedCity,
         },
+        ...employerFields,
       });
+
+      try {
+        sessionStorage.setItem('bizbooster_just_signed_up', user.uid);
+      } catch {
+        // ignore storage errors
+      }
 
       handleModalClose();
     } catch (err: unknown) {
@@ -571,6 +702,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
       try {
         await updatePassword(user, password);
+        httpsCallable(functions, 'logUserPasswordChanged')().catch(() => {});
       } catch (upErr: unknown) {
         const code = (upErr as { code?: string })?.code;
         if (code === 'auth/requires-recent-login') {
@@ -642,43 +774,65 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     }
   };
 
-  const renderCountrySelector = () => (
-    <div className="mb-4">
-      <div className="flex items-center justify-between mb-1.5">
-        <label
-          htmlFor="auth-country-select"
-          className="text-[11px] font-extrabold text-slate-500 uppercase tracking-wider"
-        >
-          Pays d'authentification
-        </label>
-        <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
-          <span>{COUNTRIES[selectedCountry].flag}</span>
-          <span>{COUNTRIES[selectedCountry].name}</span>
-          <span className="text-slate-400">({COUNTRIES[selectedCountry].dialCode})</span>
-        </span>
-      </div>
-      <div className="relative">
-        <select
-          id="auth-country-select"
-          value={selectedCountry}
-          onChange={(e) => handleSelectCountry(e.target.value as SupportedCountry)}
-          className="w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 appearance-none cursor-pointer"
-        >
-          {Object.values(COUNTRIES).map((c) => (
-            <option key={c.code} value={c.code}>
-              {c.flag} {c.name} ({c.dialCode})
-            </option>
-          ))}
-        </select>
-        <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base">
-          {COUNTRIES[selectedCountry].flag}
+  const renderCountrySelector = () => {
+    const activeInfo = COUNTRIES[selectedCountry] || COUNTRIES.GA;
+    const isSingleCountry = enabledCountries.length <= 1;
+
+    return (
+      <div className="mb-4">
+        <div className="flex items-center justify-between mb-1.5">
+          <label
+            htmlFor="auth-country-select"
+            className="text-[11px] font-extrabold text-slate-500 uppercase tracking-wider"
+          >
+            Pays d'authentification
+          </label>
+          <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+            <span>{activeInfo.flag}</span>
+            <span>{activeInfo.name}</span>
+            <span className="text-slate-400">({activeInfo.dialCode})</span>
+          </span>
         </div>
-        <div className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none text-slate-400">
-          <ChevronDown className="w-4 h-4" />
-        </div>
+        {isSingleCountry ? (
+          <div
+            id="auth-country-select"
+            className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 flex items-center"
+          >
+            <span className="flex items-center gap-2">
+              <span className="text-base">{activeInfo.flag}</span>
+              <span>
+                {activeInfo.name} ({activeInfo.dialCode})
+              </span>
+            </span>
+          </div>
+        ) : (
+          <div className="relative">
+            <select
+              id="auth-country-select"
+              value={selectedCountry}
+              onChange={(e) => handleSelectCountry(e.target.value as SupportedCountry)}
+              className="w-full pl-10 pr-10 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 appearance-none cursor-pointer"
+            >
+              {enabledCountries.map((code) => {
+                const c = COUNTRIES[code];
+                return (
+                  <option key={c.code} value={c.code}>
+                    {c.flag} {c.name} ({c.dialCode})
+                  </option>
+                );
+              })}
+            </select>
+            <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-base">
+              {activeInfo.flag}
+            </div>
+            <div className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none text-slate-400">
+              <ChevronDown className="w-4 h-4" />
+            </div>
+          </div>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
 
   if (!isOpen) return null;
 
@@ -709,10 +863,21 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
           </div>
 
           <h2 className="text-xl sm:text-2xl font-black text-white">
-            {authMode === 'LOGIN' && 'Connexion Espace Annonceur'}
-            {authMode === 'REGISTER' && stage === 1 && 'Inscription Annonceur (Étape 1/3)'}
+            {authMode === 'LOGIN' &&
+              (accountSection === 'EMPLOYER'
+                ? 'Connexion Employeur / Entreprise'
+                : 'Connexion Espace Annonceur')}
+            {authMode === 'REGISTER' &&
+              stage === 1 &&
+              (accountSection === 'EMPLOYER'
+                ? 'Compte Employeur / Entreprise (1/3)'
+                : 'Inscription Annonceur (Étape 1/3)')}
             {authMode === 'REGISTER' && stage === 2 && 'Vérification du code SMS (Étape 2/3)'}
-            {authMode === 'REGISTER' && stage === 3 && 'Informations Annonceur (Étape 3/3)'}
+            {authMode === 'REGISTER' &&
+              stage === 3 &&
+              (accountSection === 'EMPLOYER'
+                ? 'Dossier Entreprise & Vérification (3/3)'
+                : 'Informations Annonceur (Étape 3/3)')}
             {authMode === 'FORGOT_PASSWORD' && stage === 1 && 'Mot de Passe Oublié (Étape 1/3)'}
             {authMode === 'FORGOT_PASSWORD' && stage === 2 && 'Vérification du code SMS (Étape 2/3)'}
             {authMode === 'FORGOT_PASSWORD' && stage === 4 && 'Nouveau Mot de Passe (Étape 3/3)'}
@@ -720,7 +885,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
           <p className="text-xs text-slate-300 mt-1">
             {authMode === 'LOGIN' &&
-              `Connectez-vous avec votre numéro (${COUNTRIES[selectedCountry].label}) et mot de passe.`}
+              (accountSection === 'EMPLOYER'
+                ? 'Connectez-vous à votre espace Employeur / Entreprise avec votre numéro officiel.'
+                : `Connectez-vous avec votre numéro (${COUNTRIES[selectedCountry].label}) et mot de passe.`)}
             {authMode === 'REGISTER' &&
               stage === 1 &&
               'Entrez votre numéro de téléphone mobile pour recevoir un code de vérification sécurisé par SMS.'}
@@ -729,7 +896,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
               `Saisissez le code SMS à ${pinLength} chiffres envoyé au ${displayPhone}.`}
             {authMode === 'REGISTER' &&
               stage === 3 &&
-              'Complétez votre profil pour finaliser la création de votre compte.'}
+              (accountSection === 'EMPLOYER'
+                ? 'Renseignez les coordonnées officielles et le justificatif de votre entreprise pour vérification.'
+                : 'Complétez votre profil pour finaliser la création de votre compte.')}
             {authMode === 'FORGOT_PASSWORD' &&
               stage === 1 &&
               'Entrez votre numéro de téléphone pour recevoir un code de réinitialisation par SMS.'}
@@ -740,6 +909,41 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
               stage === 4 &&
               'Définissez votre nouveau mot de passe sécurisé.'}
           </p>
+
+          {authMode !== 'FORGOT_PASSWORD' && stage === 1 && (
+            <div className="mt-4 grid grid-cols-2 gap-1.5 bg-slate-950/40 p-1 rounded-xl border border-white/10">
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountSection('INDIVIDUAL');
+                  setErrorMessage(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  accountSection === 'INDIVIDUAL'
+                    ? 'bg-emerald-500 text-slate-950 shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <User className="w-3.5 h-3.5" />
+                <span>Particulier</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAccountSection('EMPLOYER');
+                  setErrorMessage(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  accountSection === 'EMPLOYER'
+                    ? 'bg-blue-500 text-white shadow-xs'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5" />
+                <span>Employeur / Entreprise</span>
+              </button>
+            </div>
+          )}
 
           {authMode !== 'LOGIN' && (
             <div className="flex items-center gap-2 mt-4">
@@ -769,6 +973,17 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
           {/* 1. FLUX DE CONNEXION */}
           {authMode === 'LOGIN' && (
             <form onSubmit={handleLogin} className="space-y-4">
+              {accountSection === 'EMPLOYER' && (
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-950 flex items-start gap-2">
+                  <Building2 className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-extrabold block">Section Employeur / Entreprise</span>
+                    <span className="text-[11px] text-blue-800">
+                      Accédez aux candidatures & CV réservés aux entreprises vérifiées, gérez vos offres et ajoutez jusqu'à 3 numéros ou un portail de candidature.
+                    </span>
+                  </div>
+                </div>
+              )}
               {renderCountrySelector()}
 
               <div>
@@ -882,6 +1097,17 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
           {/* 2. FLUX D'INSCRIPTION : ÉTAPE 1 (SMS uniquement) */}
           {authMode === 'REGISTER' && stage === 1 && (
             <form onSubmit={handleStartRegister} className="space-y-4">
+              {accountSection === 'EMPLOYER' && (
+                <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-950 space-y-1">
+                  <div className="flex items-center gap-1.5 font-extrabold">
+                    <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0" />
+                    <span>Inscription Compte Employeur / Entreprise</span>
+                  </div>
+                  <p className="text-[11px] text-blue-800 leading-relaxed">
+                    Après validation du numéro par SMS, un <strong>numéro de société valide</strong>, une <strong>adresse complète</strong> et un <strong>justificatif professionnel</strong> (RCCM, contrat, patente) seront requis pour approbation par l'équipe.
+                  </p>
+                </div>
+              )}
               {renderCountrySelector()}
 
               <div>
@@ -1147,21 +1373,145 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Nom complet ou Nom de l'Agence
+                  {accountSection === 'EMPLOYER'
+                    ? "Nom officiel ou Raison sociale de l'entreprise *"
+                    : "Nom complet ou Nom de l'Agence"}
                 </label>
                 <div className="relative">
                   <input
                     type="text"
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Ex: Paul OBAME ou Agence Partenaire"
+                    placeholder={
+                      accountSection === 'EMPLOYER'
+                        ? 'Ex: Gabon Logistique SARL'
+                        : 'Ex: Paul OBAME ou Agence Partenaire'
+                    }
                     className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
                     autoFocus
                     required
                   />
-                  <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  {accountSection === 'EMPLOYER' ? (
+                    <Building2 className="w-4 h-4 text-blue-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  ) : (
+                    <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  )}
                 </div>
               </div>
+
+              {accountSection === 'EMPLOYER' && (
+                <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-center gap-1.5 text-xs font-black text-blue-950">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>Vérification Employeur / Entreprise (Obligatoire)</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                        Numéro de téléphone entreprise *
+                      </label>
+                      <input
+                        type="tel"
+                        value={companyPhone}
+                        onChange={(e) => setCompanyPhone(e.target.value)}
+                        placeholder={COUNTRIES[selectedCountry].placeholder}
+                        className="w-full px-3 py-2 text-xs font-bold bg-white border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                        N° RCCM / NIF (facultatif)
+                      </label>
+                      <input
+                        type="text"
+                        value={businessRegNumber}
+                        onChange={(e) => setBusinessRegNumber(e.target.value)}
+                        placeholder="Ex: GA-LBV-2024-B..."
+                        maxLength={80}
+                        className="w-full px-3 py-2 text-xs font-bold bg-white border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                      Adresse professionnelle complète *
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        value={businessAddress}
+                        onChange={(e) => setBusinessAddress(e.target.value)}
+                        placeholder="Ex: Boulevard Triomphal, Immeuble X, Libreville"
+                        maxLength={250}
+                        className="w-full pl-8 pr-3 py-2 text-xs font-semibold bg-white border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500"
+                        required
+                      />
+                      <MapPin className="w-3.5 h-3.5 text-blue-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                        Type de justificatif *
+                      </label>
+                      <select
+                        value={businessProofType}
+                        onChange={(e) => setBusinessProofType(e.target.value as EmployerProofType)}
+                        className="w-full text-xs font-bold bg-white border border-blue-200 rounded-xl px-3 py-2 focus:ring-2 focus:ring-blue-500"
+                      >
+                        <option value="RCCM">Registre du Commerce (RCCM)</option>
+                        <option value="CONTRAT">Contrat commercial / Mandat</option>
+                        <option value="PATENTE">Patente / Agrément officiel</option>
+                        <option value="AUTRE">Autre justificatif d'entreprise</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                        Document justificatif * (JPG, PNG, PDF)
+                      </label>
+                      <label className="cursor-pointer flex items-center gap-2 px-3 py-2 bg-white border border-dashed border-blue-400 rounded-xl text-[11px] font-bold text-blue-900 hover:bg-blue-50 transition-colors">
+                        <Upload className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span className="truncate">
+                          {businessProofName || 'Joindre justificatif (max 10 Mo)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,application/pdf"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            if (f.size > 10 * 1024 * 1024) {
+                              setErrorMessage('Le justificatif ne doit pas dépasser 10 Mo.');
+                              return;
+                            }
+                            const validExt = /\.(jpe?g|png|webp|pdf)$/i.test(f.name);
+                            const validMime =
+                              ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf'].includes(
+                                f.type
+                              ) || validExt;
+                            if (!validMime) {
+                              setErrorMessage('Format non supporté (JPG, PNG, WEBP ou PDF uniquement).');
+                              return;
+                            }
+                            setErrorMessage(null);
+                            setBusinessProofFile(f);
+                            setBusinessProofName(f.name);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-blue-800 leading-relaxed">
+                    Votre compte sera actif immédiatement pour consulter et déposer des annonces ; les privilèges Employeur vérifié seront activés après validation de votre dossier par la modération.
+                  </p>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>

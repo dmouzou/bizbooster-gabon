@@ -10,11 +10,14 @@ import {
   onSnapshot,
   orderBy,
   query,
+  updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
-import { Ad, AdReport, ModerationLog, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from './types';
+import { Ad, AdReport, ActivityJournalEntry, AdminNotificationItem, ModerationLog, PromotionItem, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from './types';
+import { syncAppCheckRuntime } from './utils/appCheck';
 import { AdminPanel } from './components/AdminPanel';
 import { AdDetailModal } from './components/AdDetailModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
@@ -41,6 +44,9 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
   const [reports, setReports] = useState<AdReport[]>([]);
   const [payments, setPayments] = useState<any[]>([]);
   const [moderationLogs, setModerationLogs] = useState<ModerationLog[]>([]);
+  const [activityLogs, setActivityLogs] = useState<ActivityJournalEntry[]>([]);
+  const [promotions, setPromotions] = useState<PromotionItem[]>([]);
+  const [adminNotifications, setAdminNotifications] = useState<AdminNotificationItem[]>([]);
   const [adminListenerError, setAdminListenerError] = useState<string | null>(null);
   const [counterViews, setCounterViews] = useState<Record<string, number>>({});
   const [selectedAd, setSelectedAd] = useState<Ad | null>(null);
@@ -67,6 +73,23 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       title,
     });
   };
+
+  // Synchronisation App Check (reCAPTCHA Enterprise) sur l'interface Admin avant et après connexion
+  useEffect(() => {
+    const unsubConfig = onSnapshot(
+      doc(db, 'settings', 'public_config'),
+      (snap) => {
+        const data = snap.exists() ? snap.data() : undefined;
+        syncAppCheckRuntime(
+          auth.app,
+          data?.appCheckEnabled === true,
+          typeof data?.appCheckSiteKey === 'string' ? data.appCheckSiteKey : ''
+        );
+      },
+      (err) => console.warn('AdminApp public_config listener error:', err)
+    );
+    return () => unsubConfig();
+  }, []);
 
   // 1. Contrôle d'accès : vérification stricte par profil transmis ou session Auth (S-11 : identité par uid/claims uniquement)
   useEffect(() => {
@@ -142,11 +165,14 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       setReports([]);
       setPayments([]);
       setModerationLogs([]);
+      setActivityLogs([]);
+      setPromotions([]);
       setAdminListenerError(null);
       setCounterViews({});
       return;
     }
 
+    const isSuper = isUserSuperAdmin(currentAdmin);
     setAdminListenerError(null);
     const onListenerError = (label: string) => (err: any) => {
       console.error(`Admin ${label} listener error:`, err);
@@ -186,11 +212,16 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       onListenerError('compteurs de vues')
     );
 
-    const unsubPayments = onSnapshot(
-      query(collection(db, 'payments'), orderBy('createdAt', 'desc'), limit(150)),
-      (snap) => setPayments(snap.docs.map((d) => ({ ...d.data(), id: d.id }))),
-      onListenerError('paiements')
-    );
+    let unsubPayments: (() => void) | null = null;
+    if (isSuper) {
+      unsubPayments = onSnapshot(
+        query(collection(db, 'payments'), orderBy('createdAt', 'desc'), limit(150)),
+        (snap) => setPayments(snap.docs.map((d) => ({ ...d.data(), id: d.id }))),
+        onListenerError('paiements')
+      );
+    } else {
+      setPayments([]);
+    }
 
     const unsubModerationLogs = onSnapshot(
       query(collection(db, 'moderation_logs'), orderBy('timestamp', 'desc'), limit(100)),
@@ -198,15 +229,57 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       onListenerError('journaux de modération')
     );
 
+    const activityQuery = isSuper
+      ? query(collection(db, 'activity_logs'), orderBy('timestamp', 'desc'), limit(250))
+      : query(
+          collection(db, 'activity_logs'),
+          where('sensitive', '==', false),
+          orderBy('timestamp', 'desc'),
+          limit(250)
+        );
+    const unsubActivityLogs = onSnapshot(
+      activityQuery,
+      (snap) => setActivityLogs(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as ActivityJournalEntry)),
+      onListenerError("journal d'activité")
+    );
+
+    let unsubPromotions: (() => void) | null = null;
+    if (isSuper) {
+      unsubPromotions = onSnapshot(
+        collection(db, 'promotions'),
+        (snap) => setPromotions(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as PromotionItem)),
+        onListenerError('promotions')
+      );
+    } else {
+      setPromotions([]);
+    }
+
+    const adminNotifQuery = isSuper
+      ? query(collection(db, 'admin_notifications'), orderBy('timestamp', 'desc'), limit(50))
+      : query(
+          collection(db, 'admin_notifications'),
+          where('audience', '==', 'ADMIN'),
+          orderBy('timestamp', 'desc'),
+          limit(50)
+        );
+    const unsubAdminNotifs = onSnapshot(
+      adminNotifQuery,
+      (snap) => setAdminNotifications(snap.docs.map((d) => ({ ...d.data(), id: d.id }) as AdminNotificationItem)),
+      onListenerError('notifications admin')
+    );
+
     return () => {
       unsubAds();
       unsubUsers();
       unsubReports();
       unsubCounters();
-      unsubPayments();
+      if (unsubPayments) unsubPayments();
       unsubModerationLogs();
+      unsubActivityLogs();
+      if (unsubPromotions) unsubPromotions();
+      unsubAdminNotifs();
     };
-  }, [status]);
+  }, [status, currentAdmin?.role]);
 
   // 3. Modération via Cloud Functions sécurisées (Phase 3 - Étape 3.1)
   const handleApproveAd = async (adId: string) => {
@@ -361,7 +434,81 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       );
       await logKycCallable({ targetUserId });
     } catch (e: any) {
-      console.warn("Échec de la journalisation KYC_VIEWED :", e);
+      console.warn('Impossible de journaliser la consultation KYC:', e?.message);
+    }
+  };
+
+  const handleApproveEmployer = async (userId: string, proofExpiresAt?: string | null) => {
+    try {
+      const targetUser = users.find((u) => u.id === userId);
+      const approveEmployerCallable = httpsCallable<
+        { uid: string; businessProofUrl?: string; proofExpiresAt?: string | null },
+        { success: boolean }
+      >(functions, 'approveEmployerVerification');
+      await withGlobalLoading(
+        approveEmployerCallable({
+          uid: userId,
+          businessProofUrl: targetUser?.businessProofUrl,
+          proofExpiresAt: proofExpiresAt === undefined ? null : proofExpiresAt,
+        }),
+        'Validation Employeur / Entreprise en cours...'
+      );
+      showAlert('Profil Employeur / Entreprise validé avec succès.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert(
+        'Erreur lors de la validation Employeur : ' + (e?.message || 'Erreur.'),
+        'error'
+      );
+    }
+  };
+
+  const handleMarkAdminNotificationRead = async (notifId: string) => {
+    try {
+      await updateDoc(doc(db, 'admin_notifications', notifId), {
+        isRead: true,
+        readAt: new Date().toISOString(),
+      });
+    } catch (e: any) {
+      console.warn('Impossible de marquer la notification admin comme lue:', e?.message);
+    }
+  };
+
+  const handleMarkAllAdminNotificationsRead = async () => {
+    const unread = adminNotifications.filter((n) => !n.isRead);
+    if (unread.length === 0) return;
+    try {
+      const batch = writeBatch(db);
+      const nowIso = new Date().toISOString();
+      unread.slice(0, 400).forEach((n) => {
+        batch.update(doc(db, 'admin_notifications', n.id), {
+          isRead: true,
+          readAt: nowIso,
+        });
+      });
+      await batch.commit();
+    } catch (e: any) {
+      console.warn('Impossible de marquer toutes les notifications admin comme lues:', e?.message);
+    }
+  };
+
+  const handleRejectEmployer = async (userId: string, reason: string) => {
+    try {
+      const rejectEmployerCallable = httpsCallable<
+        { uid: string; reason: string },
+        { success: boolean }
+      >(functions, 'rejectEmployerVerification');
+      await withGlobalLoading(
+        rejectEmployerCallable({ uid: userId, reason }),
+        'Rejet du dossier Employeur en cours...'
+      );
+      showAlert('Dossier Employeur / Entreprise rejeté.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert(
+        'Erreur lors du rejet Employeur : ' + (e?.message || 'Erreur.'),
+        'error'
+      );
     }
   };
 
@@ -507,6 +654,32 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
     }
   };
 
+  const handleDeleteUserAccount = async (targetUserId: string, reason?: string) => {
+    try {
+      const delCallable = httpsCallable<
+        { targetUserId: string; reason?: string },
+        {
+          success: boolean;
+          deletedAdsCount: number;
+          deletedNotifsCount: number;
+          anonymizedPaymentsCount: number;
+        }
+      >(functions, 'deleteUserAccount');
+      const res = await withGlobalLoading(
+        delCallable({ targetUserId, reason }),
+        'Suppression complète du compte...'
+      );
+      showAlert(
+        `Compte supprimé définitivement (${res.data.deletedAdsCount} annonce(s) et médias supprimés, ${res.data.anonymizedPaymentsCount} paiement(s) anonymisé(s)).`,
+        'success'
+      );
+    } catch (e: any) {
+      console.error(e);
+      showAlert('Erreur lors de la suppression du compte : ' + (e?.message || 'Erreur.'), 'error');
+      throw e;
+    }
+  };
+
   // Étape 4.2 & S-18 : Modération sur les annonces réelles uniquement (pas de démo en production)
   const allAds = useMemo(() => mergeAdViewCounts(ads, counterViews), [ads, counterViews]);
 
@@ -536,6 +709,8 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         targetEmail = `${clean}@bizbooster.ga`;
       }
       await signInWithEmailAndPassword(auth, targetEmail, password);
+      const logAuthFn = httpsCallable(functions, 'logAuthActivity');
+      logAuthFn({ eventType: 'ADMIN_LOGIN' }).catch(() => {});
     } catch {
       setLoginError('Identifiants incorrects (email ou mot de passe).');
     } finally {
@@ -658,6 +833,9 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         reports={reports}
         payments={payments}
         moderationLogs={moderationLogs}
+        activityLogs={activityLogs}
+        promotions={promotions}
+        adminNotifications={adminNotifications}
         onApproveAd={handleApproveAd}
         onRejectAd={handleRejectAd}
         onSuspendAd={handleSuspendAd}
@@ -668,6 +846,10 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         onToggleExemption={handleToggleExemption}
         onApproveKyc={handleApproveKyc}
         onRejectKyc={handleRejectKyc}
+        onApproveEmployer={handleApproveEmployer}
+        onRejectEmployer={handleRejectEmployer}
+        onMarkAdminNotificationRead={handleMarkAdminNotificationRead}
+        onMarkAllAdminNotificationsRead={handleMarkAllAdminNotificationsRead}
         onUpdateUserSubscription={handleUpdateUserSubscription}
         onUpdateUserBoosters={handleUpdateUserBoosters}
         onUpdateUserRole={handleUpdateUserRole}
@@ -676,12 +858,13 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         onDeleteReportedAd={handleDeleteReportedAd}
         onLogKycView={handleLogKycView}
         onBanUser={handleBanUser}
+        onDeleteUserAccount={handleDeleteUserAccount}
       />
       <AdDetailModal
         ad={selectedAd ? allAds.find((a) => a.id === selectedAd.id) || selectedAd : null}
         onClose={() => setSelectedAd(null)}
         onOpenExtendModal={() => {}}
-        currentUser={null}
+        currentUser={currentAdmin}
       />
       {deleteModalState && (
         <DeleteConfirmModal

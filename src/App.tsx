@@ -23,6 +23,9 @@ import {
   PartyPopper,
   List,
   Heart,
+  BellPlus,
+  Info,
+  X,
 } from 'lucide-react';
 import { Header } from './components/Header';
 import { CategoryBar } from './components/CategoryBar';
@@ -46,7 +49,7 @@ import { ConfirmEditOnlineModal } from './components/ConfirmEditOnlineModal';
 import { LogoutConfirmModal } from './components/LogoutConfirmModal';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { ToastContainer } from './components/ui/Toast';
+import { ToastContainer, showToast as showGlobalToast } from './components/ui/Toast';
 import { GlobalLoadingBar, ModalLoadingOverlay } from './components/ui/GlobalLoadingBar';
 import { Skeleton } from './components/ui/Skeleton';
 import { withGlobalLoading } from './utils/loadingManager';
@@ -82,9 +85,20 @@ const UserDashboard = lazyWithRetry(() => import('./components/UserDashboard').t
 const PhoneAuthModal = lazyWithRetry(() => import('./components/PhoneAuthModal').then((m) => ({ default: m.PhoneAuthModal })));
 const UiKitchenSink = lazyWithRetry(() => import('./components/ui/UiKitchenSink').then((m) => ({ default: m.UiKitchenSink })));
 const ComingSoonPage = lazyWithRetry(() => import('./components/ComingSoonPage').then((m) => ({ default: m.ComingSoonPage })));
+const CompanyShowcasePage = lazyWithRetry(() => import('./components/CompanyShowcasePage').then((m) => ({ default: m.CompanyShowcasePage })));
+const AlertSubscriptionModal = lazyWithRetry(() => import('./components/AlertSubscriptionModal').then((m) => ({ default: m.AlertSubscriptionModal })));
 import { isAdOwner } from './utils/formatters';
 import { normalizeJobSeekerSalary } from './utils/formatters';
-import { sortAdsPersonalized, sortAdsRecent, sortAdsByPriceAsc, sortAdsByPriceDesc, recordCategoryInterest } from './utils/personalization';
+import {
+  sortAdsPersonalized,
+  sortAdsRecent,
+  sortAdsByPriceAsc,
+  sortAdsByPriceDesc,
+  recordCategoryInterest,
+  hydratePersonalizationFromUser,
+  setPersonalizationSyncCallback,
+  setInMemorySelectedPreferences,
+} from './utils/personalization';
 import { GABON_PROVINCES } from './data/gabonLocations';
 import { isAdVipCornerEligible, VIP_CORNER_INFO } from './utils/vipCorner';
 import { AVIS_RECHERCHE_CATEGORIES, AUTRES_EMPLOIS_SUBCATEGORIES, BRIC_A_BRAC_CATEGORIES, EVENT_TYPES, MAIN_CATEGORY_LABELS } from './data/categoriesData';
@@ -101,6 +115,7 @@ import {
   TutoringAdKind,
   TutoringLevel,
   TutoringSubject,
+  UserNotificationItem,
   UserProfile,
   isUserAdmin,
   isUserSuperAdmin,
@@ -109,10 +124,20 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { collection, query, where, onSnapshot, doc, getDoc, setDoc, updateDoc, deleteDoc, increment, writeBatch, deleteField, arrayUnion, arrayRemove } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
+import { syncAppCheckRuntime } from './utils/appCheck';
+import {
+  DEFAULT_ALLOWED_AUTH_COUNTRIES,
+  SupportedCountry,
+  sanitizeAllowedAuthCountries,
+} from './utils/phone';
 import { isTestAd, isPublicCatalogAd, isEventPast, sanitizeAdForCreation, validateEventSchedule, getVisibleFavoriteIds } from './utils/ads';
 import { isTestingBypassHost, resolveComingSoonFlag, shouldShowComingSoonPage } from './utils/comingSoon';
 import { resolveAdViewsCount } from './utils/viewCounters';
-import { markNotificationAsSeenLocally, rejectionNotifId } from './services/notificationService';
+import {
+  markNotificationAsSeenLocally,
+  rejectionNotifId,
+  subscribeUserNotifications,
+} from './services/notificationService';
   // S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
 const AdminApp = lazyWithRetry(() => import('./AdminApp'));
 
@@ -123,6 +148,8 @@ interface PublicAppProps {
   profileError: string | null;
   setProfileError: React.Dispatch<React.SetStateAction<string | null>>;
   showTestAds: boolean;
+  fcmVapidKey?: string;
+  allowedAuthCountries?: SupportedCountry[];
   onSwitchToAdmin?: () => void;
 }
 
@@ -165,27 +192,13 @@ function useUserProfile() {
             setProfileError(null);
             if (snap.exists()) {
               const data = (snap.data() || {}) as any;
-              const existingFavs: string[] = data.favoriteAdIds || [];
-              try {
-                const guestStored = localStorage.getItem('bizbooster_guest_favorites');
-                if (guestStored) {
-                  const guestFavs: string[] = JSON.parse(guestStored);
-                  if (Array.isArray(guestFavs) && guestFavs.length > 0) {
-                    const merged = Array.from(new Set([...existingFavs, ...guestFavs]));
-                    if (merged.length !== existingFavs.length) {
-                      updateDoc(doc(db, 'users', fbUser.uid), { favoriteAdIds: merged });
-                    }
-                    localStorage.removeItem('bizbooster_guest_favorites');
-                  }
-                }
-              } catch {
-                // ignore
-              }
               // B-16 & S-16: id est toujours strictement égal à fbUser.uid
-              setCurrentUser({
+              const profileWithId = {
                 ...data,
                 id: fbUser.uid,
-              } as UserProfile);
+              } as UserProfile;
+              hydratePersonalizationFromUser(profileWithId);
+              setCurrentUser(profileWithId);
             } else {
               // T12 : Si users/{uid} n'existe pas encore (inscription incomplète interrompue),
               // déconnecter la session et ne pas fabriquer de profil avec termsAccepted: true.
@@ -252,13 +265,112 @@ function PublicApp({
   profileError,
   setProfileError,
   showTestAds,
+  fcmVapidKey = '',
+  allowedAuthCountries = DEFAULT_ALLOWED_AUTH_COUNTRIES,
   onSwitchToAdmin,
 }: PublicAppProps) {
   const [postLoginIntent, setPostLoginIntent] = useState<'PUBLISH' | 'DASHBOARD' | null>(null);
+  const [userNotifications, setUserNotifications] = useState<UserNotificationItem[]>([]);
+  const [dashboardInitialTab, setDashboardInitialTab] = useState<'ADS' | 'FAVORITES' | 'NOTIFICATIONS' | 'SUBSCRIPTIONS' | 'PROFILE'>('ADS');
+  const [verifiedEmployerOnly, setVerifiedEmployerOnly] = useState(false);
+  const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
+  const [companySlug, setCompanySlug] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      const m = window.location.pathname.match(/^\/entreprise\/([^/]+)\/?$/);
+      return m ? decodeURIComponent(m[1]) : null;
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setUserNotifications([]);
+      return;
+    }
+    const unsub = subscribeUserNotifications(currentUser.id, setUserNotifications);
+    return () => unsub();
+  }, [currentUser?.id]);
+
+  useEffect(() => {
+    const onPop = () => {
+      const m = window.location.pathname.match(/^\/entreprise\/([^/]+)\/?$/);
+      setCompanySlug(m ? decodeURIComponent(m[1]) : null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  const handleOpenCompanyPage = (slugOrId: string) => {
+    const clean = slugOrId.trim();
+    if (!clean) return;
+    setSelectedAdForDetail(null);
+    setCompanySlug(clean);
+    try {
+      window.history.pushState({ companySlug: clean }, '', `/entreprise/${encodeURIComponent(clean)}`);
+    } catch {}
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleCloseCompanyPage = () => {
+    setCompanySlug(null);
+    try {
+      window.history.pushState(null, '', '/');
+    } catch {}
+  };
 
   const [publicAds, setPublicAds] = useState<Ad[]>([]);
   const [isCatalogLoading, setIsCatalogLoading] = useState<boolean>(true);
   const [myAds, setMyAds] = useState<Ad[]>([]);
+  const [isVipInfoModalOpen, setIsVipInfoModalOpen] = useState<boolean>(false);
+  const [showWelcomeOfferModal, setShowWelcomeOfferModal] = useState<boolean>(false);
+
+  // Affiche la boîte de dialogue d'Offre de Bienvenue après une inscription réussie
+  useEffect(() => {
+    if (!currentUser) return;
+    if (
+      currentUser.welcomePromoEligible !== true ||
+      (currentUser.welcomePromoRemainingAds ?? 0) <= 0
+    ) {
+      return;
+    }
+    try {
+      const justSignedUpUid = sessionStorage.getItem('bizbooster_just_signed_up');
+      const seenKey = `bizbooster_welcome_offer_seen_${currentUser.id}`;
+      if (justSignedUpUid === currentUser.id && localStorage.getItem(seenKey) !== '1') {
+        sessionStorage.removeItem('bizbooster_just_signed_up');
+        localStorage.setItem(seenKey, '1');
+        setShowWelcomeOfferModal(true);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [currentUser]);
+
+  // Réception des notifications navigateur au premier plan (onglet ouvert)
+  useEffect(() => {
+    if (!currentUser?.notificationPreferences?.browserPushEnabled) return;
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+    import('./utils/webPush')
+      .then(({ subscribeForegroundPush }) =>
+        subscribeForegroundPush(auth.app, ({ title, body }) => {
+          if (!active) return;
+          showToast(`${title} — ${body}`);
+        })
+      )
+      .then((unsub) => {
+        if (active) {
+          unsubscribe = unsub;
+        } else {
+          unsub();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [currentUser?.id, currentUser?.notificationPreferences?.browserPushEnabled]);
 
   // Everyone: ACTIVE ads only (with exponential backoff recovery on listener error)
   useEffect(() => {
@@ -415,7 +527,7 @@ function PublicApp({
     // 1. Initial test ads (Point 3: strictly active, non-expired, and ONLY if showTestAds is ON)
     if (showTestAds && testAds.length > 0) {
       testAds
-        .filter((a) => a.status === 'ACTIVE' && new Date(a.expiresAt).getTime() > now)
+        .filter((a) => a.status === 'ACTIVE' && new Date(a.expiresAt).getTime() > now && !isEventPast(a, now))
         .forEach((a) => map.set(a.id, a));
     }
 
@@ -550,7 +662,6 @@ function PublicApp({
   const [selectedAdForExtend, setSelectedAdForExtend] = useState<Ad | null>(null);
   const [adToEdit, setAdToEdit] = useState<Ad | null>(null);
   const [adPendingEditConfirm, setAdPendingEditConfirm] = useState<Ad | null>(null);
-  const [notificationMsg, setNotificationMsg] = useState<string | null>(null);
 
   // Responsive desktop detection for AdDetailModal vs mobile AdDetailPage
   const [isDesktop, setIsDesktop] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1024);
@@ -679,15 +790,48 @@ function PublicApp({
     };
   }, []);
 
-  // Favorites management (Requirement 4)
-  const [guestFavoriteIds, setGuestFavoriteIds] = useState<string[]>(() => {
-    try {
-      const stored = localStorage.getItem('bizbooster_guest_favorites');
-      return stored ? JSON.parse(stored) : [];
-    } catch {
-      return [];
+  // Favorites & preferences management (session-only in memory for guests; persisted in Firestore for signed-in users)
+  const [guestFavoriteIds, setGuestFavoriteIds] = useState<string[]>([]);
+  const guestFavoriteIdsRef = useRef<string[]>([]);
+  const [guestPreferencesHandled, setGuestPreferencesHandled] = useState<boolean>(false);
+
+  // Merge any guest session favorites into Firestore once the user signs in
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    const sessionGuestFavs = guestFavoriteIdsRef.current;
+    if (sessionGuestFavs.length > 0) {
+      const existingFavs = currentUser.favoriteAdIds || [];
+      const merged = Array.from(new Set([...existingFavs, ...sessionGuestFavs]));
+      guestFavoriteIdsRef.current = [];
+      setGuestFavoriteIds([]);
+      if (merged.length !== existingFavs.length) {
+        updateDoc(doc(db, 'users', currentUser.id), { favoriteAdIds: merged }).catch(() => {});
+      }
     }
-  });
+  }, [currentUser?.id]);
+
+  // Sync personalization signals to Firestore (debounced) for signed-in users only
+  useEffect(() => {
+    if (!currentUser?.id) {
+      hydratePersonalizationFromUser(null);
+      setPersonalizationSyncCallback(null);
+      return;
+    }
+    hydratePersonalizationFromUser(currentUser);
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    setPersonalizationSyncCallback((signals) => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        updateDoc(doc(db, 'users', currentUser.id), {
+          personalizationSignals: signals,
+        }).catch(() => {});
+      }, 1200);
+    });
+    return () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      setPersonalizationSyncCallback(null);
+    };
+  }, [currentUser?.id]);
 
   const activeFavoriteIds = useMemo(() => {
     if (currentUser) {
@@ -731,14 +875,10 @@ function PublicApp({
         showToast('Impossible de synchroniser vos favoris. Modification annulée.');
       }
     } else {
+      guestFavoriteIdsRef.current = newFavs;
       setGuestFavoriteIds(newFavs);
-      try {
-        localStorage.setItem('bizbooster_guest_favorites', JSON.stringify(newFavs));
-      } catch (err) {
-        console.error('Error saving guest favorite:', err);
-      }
       if (!isFav) {
-        showToast('Annonce ajoutée à vos favoris ❤️ (Connectez-vous pour voir votre liste dans votre espace)');
+        showToast('Annonce ajoutée à vos favoris ❤️ (Connectez-vous pour les sauvegarder sur votre compte)');
       } else {
         showToast('Annonce retirée de vos favoris');
       }
@@ -814,34 +954,38 @@ function PublicApp({
   // Point 3: Affichage de la modale de préférences uniquement après 15s ET si dans le catalogue ET si aucun autre onglet/modale n'est ouvert
   useEffect(() => {
     if (!has15SecondsElapsed || prefModalAttemptedRef.current) return;
-    try {
-      const prefs = localStorage.getItem('bizbooster_user_preferences');
-      const skipped = localStorage.getItem('bizbooster_user_preferences_skipped');
-      if (prefs || skipped) {
-        prefModalAttemptedRef.current = true;
-        return;
-      }
+    const hasConfiguredPrefs = Boolean(
+      currentUser?.preferences?.configuredAt ||
+      currentUser?.preferences?.skipped ||
+      guestPreferencesHandled
+    );
+    if (hasConfiguredPrefs) {
+      prefModalAttemptedRef.current = true;
+      return;
+    }
 
-      const hasOtherModalOrTabOpen = Boolean(
-        frontendTab !== 'catalog' ||
-        selectedAdForDetail ||
-        selectedAdForExtend ||
-        adToEdit ||
-        adPendingEditConfirm ||
-        isPublishModalOpen ||
-        isCguModalOpen ||
-        isPhoneAuthOpen ||
-        isLogoutConfirmOpen ||
-        isMobileArcMenuOpen
-      );
+    const hasOtherModalOrTabOpen = Boolean(
+      frontendTab !== 'catalog' ||
+      selectedAdForDetail ||
+      selectedAdForExtend ||
+      adToEdit ||
+      adPendingEditConfirm ||
+      isPublishModalOpen ||
+      isCguModalOpen ||
+      isPhoneAuthOpen ||
+      isLogoutConfirmOpen ||
+      isMobileArcMenuOpen
+    );
 
-      if (!hasOtherModalOrTabOpen) {
-        prefModalAttemptedRef.current = true;
-        setIsPrefModalOpen(true);
-      }
-    } catch {}
+    if (!hasOtherModalOrTabOpen) {
+      prefModalAttemptedRef.current = true;
+      setIsPrefModalOpen(true);
+    }
   }, [
     has15SecondsElapsed,
+    currentUser?.preferences?.configuredAt,
+    currentUser?.preferences?.skipped,
+    guestPreferencesHandled,
     frontendTab,
     selectedAdForDetail,
     selectedAdForExtend,
@@ -911,12 +1055,9 @@ function PublicApp({
       : { ...selectedAdForDetail, viewsCount: maxViews };
   }, [ads, selectedAdForDetail, detailCounterViews]);
 
-  // Show quick toast notification
-  const showToast = (msg: string) => {
-    setNotificationMsg(msg);
-    setTimeout(() => {
-      setNotificationMsg(null);
-    }, 4500);
+  // Show quick toast notification via shared ToastContainer
+  const showToast = (msg: string, type: 'success' | 'error' | 'info' = 'info') => {
+    showGlobalToast(msg, type);
   };
 
   // Total active (publicly visible) ads count (strictly active & non-expired & excluding test ads if OFF)
@@ -971,10 +1112,11 @@ function PublicApp({
     () =>
       getSearchSuggestions(ads, searchQuery, {
         showTestAds,
+        activeCategory,
         maxAds: 5,
         maxCategories: 4,
       }),
-    [ads, searchQuery, showTestAds, personalizationTick]
+    [ads, searchQuery, showTestAds, activeCategory, personalizationTick]
   );
 
   // Suggestions « Voir plutôt » (annonces boostées et comptes VIP à égalité) si 0 résultat
@@ -998,6 +1140,7 @@ function PublicApp({
         searchQuery,
         isVipCornerActive,
         isFavoritesOnly,
+        verifiedEmployerOnly,
         globalTransaction,
         globalProvince,
         globalCity,
@@ -1091,6 +1234,7 @@ function PublicApp({
     emploiCity,
     activeFavoriteIds,
     isFavoritesOnly,
+    verifiedEmployerOnly,
     personalizationTick,
     showTestAds,
   ]);
@@ -1112,6 +1256,14 @@ function PublicApp({
         id: 'vip',
         label: 'Coin VIP',
         onRemove: () => setIsVipCornerActive(false),
+      });
+    }
+
+    if (verifiedEmployerOnly) {
+      chips.push({
+        id: 'verified-employer',
+        label: 'Employeurs vérifiés',
+        onRemove: () => setVerifiedEmployerOnly(false),
       });
     }
 
@@ -1442,6 +1594,7 @@ function PublicApp({
     setSearchQuery('');
     prevSearchWasEmptyRef.current = true;
     setIsVipCornerActive(false);
+    setVerifiedEmployerOnly(false);
     setGlobalTransaction('ALL');
     setGlobalProvince('');
     setGlobalCity('');
@@ -1537,9 +1690,14 @@ function PublicApp({
         console.warn('Sign out error:', e);
       }
       setCurrentUser(null);
+      hydratePersonalizationFromUser(null);
+      setGuestFavoriteIds([]);
+      guestFavoriteIdsRef.current = [];
+      setGuestPreferencesHandled(false);
       setIsLogoutConfirmOpen(false);
       sessionStorage.clear();
       // S20 : Purger les données utilisateur sensibles stockées dans localStorage lors de la déconnexion
+      const logoutUid = currentUser?.id;
       try {
         const keysToRemove: string[] = [];
         for (let i = 0; i < localStorage.length; i++) {
@@ -1548,7 +1706,7 @@ function PublicApp({
             k &&
             (k.startsWith('bizbooster_publish_draft') ||
               k.startsWith('bizbooster_user_') ||
-              k.startsWith('bizbooster_seen_notifications') ||
+              (logoutUid && k === `bizbooster_seen_notifications_${logoutUid}`) ||
               k === 'bizbooster_guest_favorites' ||
               k === 'bizbooster_interactions_today')
           ) {
@@ -1768,9 +1926,11 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       'isFeatured',
       'featuredUntil',
       'featuredAt',
+      'hasVideo',
       'ownerTier',
       'isOwnerVip',
       'isOwnerVerified',
+      'isEmployerVerified',
       'isVipCorner',
       'paidAmount',
       'paymentMethod',
@@ -2179,23 +2339,60 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     }
   };
 
+  const handleNotificationNavigate = (notif: UserNotificationItem) => {
+    if (notif.companyId && (notif.type === 'EMPLOYER_APPROVED' || notif.type === 'EMPLOYER_INVITE')) {
+      if (notif.type === 'EMPLOYER_INVITE') {
+        setCompanySlug(null);
+        setDashboardInitialTab('NOTIFICATIONS');
+        setFrontendTab('user-dashboard');
+      } else {
+        handleOpenCompanyPage(notif.companyId);
+      }
+      return;
+    }
+    if (notif.type === 'JOB_APPLICATION_RECEIVED' || notif.type === 'JOB_APPLICATION_STATUS' || notif.type === 'ALERT_DIGEST') {
+      setCompanySlug(null);
+      setDashboardInitialTab('NOTIFICATIONS');
+      setFrontendTab('user-dashboard');
+      return;
+    }
+    if (notif.type === 'SUBSCRIPTION_EXPIRING_SOON' || notif.type === 'SUBSCRIPTION_EXPIRED' || notif.type === 'QUOTA_EXHAUSTED') {
+      setCompanySlug(null);
+      setDashboardInitialTab('SUBSCRIPTIONS');
+      setFrontendTab('user-dashboard');
+      return;
+    }
+    if (notif.adId) {
+      const target = ads.find((a) => a.id === notif.adId);
+      if (target) {
+        if (notif.type === 'AD_REJECTED') {
+          handleTriggerEdit(target);
+        } else if (notif.type === 'AD_EXPIRING_SOON' || notif.type === 'AD_EXPIRED') {
+          handleTriggerExtend(target);
+        } else {
+          handleSelectAdDetail(target);
+        }
+        return;
+      }
+    }
+    setCompanySlug(null);
+    setDashboardInitialTab('NOTIFICATIONS');
+    setFrontendTab('user-dashboard');
+  };
+
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900 flex flex-col font-sans selection:bg-emerald-500 selection:text-white">
       <GlobalLoadingBar />
-      {/* Toast Notification */}
-      {notificationMsg && (
-        <div className="fixed bottom-5 right-5 z-60 bg-slate-900 text-white px-4 py-3 rounded-2xl shadow-2xl border border-emerald-500/50 flex items-center gap-2.5 animate-in slide-in-from-bottom-5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="text-xs font-bold">{notificationMsg}</span>
-        </div>
-      )}
 
       {/* ======================================================== */}
       {/* APPLICATION FRONTEND GRAND PUBLIC (DÉDIÉE UTILISATEURS)  */}
       {/* ======================================================== */}
       <Header
         currentTab={frontendTab}
-        setCurrentTab={setFrontendTab}
+        setCurrentTab={(tab) => {
+          setCompanySlug(null);
+          setFrontendTab(tab);
+        }}
         activeCategory={activeCategory}
         setActiveCategory={handleSelectCategory}
         onOpenPublishModal={handleTriggerPublish}
@@ -2212,6 +2409,13 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         onLogout={handleLogout}
         totalActiveAdsCount={activeAdsCount}
         onSwitchToAdmin={onSwitchToAdmin}
+        notifications={userNotifications}
+        onNotificationNavigate={handleNotificationNavigate}
+        onOpenNotificationsTab={() => {
+          setCompanySlug(null);
+          setDashboardInitialTab('NOTIFICATIONS');
+          setFrontendTab('user-dashboard');
+        }}
       />
 
       <main className="flex-1 max-w-7xl mx-auto px-3.5 sm:px-6 py-4 sm:py-6 w-full space-y-5 sm:space-y-6 pb-28 lg:pb-8">
@@ -2275,21 +2479,21 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             </div>
 
             {/* Type d'opération -> Sélecteur Coin VIP -> Barre de recherche -> Catégories (Desktop & Mobile) */}
-            <div className="bg-white rounded-2xl p-3.5 sm:p-5 shadow-xs border border-slate-200 space-y-4">
+            <div className="bg-white rounded-2xl p-4 sm:p-5 shadow-xs border border-slate-200 space-y-4">
               {/* 1. Onglet Type d'opération (masqué si non pertinent dans la rubrique sélectionnée) */}
               {['ALL', 'IMMOBILIER', 'MATERIEL_ROULANT', 'EMPLOI', 'AUTRES_EMPLOIS'].includes(activeCategory) && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2 text-slate-700 text-xs font-bold">
+                  <div className="flex items-center gap-2 text-slate-700 text-xs font-bold shrink-0">
                     <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
                     <span>Type d'opération :</span>
                   </div>
 
                   {/* Global Transaction Quick Toggle */}
-                  <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
+                  <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl w-full sm:w-auto overflow-x-auto no-scrollbar">
                     <button
                       type="button"
                       onClick={() => handleChangeGlobalTransaction('ALL')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                      className={`flex-1 sm:flex-initial whitespace-nowrap px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                         globalTransaction === 'ALL'
                           ? 'bg-white text-slate-900 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
@@ -2302,7 +2506,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                         <button
                           type="button"
                           onClick={() => handleChangeGlobalTransaction('VENTE')}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          className={`flex-1 sm:flex-initial whitespace-nowrap px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                             globalTransaction === 'VENTE'
                               ? 'bg-emerald-600 text-white shadow-xs'
                               : 'text-slate-600 hover:text-slate-900'
@@ -2313,7 +2517,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                         <button
                           type="button"
                           onClick={() => handleChangeGlobalTransaction('LOCATION')}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                          className={`flex-1 sm:flex-initial whitespace-nowrap px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                             globalTransaction === 'LOCATION'
                               ? 'bg-blue-600 text-white shadow-xs'
                               : 'text-slate-600 hover:text-slate-900'
@@ -2327,7 +2531,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                       <button
                         type="button"
                         onClick={() => handleChangeGlobalTransaction('EMPLOYER')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                        className={`flex-1 sm:flex-initial whitespace-nowrap px-3 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
                           globalTransaction === 'EMPLOYER'
                             ? 'bg-purple-600 text-white shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
@@ -2340,9 +2544,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 </div>
               )}
 
-              {/* 2. Sélecteur « Toutes les annonces / Coin VIP » (entre Type d'opération et la barre de recherche) */}
+              {/* 2. Sélecteur « Toutes les annonces / Coin VIP » */}
               {!isFavoritesOnly && (
-                <div className="pt-1">
+                <div>
                   <CatalogVipSwitch
                     isVipActive={isVipCornerActive}
                     vipCount={vipAdsCount}
@@ -2352,13 +2556,13 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               )}
 
               {/* 3. Barre de recherche (sous le sélecteur Coin VIP, au-dessus des catégories) */}
-              <div id="catalog-search-bar" className="pt-0.5">
+              <div id="catalog-search-bar" className="space-y-3">
                 <SearchRow
                   value={searchQuery}
                   onChange={handleSearchQueryChange}
                   onOpenFilterSheet={() => setIsFilterSheetOpen(true)}
                   hasActiveFilters={activeFilterChips.length > 0}
-                  placeholder="Rechercher dans tout le catalogue (ex: Toyota, Villa, Maçon...)"
+                  placeholder="Rechercher : Toyota, Villa, Maçon..."
                   inputRef={topSearchInputRef}
                   onFocus={() => setIsSearchFocused(true)}
                   onBlur={() => setIsSearchFocused(false)}
@@ -2368,6 +2572,37 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   onSubmitSearch={handleSubmitSearch}
                   className="px-0 sm:px-0"
                 />
+                <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center sm:justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setVerifiedEmployerOnly((prev) => !prev)}
+                    className={`w-full sm:w-auto justify-center px-3.5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold border transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+                      verifiedEmployerOnly
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                        : 'bg-white text-blue-800 border-blue-200 hover:bg-blue-50'
+                    }`}
+                  >
+                    <Building2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Employeurs / Entreprises vérifiés</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!currentUser) {
+                        setPostLoginIntent('DASHBOARD');
+                        setAuthTriggerPurpose('DASHBOARD');
+                        setIsPhoneAuthOpen(true);
+                        showToast('Connectez-vous pour créer une alerte personnalisée.');
+                        return;
+                      }
+                      setIsAlertModalOpen(true);
+                    }}
+                    className="w-full sm:w-auto justify-center px-3.5 py-2.5 sm:py-2 rounded-xl sm:rounded-full text-xs font-bold bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 transition-all cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <BellPlus className="w-3.5 h-3.5 shrink-0" />
+                    <span>M'alerter pour cette recherche</span>
+                  </button>
+                </div>
               </div>
 
               {/* 4. Catégories (Mobile chips & Desktop bar) */}
@@ -2390,36 +2625,30 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               </div>
             </div>
 
-            {/* Explanatory Banner when user enters the VIP Coin (Point 4) */}
+            {/* Compact Coin VIP Tag/Tile — opens detail dialog on click */}
             {isVipCornerActive && (
-              <div className="bg-gradient-to-r from-amber-500/15 via-yellow-400/20 to-amber-600/15 border-2 border-amber-400 rounded-3xl p-4 sm:p-5 text-amber-950 shadow-sm animate-in fade-in">
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                  <div className="flex items-start sm:items-center gap-3">
-                    <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-500 to-yellow-600 text-slate-950 flex items-center justify-center font-black text-xl shadow-xs shrink-0">
-                      👑
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-sm sm:text-base font-black text-amber-950 tracking-tight">
-                          Coin VIP - Biens d'Exception au Gabon
-                        </h3>
-                        <span className="bg-amber-500 text-slate-950 text-[10px] font-black uppercase px-2 py-0.5 rounded-full">
-                          Placement 100% Gratuit
-                        </span>
-                      </div>
-                      <p className="text-xs text-amber-900 mt-1 max-w-2xl leading-relaxed">
-                        Le <strong>Coin VIP</strong> regroupe les annonces les plus prestigieuses du Gabon. Réservé à l'<strong>Immobilier</strong> (villas, maisons, appartements, terrains dès 75M FCFA ou locations dès 1M FCFA/mois) et au <strong>Matériel Roulant</strong> (voitures dès 25M FCFA, motos de luxe dès 5M FCFA ou locations dès 50k FCFA/jour). Les annonces qualifiées y sont automatiquement mises en avant <em>sans aucun frais</em>.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsVipCornerActive(false)}
-                    className="text-xs font-bold text-amber-900 hover:text-amber-950 bg-white/90 hover:bg-white border border-amber-300 px-3 py-1.5 rounded-xl transition-all shrink-0 cursor-pointer shadow-2xs"
-                  >
-                    Quitter le Coin VIP ✕
-                  </button>
-                </div>
+              <div className="flex items-center justify-between gap-2 animate-in fade-in">
+                <button
+                  type="button"
+                  onClick={() => setIsVipInfoModalOpen(true)}
+                  className="inline-flex items-center gap-2 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-950 px-3.5 py-2 rounded-full text-xs font-extrabold shadow-2xs transition-colors cursor-pointer"
+                >
+                  <span>👑</span>
+                  <span>Coin VIP</span>
+                  <span className="bg-amber-400 text-slate-950 text-[10px] font-black uppercase px-1.5 py-0.5 rounded-full">
+                    Gratuit
+                  </span>
+                  <Info className="w-3.5 h-3.5 text-amber-800" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsVipCornerActive(false)}
+                  aria-label="Quitter le Coin VIP"
+                  className="text-xs font-bold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 hover:bg-slate-50 px-3 py-1.5 rounded-full transition-colors cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>Quitter</span>
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
             )}
 
@@ -3020,7 +3249,11 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             {/* Listings Grid or Compact List */}
             {isCatalogLoading && filteredAds.length === 0 ? (
               viewMode === 'compact' ? (
-                <div className="space-y-3 max-w-3xl mx-auto" aria-label="Chargement des annonces">
+                <div
+                  key="catalog-loading-compact"
+                  className="space-y-3 max-w-3xl mx-auto"
+                  aria-label="Chargement des annonces"
+                >
                   {Array.from({ length: 5 }).map((_, i) => (
                     <div key={i} className="bg-white rounded-2xl border border-slate-200 p-3 flex gap-3.5">
                       <Skeleton className="w-[104px] h-[104px] shrink-0" />
@@ -3033,7 +3266,11 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   ))}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6" aria-label="Chargement des annonces">
+                <div
+                  key="catalog-loading-grid"
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6"
+                  aria-label="Chargement des annonces"
+                >
                   {Array.from({ length: 8 }).map((_, i) => (
                     <div key={i} className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
                       <Skeleton aspectRatio="16/10" variant="rectangular" className="w-full" />
@@ -3052,7 +3289,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               )
             ) : filteredAds.length > 0 ? (
               viewMode === 'compact' ? (
-                <div className="space-y-3 max-w-3xl mx-auto">
+                <div
+                  key={`catalog-results-compact-${activeCategory}-${searchQuery.trim()}-${isVipCornerActive ? 'vip' : 'all'}-${isFavoritesOnly ? 'fav' : 'pub'}-${filteredAds.length}-${filteredAds.slice(0, 5).map((a) => a.id).join(',')}`}
+                  className="space-y-3 max-w-3xl mx-auto"
+                >
                   {filteredAds.map((ad) => (
                     <AdCardCompact
                       key={ad.id}
@@ -3064,7 +3304,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   ))}
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+                <div
+                  key={`catalog-results-grid-${activeCategory}-${searchQuery.trim()}-${isVipCornerActive ? 'vip' : 'all'}-${isFavoritesOnly ? 'fav' : 'pub'}-${filteredAds.length}-${filteredAds.slice(0, 5).map((a) => a.id).join(',')}`}
+                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6"
+                >
                   {filteredAds.map((ad) => {
                     const isOwner = isAdOwner(ad, currentUser);
                     return (
@@ -3083,7 +3326,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 </div>
               )
             ) : isFavoritesOnly && visibleFavoriteIds.length === 0 ? (
-              <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
+              <div
+                key="catalog-favorites-empty"
+                className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4"
+              >
                 <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto">
                   <Heart className="w-6 h-6" />
                 </div>
@@ -3102,7 +3348,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 </button>
               </div>
             ) : (
-              <div className="space-y-8">
+              <div
+                key={`catalog-zero-results-${activeCategory}-${searchQuery.trim()}-${isVipCornerActive ? 'vip' : 'all'}-${isFavoritesOnly ? 'fav' : 'pub'}`}
+                className="space-y-8"
+              >
                 <div className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4">
                   <div className="w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto">
                     <Search className="w-6 h-6" />
@@ -3143,7 +3392,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                     </div>
 
                     {viewMode === 'compact' ? (
-                      <div className="space-y-3 max-w-3xl mx-auto">
+                      <div
+                        key={`catalog-voir-plutot-compact-${activeCategory}-${searchQuery.trim()}`}
+                        className="space-y-3 max-w-3xl mx-auto"
+                      >
                         {zeroResultsSuggestions.map((ad) => (
                           <AdCardCompact
                             key={ad.id}
@@ -3155,7 +3407,10 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                         ))}
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+                      <div
+                        key={`catalog-voir-plutot-grid-${activeCategory}-${searchQuery.trim()}`}
+                        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6"
+                      >
                         {zeroResultsSuggestions.map((ad) => {
                           const isOwner = isAdOwner(ad, currentUser);
                           return (
@@ -3196,6 +3451,11 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 onUpdateUser={handleUpdateUserProfile}
                 onSwitchToAdmin={onSwitchToAdmin}
                 onToggleFavorite={handleToggleFavorite}
+                initialTab={dashboardInitialTab}
+                notifications={userNotifications}
+                fcmVapidKey={fcmVapidKey}
+                onNotificationNavigate={handleNotificationNavigate}
+                onOpenCompanyPage={handleOpenCompanyPage}
               />
             </React.Suspense>
           ) : (
@@ -3370,6 +3630,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
           onClose={() => setIsPhoneAuthOpen(false)}
           onSuccessLogin={handleLoginSuccess}
           initialMode={authTriggerPurpose === 'PUBLISH' ? 'PUBLISH_TRIGGER' : 'LOGIN'}
+          allowedAuthCountries={allowedAuthCountries}
         />
 
         {/* 2. Detail View: Modal on Desktop (>=1024px), Full-Screen Page on Mobile (<1024px) */}
@@ -3383,6 +3644,17 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               currentUser={currentUser}
               isFavorite={activeSelectedAd ? activeFavoriteIds.includes(activeSelectedAd.id) : false}
               onToggleFavorite={handleToggleFavorite}
+              onRequireAuth={() => {
+                setAuthTriggerPurpose('DASHBOARD');
+                setIsPhoneAuthOpen(true);
+              }}
+              onOpenCompanyPage={handleOpenCompanyPage}
+              onOpenKyc={() => {
+                handleCloseAdDetail();
+                setDashboardInitialTab('ADS');
+                setFrontendTab('user-dashboard');
+                showToast("Complétez votre vérification d'identité depuis votre espace personnel.");
+              }}
             />
           ) : (
             <AdDetailPage
@@ -3393,8 +3665,59 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
               currentUser={currentUser}
               isFavorite={activeSelectedAd ? activeFavoriteIds.includes(activeSelectedAd.id) : false}
               onToggleFavorite={handleToggleFavorite}
+              onRequireAuth={() => {
+                setAuthTriggerPurpose('DASHBOARD');
+                setIsPhoneAuthOpen(true);
+              }}
+              onOpenCompanyPage={handleOpenCompanyPage}
+              onOpenKyc={() => {
+                handleCloseAdDetail();
+                setDashboardInitialTab('ADS');
+                setFrontendTab('user-dashboard');
+                showToast("Complétez votre vérification d'identité depuis votre espace personnel.");
+              }}
             />
           )
+        )}
+
+        {/* 2b. Public Company Showcase Overlay (/entreprise/:slugOrId) */}
+        {companySlug && (
+          <div className="fixed inset-0 z-40 bg-slate-100 overflow-y-auto pb-24">
+            <div className="max-w-6xl mx-auto p-4 sm:p-6">
+              <React.Suspense fallback={<div className="p-12 text-center text-slate-400 font-bold">Chargement de la vitrine entreprise...</div>}>
+                <CompanyShowcasePage
+                  slugOrId={companySlug}
+                  allAds={ads}
+                  favoriteIds={activeFavoriteIds}
+                  onToggleFavorite={handleToggleFavorite}
+                  onSelectAd={(ad) => handleSelectAdDetail(ad)}
+                  onBack={handleCloseCompanyPage}
+                />
+              </React.Suspense>
+            </div>
+          </div>
+        )}
+
+        {/* 2c. Alert Subscription Modal */}
+        {isAlertModalOpen && currentUser && (
+          <React.Suspense fallback={null}>
+            <AlertSubscriptionModal
+              initialFilters={{
+                mainCategory: activeCategory,
+                keyword: searchQuery.trim() || undefined,
+                province: globalProvince || immoProvince || vehicleProvince || emploiProvince || tutoringProvince || extraProvince || undefined,
+                city: globalCity || immoCity || vehicleCity || emploiCity || tutoringCity || extraCity || undefined,
+                vehicleBrand: vehicleBrand || undefined,
+                vehicleModel: vehicleModel || undefined,
+                priceMin: priceMin ? Number(priceMin) : undefined,
+                priceMax: priceMax ? Number(priceMax) : undefined,
+                verifiedEmployerOnly: verifiedEmployerOnly || undefined,
+              }}
+              fcmVapidKey={fcmVapidKey}
+              onClose={() => setIsAlertModalOpen(false)}
+              onSaved={(msg) => showToast(msg, 'success')}
+            />
+          </React.Suspense>
         )}
 
         {/* 3. Full Publishing & Mobile Payment Wizard */}
@@ -3418,6 +3741,105 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
           onExtendSuccess={handleExtendSuccess}
         />
 
+        {/* 4b. Coin VIP Info Modal */}
+        {isVipInfoModalOpen && (
+          <div
+            className="app-modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Informations Coin VIP"
+            onClick={() => setIsVipInfoModalOpen(false)}
+          >
+            <div
+              className="app-modal-dialog bg-white rounded-3xl w-full max-w-md shadow-2xl border border-amber-200 overflow-hidden animate-in fade-in zoom-in-95"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-gradient-to-r from-amber-500 to-yellow-500 px-5 py-4 flex items-center justify-between text-slate-950">
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xl">👑</span>
+                  <div>
+                    <h3 className="font-black text-sm">Coin VIP — Biens d'Exception</h3>
+                    <span className="text-[10px] font-black uppercase tracking-wider opacity-80">
+                      Placement 100% Gratuit
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsVipInfoModalOpen(false)}
+                  className="p-1.5 rounded-full hover:bg-black/10 cursor-pointer"
+                  aria-label="Fermer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-5 space-y-3 text-xs text-slate-700 leading-relaxed">
+                <p>
+                  Le <strong>Coin VIP</strong> regroupe les annonces les plus prestigieuses du Gabon.
+                </p>
+                <ul className="space-y-1.5 list-disc pl-4">
+                  <li>
+                    <strong>Immobilier :</strong> villas, maisons, appartements, terrains dès <strong>75M FCFA</strong> ou locations dès <strong>1M FCFA/mois</strong>.
+                  </li>
+                  <li>
+                    <strong>Matériel Roulant :</strong> voitures dès <strong>25M FCFA</strong>, motos de luxe dès <strong>5M FCFA</strong> ou locations dès <strong>50k FCFA/jour</strong>.
+                  </li>
+                </ul>
+                <p className="text-amber-900 bg-amber-50 border border-amber-200 rounded-xl p-3 font-medium">
+                  Les annonces qualifiées y sont automatiquement mises en avant sans aucun frais supplémentaire.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsVipInfoModalOpen(false)}
+                  className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-black text-xs cursor-pointer"
+                >
+                  Fermer
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 4c. Offre de Bienvenue Modal (après inscription réussie) */}
+        {showWelcomeOfferModal && currentUser && (
+          <div
+            className="app-modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Offre de Bienvenue"
+            onClick={() => setShowWelcomeOfferModal(false)}
+          >
+            <div
+              className="app-modal-dialog bg-white rounded-3xl w-full max-w-sm shadow-2xl border border-emerald-200 overflow-hidden animate-in fade-in zoom-in-95"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-gradient-to-r from-emerald-700 to-teal-700 px-5 py-5 text-white text-center space-y-1">
+                <span className="inline-block bg-amber-400 text-slate-950 text-xs font-black px-3 py-1 rounded-full">
+                  -{currentUser.welcomePromoDiscountPercent || 60}%
+                </span>
+                <h3 className="font-black text-lg pt-1">Offre de Bienvenue</h3>
+              </div>
+              <div className="p-5 text-center space-y-4">
+                <p className="text-sm text-slate-700 leading-relaxed">
+                  Bienvenue sur BIZBOOSTER Gabon ! Profitez de{' '}
+                  <strong className="text-emerald-700">
+                    -{currentUser.welcomePromoDiscountPercent || 60}%
+                  </strong>{' '}
+                  sur les frais de base de vos{' '}
+                  <strong>{currentUser.welcomePromoMaxAds || 3} premières annonces</strong>.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowWelcomeOfferModal(false)}
+                  className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-black text-sm cursor-pointer transition-colors"
+                >
+                  Compris
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* 5. Warning confirmation modal for editing an already online ad */}
         <ConfirmEditOnlineModal
           isOpen={!!adPendingEditConfirm}
@@ -3435,6 +3857,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         <EditAdModal
           isOpen={!!adToEdit}
           ad={adToEdit}
+          currentUser={currentUser}
           onClose={() => setAdToEdit(null)}
           onSave={handleSaveEditedAd}
         />
@@ -3561,23 +3984,51 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       {/* 9. User Preferences First Visit Modal (Point 3) */}
       <UserPreferencesModal
         isOpen={isPrefModalOpen}
+        initialPreferences={currentUser?.preferences}
         onClose={() => setIsPrefModalOpen(false)}
-        onSavePreferences={(_prefs) => {
-          setFeedSortMode('RECOMMENDED');
-          showToast("Vos préférences d'annonces ont été enregistrées !");
+        onSavePreferences={(prefs) => {
+          setGuestPreferencesHandled(true);
+          setInMemorySelectedPreferences(prefs);
+          if (currentUser?.id) {
+            updateDoc(doc(db, 'users', currentUser.id), {
+              preferences: { ...prefs, skipped: false },
+            }).catch((err) => console.warn('Could not save preferences to Firestore:', err));
+          }
+          showToast("Vos préférences d'annonces ont été enregistrées !", 'success');
+        }}
+        onSkipPreferences={() => {
+          setGuestPreferencesHandled(true);
+          if (currentUser?.id) {
+            updateDoc(doc(db, 'users', currentUser.id), {
+              preferences: {
+                preferredCategories: currentUser.preferences?.preferredCategories || [],
+                preferredProvinces: currentUser.preferences?.preferredProvinces || [],
+                skipped: true,
+              },
+            }).catch(() => {});
+          }
         }}
       />
 
       {/* 10. Notifications In-App Système (Modale en haut d'écran, max 15s) */}
       <InAppNotificationModal
         currentUser={currentUser}
+        notifications={userNotifications}
         userAds={userAds}
-        onSelectAdDetail={(ad) => setSelectedAdForDetail(ad)}
-        onOpenExtendModal={(ad) => setSelectedAdForExtend(ad)}
+        onSelectAdDetail={(ad) => handleSelectAdDetail(ad)}
+        onOpenExtendModal={(ad) => handleTriggerExtend(ad)}
         onEditAd={(ad) => handleTriggerEdit(ad)}
         onOpenSubscriptions={() => {
+          setCompanySlug(null);
+          setDashboardInitialTab('SUBSCRIPTIONS');
           setFrontendTab('user-dashboard');
         }}
+        onOpenNotificationsTab={() => {
+          setCompanySlug(null);
+          setDashboardInitialTab('NOTIFICATIONS');
+          setFrontendTab('user-dashboard');
+        }}
+        onOpenCompanyPage={handleOpenCompanyPage}
         onBoostAd={(ad) => handleBoostAd(ad.id)}
       />
 
@@ -3666,6 +4117,10 @@ export default function App() {
     } catch {}
     return true;
   });
+  const [fcmVapidKey, setFcmVapidKey] = useState<string>('');
+  const [allowedAuthCountries, setAllowedAuthCountries] = useState<SupportedCountry[]>([
+    ...DEFAULT_ALLOWED_AUTH_COUNTRIES,
+  ]);
   const [publicConfigResolved, setPublicConfigResolved] = useState<boolean>(() => {
     if (isBypassHost) return true;
     try {
@@ -3688,8 +4143,15 @@ export default function App() {
         // showTestAds : absent = OFF ; comingSoon : absent = ON par défaut avant ouverture officielle
         const testAdsVal = data?.showTestAds === true;
         const comingSoonVal = resolveComingSoonFlag(data);
+        syncAppCheckRuntime(
+          auth.app,
+          data?.appCheckEnabled === true,
+          typeof data?.appCheckSiteKey === 'string' ? data.appCheckSiteKey : undefined
+        );
         setShowTestAds(testAdsVal);
         setComingSoonMode(comingSoonVal);
+        setFcmVapidKey(typeof data?.fcmVapidKey === 'string' ? data.fcmVapidKey : '');
+        setAllowedAuthCountries(sanitizeAllowedAuthCountries(data?.allowedAuthCountries));
         setPublicConfigResolved(true);
         try {
           localStorage.setItem('bizbooster_show_test_ads', String(testAdsVal));
@@ -3878,6 +4340,8 @@ export default function App() {
           profileError={profileError}
           setProfileError={setProfileError}
           showTestAds={showTestAds}
+          fcmVapidKey={fcmVapidKey}
+          allowedAuthCountries={allowedAuthCountries}
           onSwitchToAdmin={isUserAdmin(currentUser) ? switchToAdmin : undefined}
         />
       </ErrorBoundary>

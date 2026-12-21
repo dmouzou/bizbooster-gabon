@@ -1,6 +1,7 @@
 import {
   Ad,
   AvisRechercheCategory,
+  CvVisibility,
   EventType,
   AutresEmploisSubCategory,
   BricABracCategory,
@@ -8,6 +9,7 @@ import {
   JobAdKind,
   MainCategory,
   NecrologieMinistry,
+  PriceUnit,
   PropertyType,
   RollingStockCategory,
   TransactionType,
@@ -62,13 +64,16 @@ export interface BuildAdPayloadParams {
   cvFileName?: string;
   cvFileType?: string;
   cvFileSize?: number;
+  cvVisibility?: CvVisibility;
   price: number | '';
   priceMax?: number | '';
-  priceUnit: 'total' | 'mois' | 'jour' | 'trimestre' | 'an' | 'heure';
+  priceUnit: PriceUnit;
   description: string;
   images: string[];
   videoUrl?: string;
   contactPhone: string;
+  contactPhones?: string[];
+  applicationPortalUrl?: string;
   contactName: string;
   durationDays: number;
   createdAt: string;
@@ -202,22 +207,49 @@ export function buildAdPayload(params: BuildAdPayloadParams): Ad {
             jobDocFileSize: !isDemandeurEmploi ? params.cvFileSize : undefined,
           }
         : undefined,
-    cvUrl: params.cvUrl,
-    cvFileName: params.cvFileName || undefined,
-    cvFileType: params.cvFileType || undefined,
-    cvFileSize: params.cvFileSize || undefined,
-    jobDocUrl: !isDemandeurEmploi ? params.cvUrl : undefined,
-    jobDocFileName: !isDemandeurEmploi ? params.cvFileName : undefined,
-    jobDocFileType: !isDemandeurEmploi ? params.cvFileType : undefined,
-    jobDocFileSize: !isDemandeurEmploi ? params.cvFileSize : undefined,
+    cvUrl: params.mainCategory === 'AUTRES_EMPLOIS' && isDemandeurEmploi ? params.cvUrl : undefined,
+    cvFileName:
+      params.mainCategory === 'AUTRES_EMPLOIS' && isDemandeurEmploi
+        ? params.cvFileName || undefined
+        : undefined,
+    cvFileType:
+      params.mainCategory === 'AUTRES_EMPLOIS' && isDemandeurEmploi
+        ? params.cvFileType || undefined
+        : undefined,
+    cvFileSize:
+      params.mainCategory === 'AUTRES_EMPLOIS' && isDemandeurEmploi
+        ? params.cvFileSize || undefined
+        : undefined,
+    cvVisibility:
+      params.mainCategory === 'AUTRES_EMPLOIS' && isDemandeurEmploi && params.cvUrl
+        ? params.cvVisibility || 'SIGNED_IN'
+        : undefined,
+    jobDocUrl: params.mainCategory === 'AUTRES_EMPLOIS' && !isDemandeurEmploi ? params.cvUrl : undefined,
+    jobDocFileName:
+      params.mainCategory === 'AUTRES_EMPLOIS' && !isDemandeurEmploi
+        ? params.cvFileName || undefined
+        : undefined,
+    jobDocFileType:
+      params.mainCategory === 'AUTRES_EMPLOIS' && !isDemandeurEmploi
+        ? params.cvFileType || undefined
+        : undefined,
+    jobDocFileSize:
+      params.mainCategory === 'AUTRES_EMPLOIS' && !isDemandeurEmploi
+        ? params.cvFileSize || undefined
+        : undefined,
     price: params.mainCategory === 'NECROLOGIE' || params.mainCategory === 'AVIS_DE_RECHERCHE' || isBuildingJob ? 0 : numPrice,
     priceMax: numPriceMax,
     priceUnit: params.priceUnit,
     description: params.description || 'Annonce vérifiée et publiée sur BIZBOOSTER Gabon.',
     images: params.images,
     videoUrl: params.videoUrl,
-    contactPhone: toE164(params.contactPhone.trim()),
-    hasWhatsapp: true,
+    contactPhone: params.contactPhone.trim() ? toE164(params.contactPhone.trim()) : '',
+    contactPhones:
+      Array.isArray(params.contactPhones) && params.contactPhones.length > 0
+        ? params.contactPhones.map((p) => (p.trim().startsWith('+') ? p.trim() : toE164(p.trim()))).slice(0, 3)
+        : undefined,
+    applicationPortalUrl: params.applicationPortalUrl?.trim() || undefined,
+    hasWhatsapp: Boolean(params.contactPhone.trim() || (params.contactPhones && params.contactPhones.length > 0)),
     contactName: params.contactName || 'Annonceur BIZBOOSTER',
     durationDays: params.durationDays,
     createdAt: params.createdAt,

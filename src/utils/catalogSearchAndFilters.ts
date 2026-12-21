@@ -33,24 +33,15 @@ export function normalizeSearchText(str: string): string {
 }
 
 export const CATEGORY_NAMES_MAP: Record<string, string> = {
-  IMMOBILIER:
-    'immobilier logement habitat villa maison appartement studio chambre terrain parcelle bureau entrepot vente location',
-  MATERIEL_ROULANT:
-    'materiel roulant vehicule voiture moto scooter velo camion benne citerne engin chantier btp pelleteuse bulldozer automobile vente location',
-  BRIC_A_BRAC:
-    'bric a brac equipement occasion electronique smartphone electromenager informatique bureautique meubles decoration mode vetement bricolage materiaux',
-  EMPLOI:
-    'emploi emplois domestiques metiers de maison batiment macon plombier carreleur peintre electricien menuisier soudeur charpentier couvreur platrier manoeuvre chantier nounou garde bebe cuisinier gardien jardinier femme de menage repassage chauffeur particulier travail',
-  COURS_A_DOMICILE:
-    'cours a domicile soutien scolaire repetiteur tuteur enseignant mathematiques physique chimie svt francais anglais philosophie histoire geographie informatique primaire college lycee universite',
-  NECROLOGIE:
-    'necrologie avis obseques deces hommage disparition veillee mortuaire enterrement inhumation funerailles eglise cimetiere ministere armee sante police education',
-  AVIS_DE_RECHERCHE:
-    'avis de recherche alerte disparition personne disparue objet egare animal perdu document officiel titre foncier temoin recherche recompense signalement urgence',
-  AUTRES_EMPLOIS:
-    'autres emplois metiers offre emploi demandeur emploi stage alternance freelance prestations interim travail recrutement cv curriculum vitae cdi cdd',
-  EVENEMENTS:
-    'evenements evenement mariage soiree anniversaire gala ceremonie concert spectacle bapteme communion conference seminaire fete reception salle billet entree',
+  IMMOBILIER: 'immobilier logement habitat',
+  MATERIEL_ROULANT: 'materiel roulant vehicule automobile',
+  BRIC_A_BRAC: 'bric a brac',
+  EMPLOI: 'emploi emplois domestiques metiers de maison',
+  COURS_A_DOMICILE: 'cours a domicile soutien scolaire repetiteur',
+  NECROLOGIE: 'necrologie avis obseques deces hommage',
+  AVIS_DE_RECHERCHE: 'avis de recherche signalement',
+  AUTRES_EMPLOIS: 'autres emplois recrutement',
+  EVENEMENTS: 'evenements evenement',
 };
 
 const VEHICLE_SUBTYPE_KEYWORDS: Record<string, string[]> = {
@@ -84,14 +75,103 @@ const VEHICLE_SUBTYPE_KEYWORDS: Record<string, string[]> = {
   'vélo pour enfants': ['enfant', 'bmx'],
 };
 
-function matchesTokenWithLightPlural(text: string, token: string): boolean {
-  if (!token) return true;
-  if (text.includes(token)) return true;
-  if (token.length >= 4 && token.endsWith('s')) {
-    return text.includes(token.slice(0, -1));
+const FR_STOP_WORDS = new Set([
+  'de', 'du', 'des', 'la', 'le', 'les', 'un', 'une', 'a', 'au', 'aux', 'en',
+  'et', 'ou', 'pour', 'par', 'avec', 'sans', 'sur', 'dans', 'chez', 'd', 'l',
+  'c', 's', 'n', 'm', 't', 'qu',
+]);
+
+const SEARCH_SYNONYMS: Record<string, string[]> = {
+  frigo: ['refrigerateur', 'congelateur'],
+  refrigerateur: ['frigo'],
+  clim: ['climatiseur', 'climatisation'],
+  climatiseur: ['clim', 'climatisation'],
+  pc: ['ordinateur', 'laptop', 'macbook'],
+  ordinateur: ['pc', 'laptop'],
+  tel: ['telephone', 'smartphone', 'iphone', 'android'],
+  telephone: ['tel', 'smartphone'],
+  appart: ['appartement'],
+  appartement: ['appart'],
+  voiture: ['vehicule', 'auto', 'berline', 'suv'],
+  auto: ['voiture', 'vehicule'],
+  moto: ['scooter', 'bajaj', 'boxer'],
+  lbv: ['libreville'],
+  libreville: ['lbv'],
+  pog: ['port', 'gentil'],
+  btp: ['macon', 'batiment', 'chantier'],
+};
+
+function tokenizeQuery(normalized: string): string[] {
+  const raw = normalized.split(' ').filter(Boolean);
+  const meaningful = raw.filter((t) => !FR_STOP_WORDS.has(t));
+  return meaningful.length > 0 ? meaningful : raw;
+}
+
+function damerauLevenshteinWithin(a: string, b: string, maxDist: number): boolean {
+  if (Math.abs(a.length - b.length) > maxDist) return false;
+  if (a === b) return true;
+  const la = a.length;
+  const lb = b.length;
+  const prev = new Array<number>(lb + 1);
+  const curr = new Array<number>(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+  for (let i = 1; i <= la; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= lb; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return false;
+    for (let j = 0; j <= lb; j++) prev[j] = curr[j];
   }
-  if (token.length >= 4 && !token.endsWith('s')) {
-    return text.includes(`${token}s`);
+  return prev[lb] <= maxDist;
+}
+
+function singleWordMatches(word: string, token: string, allowFuzzy: boolean): boolean {
+  if (word === token) return true;
+  if (token.length >= 3) {
+    if (
+      word === `${token}s` ||
+      word === `${token}x` ||
+      `${word}s` === token ||
+      `${word}x` === token
+    ) {
+      return true;
+    }
+    // Singulier / pluriel français -al / -aux (ex: travail/travaux, animal/animaux)
+    if (token.endsWith('aux') && word === `${token.slice(0, -3)}al`) return true;
+    if (word.endsWith('aux') && token === `${word.slice(0, -3)}al`) return true;
+    if (token.endsWith('ail') && word === `${token.slice(0, -3)}aux`) return true;
+    if (word.endsWith('ail') && token === `${word.slice(0, -3)}aux`) return true;
+  }
+  if (token.length >= 1 && token.length <= 3 && word.startsWith(token)) return true;
+  if (token.length >= 6 && word.startsWith(token)) return true;
+  if (allowFuzzy && token.length >= 4) {
+    const maxDist = token.length >= 7 ? 2 : 1;
+    if (word.length >= 4 && damerauLevenshteinWithin(word, token, maxDist)) return true;
+  }
+  return false;
+}
+
+function matchesTokenWithLightPlural(text: string, token: string, allowFuzzy = false): boolean {
+  if (!token) return true;
+  const words = text.split(' ').filter(Boolean);
+  if (words.some((w) => singleWordMatches(w, token, allowFuzzy))) return true;
+  const syns = SEARCH_SYNONYMS[token];
+  if (syns) {
+    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false)));
+  }
+  return false;
+}
+
+function matchesTokenExactOrStem(words: string[], token: string): boolean {
+  if (!token) return true;
+  if (words.some((w) => singleWordMatches(w, token, false))) return true;
+  const syns = SEARCH_SYNONYMS[token];
+  if (syns) {
+    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false)));
   }
   return false;
 }
@@ -105,6 +185,7 @@ export function getAdSearchableFields(ad: Ad): string[] {
     MAIN_CATEGORY_LABELS[ad.mainCategory] || '',
     CATEGORY_NAMES_MAP[ad.mainCategory] || '',
     ad.contactName || '',
+    ad.companyName || '',
     ad.location?.province || '',
     ad.location?.city || '',
     ad.location?.neighborhood || '',
@@ -149,68 +230,100 @@ export function doesAdMatchSearchQuery(ad: Ad, rawQuery: string): boolean {
   const query = normalizeSearchText(rawQuery);
   if (!query) return true;
 
-  const tokens = query.split(' ').filter(Boolean);
+  const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return true;
 
   const fullText = normalizeSearchText(getAdSearchableFields(ad).join(' '));
-  return tokens.every((token) => matchesTokenWithLightPlural(fullText, token));
+  return tokens.every((token) => matchesTokenWithLightPlural(fullText, token, true));
 }
 
 export function scoreAdSearchRelevance(ad: Ad, rawQuery: string): number {
   const q = normalizeSearchText(rawQuery);
   if (!q) return 0;
 
+  const tokens = tokenizeQuery(q);
   const title = normalizeSearchText(ad.title || '');
+  const titleWords = title.split(' ').filter(Boolean);
   const desc = normalizeSearchText(ad.description || '');
-  const structured = normalizeSearchText(
-    [
-      ad.location?.province || '',
-      ad.location?.city || '',
-      ad.location?.neighborhood || '',
-      ad.propertyType || '',
-      ad.vehicleData?.category || '',
-      ad.vehicleData?.brand || '',
-      ad.vehicleData?.model || '',
-      ad.bricCategory || '',
-      ad.domesticJobType || '',
-      ad.tutoringData?.subject || '',
-      String(((ad.tutoringData as unknown) as Record<string, unknown> | undefined)?.customSubject || ''),
-      ad.tutoringData?.level || '',
-      ad.necrologieData?.ministry || '',
-      ad.necrologieData?.deceasedName || '',
-      ad.avisRechercheData?.category || '',
-      ad.avisRechercheData?.targetName || '',
-      ad.autresEmploisData?.subCategory || '',
-      ad.autresEmploisData?.profession || '',
-      ad.eventData?.eventType || '',
-      ad.eventData?.venue || '',
-    ].join(' ')
+  const descWords = desc.split(' ').filter(Boolean);
+  const brandModel = normalizeSearchText(
+    [ad.vehicleData?.brand || '', ad.vehicleData?.model || ''].filter(Boolean).join(' ')
   );
+  const structuredFields = [
+    ad.mainCategory || '',
+    MAIN_CATEGORY_LABELS[ad.mainCategory] || '',
+    CATEGORY_NAMES_MAP[ad.mainCategory] || '',
+    ad.transactionType || '',
+    ad.location?.province || '',
+    ad.location?.city || '',
+    ad.location?.neighborhood || '',
+    ad.propertyType || '',
+    ad.vehicleData?.category || '',
+    ad.vehicleData?.brand || '',
+    ad.vehicleData?.model || '',
+    ad.bricCategory || '',
+    ad.domesticJobType || '',
+    ad.tutoringData?.subject || '',
+    String(((ad.tutoringData as unknown) as Record<string, unknown> | undefined)?.customSubject || ''),
+    ad.tutoringData?.level || '',
+    ad.necrologieData?.ministry || '',
+    ad.necrologieData?.deceasedName || '',
+    ad.necrologieData?.ceremonyLocation || '',
+    ad.avisRechercheData?.category || '',
+    ad.avisRechercheData?.targetName || '',
+    ad.avisRechercheData?.lastSeenLocation || '',
+    ad.autresEmploisData?.subCategory || '',
+    ad.autresEmploisData?.profession || '',
+    ad.autresEmploisData?.contractType || '',
+    ad.autresEmploisData?.jobDocFileName || '',
+    ad.cvFileName || '',
+    ad.eventData?.eventType || '',
+    ad.eventData?.venue || '',
+    ad.eventData?.organizer || '',
+    ad.contactName || '',
+    ad.companyName || '',
+  ];
+  const structured = normalizeSearchText(structuredFields.join(' '));
+  const structuredWords = structured.split(' ').filter(Boolean);
 
   let score = 0;
   if (title === q) {
-    score += 1000;
+    score += 2000;
+  } else if (brandModel && (brandModel === q || normalizeSearchText(ad.vehicleData?.brand || '') === q || normalizeSearchText(ad.vehicleData?.model || '') === q)) {
+    score += 1300;
   } else if (title.startsWith(q)) {
+    score += 950;
+  } else if (new RegExp(`(^| )${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(title)) {
+    score += 750;
+  }
+
+  if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(titleWords, t))) {
     score += 650;
-  } else if (title.includes(q)) {
-    score += 420;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(title, t, true))) {
+    score += 360;
+  } else if (tokens.length > 0) {
+    const titleHits = tokens.filter((t) => matchesTokenExactOrStem(titleWords, t)).length;
+    if (titleHits > 0) score += titleHits * 150;
   }
 
-  const tokens = q.split(' ').filter(Boolean);
-  if (tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(title, t))) {
-    score += 240;
+  if (structured && new RegExp(`(^| )${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(structured)) {
+    score += 500;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(structuredWords, t))) {
+    score += 360;
+  } else if (tokens.length > 0) {
+    const sHits = tokens.filter((t) => matchesTokenExactOrStem(structuredWords, t)).length;
+    if (sHits > 0) score += sHits * 120;
   }
 
-  if (structured.includes(q)) {
-    score += 200;
-  } else if (tokens.length > 0 && tokens.some((t) => matchesTokenWithLightPlural(structured, t))) {
-    score += 110;
+  if (desc && new RegExp(`(^| )${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(desc)) {
+    score += 120;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(descWords, t))) {
+    score += 60;
   }
 
-  if (desc.includes(q)) {
-    score += 90;
-  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(desc, t))) {
-    score += 50;
+  // Repli fuzzy si aucune correspondance exacte/stem n'a scoré
+  if (score === 0 && tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(`${title} ${structured} ${desc}`, t, true))) {
+    score += 40;
   }
 
   return score;
@@ -231,7 +344,13 @@ export interface SearchSuggestionResult {
 export function getSearchSuggestions(
   ads: Ad[],
   rawQuery: string,
-  options: { showTestAds: boolean; now?: number; maxAds?: number; maxCategories?: number }
+  options: {
+    showTestAds: boolean;
+    activeCategory?: MainCategory | 'ALL';
+    now?: number;
+    maxAds?: number;
+    maxCategories?: number;
+  }
 ): SearchSuggestionResult {
   const query = normalizeSearchText(rawQuery);
   if (!query) {
@@ -247,15 +366,22 @@ export function getSearchSuggestions(
   );
 
   const counts = new Map<MainCategory, number>();
-  const scored: { ad: Ad; score: number }[] = [];
+  const scored: { ad: Ad; score: number; catBoost: number; time: number }[] = [];
 
   for (const ad of matched) {
     counts.set(ad.mainCategory, (counts.get(ad.mainCategory) || 0) + 1);
-    scored.push({ ad, score: scoreAdSearchRelevance(ad, rawQuery) });
+    const catBoost =
+      options.activeCategory && options.activeCategory !== 'ALL' && ad.mainCategory === options.activeCategory
+        ? 1
+        : 0;
+    const time = new Date(ad.publishedAt || ad.createdAt || 0).getTime() || 0;
+    scored.push({ ad, score: scoreAdSearchRelevance(ad, rawQuery), catBoost, time });
   }
 
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (b.catBoost !== a.catBoost) return b.catBoost - a.catBoost;
+    if (b.time !== a.time) return b.time - a.time;
     return (b.ad.viewsCount || 0) - (a.ad.viewsCount || 0);
   });
 
@@ -280,6 +406,7 @@ export interface CatalogFilterState {
   searchQuery: string;
   isVipCornerActive: boolean;
   isFavoritesOnly: boolean;
+  verifiedEmployerOnly?: boolean;
 
   // Global ('ALL') & cross-category
   globalTransaction: TransactionType | 'ALL';
@@ -436,6 +563,11 @@ export function filterCatalogAds(
 
     // Annonces favorites
     if (state.isFavoritesOnly && !opts.favoriteIds.includes(ad.id)) {
+      return false;
+    }
+
+    // Employeurs / Entreprises vérifiés uniquement
+    if (state.verifiedEmployerOnly && !ad.isEmployerVerified) {
       return false;
     }
 
@@ -698,27 +830,43 @@ export function getZeroResultsFallbackSuggestions(
   const now = options.now ?? Date.now();
   const limit = options.limit ?? 8;
 
-  const promoted = ads.filter((ad) => {
-    if (!isPublicCatalogAd(ad, options.showTestAds, now)) return false;
-    const isVipAccountAd = Boolean(ad.isOwnerVip) || (ad.ownerTier as unknown) === 'VIP';
-    const isBoosted = hasActivePaidBoost(ad, now);
-    return isBoosted || isVipAccountAd;
+  const pool = ads.filter((ad) => isPublicCatalogAd(ad, options.showTestAds, now));
+  if (pool.length === 0) return [];
+
+  const sorted = [...pool].sort((a, b) => {
+    const aSameCat =
+      options.activeCategory !== 'ALL' && a.mainCategory === options.activeCategory ? 1 : 0;
+    const bSameCat =
+      options.activeCategory !== 'ALL' && b.mainCategory === options.activeCategory ? 1 : 0;
+    if (bSameCat !== aSameCat) return bSameCat - aSameCat;
+
+    const aPromo = hasActivePaidBoost(a, now) || Boolean(a.isOwnerVip) ? 1 : 0;
+    const bPromo = hasActivePaidBoost(b, now) || Boolean(b.isOwnerVip) ? 1 : 0;
+    if (bPromo !== aPromo) return bPromo - aPromo;
+
+    const timeA = new Date(a.featuredAt || a.publishedAt || a.createdAt || 0).getTime() || 0;
+    const timeB = new Date(b.featuredAt || b.publishedAt || b.createdAt || 0).getTime() || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return (b.viewsCount || 0) - (a.viewsCount || 0);
   });
 
-  if (promoted.length === 0) return [];
-
-  return [...promoted]
-    .sort((a, b) => {
-      const aSameCat =
-        options.activeCategory !== 'ALL' && a.mainCategory === options.activeCategory ? 1 : 0;
-      const bSameCat =
-        options.activeCategory !== 'ALL' && b.mainCategory === options.activeCategory ? 1 : 0;
-      if (bSameCat !== aSameCat) return bSameCat - aSameCat;
-
-      const timeA = new Date(a.featuredAt || a.publishedAt || a.createdAt || 0).getTime();
-      const timeB = new Date(b.featuredAt || b.publishedAt || b.createdAt || 0).getTime();
-      if (timeB !== timeA) return timeB - timeA;
-      return (b.viewsCount || 0) - (a.viewsCount || 0);
-    })
-    .slice(0, limit);
+  // Diversité vendeur : max 1 annonce par vendeur en premier passage
+  const picked: Ad[] = [];
+  const usedIds = new Set<string>();
+  const seenSellers = new Set<string>();
+  for (const ad of sorted) {
+    if (picked.length >= limit) break;
+    const seller = ad.userId || ad.id;
+    if (seenSellers.has(seller)) continue;
+    seenSellers.add(seller);
+    picked.push(ad);
+    usedIds.add(ad.id);
+  }
+  if (picked.length < limit) {
+    for (const ad of sorted) {
+      if (picked.length >= limit) break;
+      if (!usedIds.has(ad.id)) picked.push(ad);
+    }
+  }
+  return picked;
 }

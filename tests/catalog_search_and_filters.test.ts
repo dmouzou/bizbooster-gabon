@@ -508,11 +508,105 @@ describe('Système de recherche & filtres multi-catégories', () => {
       ).map((a) => a.id)
     ).not.toContain('ad-vip-exempt');
 
-    // 2. Suggestions « Voir plutôt » : uniquement boostées + comptes VIP, à égalité (la plus récente prime)
+    // 2. Suggestions « Voir plutôt » : boostées + VIP en priorité à égalité, complétées équitablement par des annonces organiques récentes
     const voirPlutot = getZeroResultsFallbackSuggestions(pool, {
       activeCategory: 'IMMOBILIER',
       showTestAds: false,
     });
-    expect(voirPlutot.map((a) => a.id)).toEqual(['ad-boosted-std', 'ad-vip-exempt']);
+    expect(voirPlutot.slice(0, 2).map((a) => a.id)).toEqual(['ad-boosted-std', 'ad-vip-exempt']);
+    expect(voirPlutot.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("prend en charge les préfixes courts ('i', 'par') tout en excluant les parcelles lors d'une recherche « villa »", () => {
+    const villaAd = makeAd({
+      id: 'ad-villa-real',
+      title: 'Superbe Villa 4 chambres avec piscine et groupe',
+      mainCategory: 'IMMOBILIER',
+      transactionType: 'LOCATION',
+      propertyType: 'Villa',
+      price: 1500000,
+    });
+    const parcelleAd = makeAd({
+      id: 'ad-parcelle-other',
+      title: 'Parcelle clôturée 800 m² avec titre foncier',
+      description: 'Terrain plat prêt à bâtir à Angondjé Château, accès bitumé.',
+      mainCategory: 'IMMOBILIER',
+      transactionType: 'VENTE',
+      propertyType: 'Terrain / Parcelle',
+      price: 28000000,
+    });
+    const iphoneAd = makeAd({
+      id: 'ad-iphone-other',
+      title: 'Iphone 17 PRO - 512 GB',
+      description: 'Smartphone neuf sous scellé à Libreville.',
+      mainCategory: 'BRIC_A_BRAC',
+      transactionType: 'VENTE',
+      bricCategory: 'Électronique & Smartphones',
+      price: 900000,
+    });
+
+    const all = [iphoneAd, parcelleAd, villaAd];
+
+    expect(
+      filterCatalogAds(all, makeBaseState({ activeCategory: 'ALL', searchQuery: 'i' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toContain('ad-iphone-other');
+
+    expect(
+      filterCatalogAds(all, makeBaseState({ activeCategory: 'ALL', searchQuery: 'par' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toContain('ad-parcelle-other');
+
+    expect(
+      filterCatalogAds(all, makeBaseState({ activeCategory: 'ALL', searchQuery: 'villa' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-villa-real']);
+  });
+
+  it('gère les mots vides français, fautes de frappe et évite les faux positifs sous-chaînes (moto vs motoculteur)', () => {
+    const motoAd = makeAd({
+      id: 'ad-moto-real',
+      title: 'Moto Yamaha 125cc neuve',
+      mainCategory: 'MATERIEL_ROULANT',
+    });
+    const motoculteurAd = makeAd({
+      id: 'ad-motoculteur',
+      title: 'Motoculteur agricole diesel',
+      mainCategory: 'BRIC_A_BRAC',
+    });
+    const toyotaAd = makeAd({
+      id: 'ad-toyota-typo',
+      title: 'Toyota Prado TXL 2021',
+      mainCategory: 'MATERIEL_ROULANT',
+    });
+
+    const pool = [motoAd, motoculteurAd, toyotaAd];
+
+    expect(
+      filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: 'moto' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-moto-real']);
+
+    expect(
+      filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: 'toyta' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-toyota-typo']);
+
+    expect(
+      filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: 'la moto de yamaha' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-moto-real']);
   });
 });

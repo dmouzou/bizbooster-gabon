@@ -1,15 +1,15 @@
 /**
- * Utilititaire de compression d'image côté client (WebP/JPEG)
- * Réduit les photos de smartphones (souvent de 5 à 15 Mo) à ~120 - 250 Ko
- * tout en préservant une netteté visuelle optimale (1280px max).
- * Accélère le téléchargement et l'affichage des vignettes de plus de 95%
- * et économise drastiquement le quota de bande passante Firebase Storage.
+ * Prépare et convertit une image côté client en conservant intégralement sa résolution d'origine.
+ * Bloque les fichiers SVG et supprime les métadonnées EXIF/GPS par ré-encodage sur canvas
+ * aux dimensions exactes (img.naturalWidth x img.naturalHeight).
  */
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // Limite Storage (10 Mo)
 
 export async function compressImageForUpload(
   file: File,
-  maxDimension: number = 1280,
-  quality: number = 0.82
+  _maxDimension?: number,
+  quality: number = 0.92
 ): Promise<{ blob: Blob; mimeType: string }> {
   // S19 : Bloquer le SVG côté client (risque XSS / non autorisé en Storage)
   if (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
@@ -36,18 +36,9 @@ export async function compressImageForUpload(
 
     img.onload = () => {
       try {
-        let { width, height } = img;
-
-        // Redimensionnement proportionnel si supérieur au plafond
-        if (width > maxDimension || height > maxDimension) {
-          if (width > height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
-          } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
-          }
-        }
+        // Conserver exactement la résolution originale de l'image téléversée
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
 
         const canvas = document.createElement('canvas');
         canvas.width = width;
@@ -66,36 +57,37 @@ export async function compressImageForUpload(
         ctx.drawImage(img, 0, 0, width, height);
         URL.revokeObjectURL(objectUrl);
 
-        const tryJpeg = () => {
-          canvas.toBlob(
-            (blob) => {
-              if (blob) {
-                resolve({ blob, mimeType: 'image/jpeg' });
-              } else {
-                reject(new Error('Échec de la conversion de l’image en JPEG.'));
-              }
-            },
-            'image/jpeg',
-            quality
-          );
-        };
+        const encode = (mime: string, q: number): Promise<Blob | null> =>
+          new Promise((res) => {
+            try {
+              canvas.toBlob((b) => res(b), mime, q);
+            } catch {
+              res(null);
+            }
+          });
 
-        // Priorité au WebP (plus compact à qualité égale) avec fallback JPEG (jamais le fichier brut EXIF)
-        try {
-          canvas.toBlob(
-            (blob) => {
-              if (blob && blob.type === 'image/webp') {
-                resolve({ blob, mimeType: 'image/webp' });
-              } else {
-                tryJpeg();
-              }
-            },
-            'image/webp',
-            quality
-          );
-        } catch {
-          tryJpeg();
-        }
+        void (async () => {
+          const qualitySteps = Array.from(new Set([quality, 0.85, 0.78, 0.7]));
+          for (const q of qualitySteps) {
+            const webpBlob = await encode('image/webp', q);
+            if (webpBlob && webpBlob.type === 'image/webp' && webpBlob.size < MAX_UPLOAD_BYTES) {
+              resolve({ blob: webpBlob, mimeType: 'image/webp' });
+              return;
+            }
+            const jpegBlob = await encode('image/jpeg', q);
+            if (jpegBlob && jpegBlob.size < MAX_UPLOAD_BYTES) {
+              resolve({ blob: jpegBlob, mimeType: 'image/jpeg' });
+              return;
+            }
+          }
+          // Dernier essai sans réduire la résolution
+          const fallback = await encode('image/jpeg', 0.65);
+          if (fallback) {
+            resolve({ blob: fallback, mimeType: 'image/jpeg' });
+          } else {
+            reject(new Error('Échec du traitement de l’image.'));
+          }
+        })();
       } catch (err) {
         URL.revokeObjectURL(objectUrl);
         reject(err);

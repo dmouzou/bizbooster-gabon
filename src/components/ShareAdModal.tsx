@@ -4,6 +4,7 @@ import { Ad } from '../types';
 import { formatAdPrice, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { getCategoryLabel } from '../data/categoriesData';
+import { showToast } from './ui/Toast';
 
 interface ShareAdModalProps {
   isOpen: boolean;
@@ -19,26 +20,20 @@ export const ShareAdModal: React.FC<ShareAdModalProps> = ({ isOpen, onClose, ad 
 const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, onClose }) => {
 
   const [copied, setCopied] = useState(false);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/?ad=${ad.id}` : '';
   const formattedPrice = isBuildingSectorJobAd(ad) ? '' : formatAdPrice(ad);
   const shareTitle = formattedPrice ? `${ad.title} • ${formattedPrice}` : ad.title;
   const shareText = `Découvrez cette annonce sur BIZBOOSTER GABON : "${ad.title}"${formattedPrice ? ` (${formattedPrice})` : ''}${ad.location?.city ? ' à ' + ad.location.city : ''}.`;
 
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
-  };
-
   const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
-      showToast('Lien copié dans le presse-papier !');
+      showToast('Lien copié dans le presse-papier !', 'success');
       setTimeout(() => setCopied(false), 2500);
     } catch {
-      showToast('Impossible de copier automatiquement.');
+      showToast('Impossible de copier automatiquement.', 'error');
     }
   };
 
@@ -72,7 +67,7 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
   const handleShareInstagram = async () => {
     try {
       await navigator.clipboard.writeText(`${shareText}\nLien : ${shareUrl}`);
-      showToast('Lien & texte copiés ! Collez-les dans votre Story ou Message Instagram.');
+      showToast('Lien & texte copiés ! Collez-les dans votre Story ou Message Instagram.', 'success');
       setTimeout(() => {
         window.open('https://www.instagram.com/', '_blank');
       }, 700);
@@ -280,12 +275,6 @@ const ShareAdModalContent: React.FC<{ ad: Ad; onClose: () => void }> = ({ ad, on
             </div>
           </div>
 
-          {/* Toast feedback */}
-          {toastMessage && (
-            <div className="bg-emerald-600 text-white text-xs font-bold py-2.5 px-4 rounded-xl text-center shadow-md animate-in fade-in slide-in-from-bottom-2">
-              {toastMessage}
-            </div>
-          )}
         </div>
       </div>
     </div>
