@@ -1,8 +1,10 @@
-import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   RotateCcw,
   Trash2,
   Loader2,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { doc, collection, updateDoc, deleteField } from 'firebase/firestore';
@@ -48,7 +50,8 @@ import { Step4Pricing } from '../features/publish/components/Step4Pricing';
 import { Step5Preview } from '../features/publish/components/Step5Preview';
 import { Step6Payment } from '../features/publish/components/Step6Payment';
 import { Step7Confirmation } from '../features/publish/components/Step7Confirmation';
-import { PhotoMediaItem, PublishStep } from '../features/publish/publishTypes';
+import { getCategoryLabel } from '../data/categoriesData';
+import { PhotoMediaItem, PublishStep, SavedDraftState } from '../features/publish/publishTypes';
 import { getMaxPhotosAllowed } from '../features/publish/schemas/types';
 import { buildAdPayload } from '../features/publish/payloadBuilder';
 
@@ -216,6 +219,8 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const [extraContactPhones, setExtraContactPhones] = useState<string[]>([]);
   const [applicationPortalUrl, setApplicationPortalUrl] = useState('');
   const [durationDays, setDurationDays] = useState<number>(30);
+  const [couponCode, setCouponCode] = useState<string>('');
+  const [couponError, setCouponError] = useState<string | null>(null);
 
   // Status & Progress
   const [mediaError, setMediaError] = useState<string | null>(null);
@@ -248,192 +253,31 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
   // Draft Management (stocké uniquement côté serveur dans Firestore pour les comptes connectés)
   const [showDraftPrompt, setShowDraftPrompt] = useState(false);
-  const [existingDraft, setExistingDraft] = useState<any | null>(null);
-  const draftCheckedOnOpenRef = useRef(false);
+  const [existingDraft, setExistingDraft] = useState<SavedDraftState | null>(null);
+  const [draftDismissed, setDraftDismissed] = useState(false);
+  const [draftSaveStatus, setDraftSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [draftLastSavedAt, setDraftLastSavedAt] = useState<string | null>(null);
+  const draftBaselineRef = useRef<string | null>(null);
+  const userHasEditedRef = useRef(false);
+  const suppressNextAutoSaveRef = useRef(false);
 
-  useEffect(() => {
-    if (!isOpen) {
-      draftCheckedOnOpenRef.current = false;
-      return;
-    }
-    if (draftCheckedOnOpenRef.current) return;
-    draftCheckedOnOpenRef.current = true;
-    const savedDraft = currentUser?.publishDraft as any;
-    if (savedDraft && typeof savedDraft === 'object' && savedDraft.savedAt) {
-      setExistingDraft(savedDraft);
-      setShowDraftPrompt(true);
-    }
-  }, [isOpen, currentUser?.publishDraft]);
-
-  const handleResumeDraft = () => {
-    if (!existingDraft) return;
-    if (existingDraft.preGeneratedAdId) setPreGeneratedAdId(existingDraft.preGeneratedAdId);
-    if (existingDraft.step && existingDraft.step <= 6) setStep(existingDraft.step as PublishStep);
-    if (existingDraft.mainCategory) setMainCategory(existingDraft.mainCategory);
-    if (existingDraft.transactionType) setTransactionType(existingDraft.transactionType);
-    if (existingDraft.propertyType) setPropertyType(existingDraft.propertyType);
-    if (existingDraft.province) setProvince(existingDraft.province);
-    if (existingDraft.city) setCity(existingDraft.city);
-    if (existingDraft.neighborhood) setNeighborhood(existingDraft.neighborhood);
-    if (existingDraft.vehicleCategory) setVehicleCategory(existingDraft.vehicleCategory);
-    if (existingDraft.vehicleBrand) setVehicleBrand(existingDraft.vehicleBrand);
-    if (existingDraft.vehicleModel) setVehicleModel(existingDraft.vehicleModel);
-    if (existingDraft.bricCategory) setBricCategory(existingDraft.bricCategory);
-    if (existingDraft.domesticJobType) setDomesticJobType(existingDraft.domesticJobType);
-    if (existingDraft.jobKind) setJobKind(existingDraft.jobKind);
-    if (existingDraft.tutoringKind) setTutoringKind(existingDraft.tutoringKind);
-    if (existingDraft.tutoringSubject) setTutoringSubject(existingDraft.tutoringSubject);
-    if (existingDraft.tutoringLevel) setTutoringLevel(existingDraft.tutoringLevel);
-    if (existingDraft.necroMinistry) setNecroMinistry(existingDraft.necroMinistry);
-    if (existingDraft.necroDeceasedName) setNecroDeceasedName(existingDraft.necroDeceasedName);
-    if (existingDraft.necroCeremonyDate) setNecroCeremonyDate(existingDraft.necroCeremonyDate);
-    if (existingDraft.necroCeremonyLocation) setNecroCeremonyLocation(existingDraft.necroCeremonyLocation);
-    if (existingDraft.necroFuneralProgram) setNecroFuneralProgram(existingDraft.necroFuneralProgram);
-    if (existingDraft.necroFamilyContact) setNecroFamilyContact(existingDraft.necroFamilyContact);
-    if (existingDraft.eventType) setEventType(existingDraft.eventType);
-    if (existingDraft.eventDate) setEventDate(existingDraft.eventDate);
-    if (existingDraft.eventTime) setEventTime(existingDraft.eventTime);
-    if (existingDraft.eventVenue) setEventVenue(existingDraft.eventVenue);
-    if (existingDraft.eventOrganizer) setEventOrganizer(existingDraft.eventOrganizer);
-    if (existingDraft.eventDressCode) setEventDressCode(existingDraft.eventDressCode);
-    if (existingDraft.title !== undefined) setTitle(existingDraft.title);
-    if (existingDraft.price !== undefined) setPrice(existingDraft.price);
-    if (existingDraft.priceUnit) setPriceUnit(existingDraft.priceUnit);
-    if (existingDraft.description !== undefined) setDescription(existingDraft.description);
-    if (existingDraft.photos && existingDraft.photos.length > 0) {
-      setPhotos(existingDraft.photos);
-    }
-    if (existingDraft.hasVideo !== undefined) setHasVideo(existingDraft.hasVideo);
-    if (existingDraft.videoPreviewUrl) setVideoPreviewUrl(existingDraft.videoPreviewUrl);
-    if (existingDraft.videoDuration !== undefined) setVideoDuration(existingDraft.videoDuration);
-    if (existingDraft.contactName) setContactName(existingDraft.contactName);
-    if (existingDraft.contactPhone) setContactPhone(existingDraft.contactPhone);
-    if (existingDraft.durationDays) setDurationDays(existingDraft.durationDays);
-    if (existingDraft.isBoostFeatured !== undefined) setIsBoostFeatured(existingDraft.isBoostFeatured);
-    setShowDraftPrompt(false);
+  const isValidDraftDate = (value?: string): boolean => {
+    if (!value) return false;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms);
   };
 
-  const handleDiscardDraft = () => {
-    if (currentUser?.id) {
-      updateDoc(doc(db, 'users', currentUser.id), { publishDraft: deleteField() }).catch((e) =>
-        console.warn('Error clearing draft in Firestore:', e)
-      );
-    }
-    setExistingDraft(null);
-    setShowDraftPrompt(false);
-    setStep(1);
-    setMainCategory('IMMOBILIER');
-    setTransactionType('LOCATION');
-    setPropertyType('Villa');
-    setProvince('Estuaire');
-    setCity('Libreville');
-    setNeighborhood(profileNeighborhood || '');
-    setVehicleCategory('Voitures');
-    setVehicleBrand('TOYOTA');
-    setVehicleModel('Hilux');
-    setBricCategory('Électronique & Smartphones');
-    setDomesticJobType('Nounous (garde-bébé)');
-    setJobKind('OFFRE_EMPLOI');
-    setTutoringKind('OFFRE');
-    setTutoringSubject('Mathématiques');
-    setTutoringLevel('Tous niveaux');
-    setNecroMinistry('Éducation nationale');
-    setNecroDeceasedName('');
-    setNecroCeremonyDate('');
-    setNecroCeremonyLocation('');
-    setNecroFuneralProgram('');
-    setNecroFamilyContact('');
-    setTitle('');
-    setPrice('');
-    setPriceUnit('mois');
-    setDescription('');
-    setPhotos([]);
-    setHasVideo(false);
-    setVideoFile(null);
-    setVideoPreviewUrl(null);
-    setVideoDuration(null);
-    setContactName(currentUser?.name || '');
-    setContactPhone(currentUser?.contactPhone || '');
-    setExtraContactPhones([]);
-    setApplicationPortalUrl('');
-    setCvVisibility('SIGNED_IN');
-    setDurationDays(30);
-    setIsBoostFeatured(false);
-    setMediaError(null);
-  };
-
-  // Auto-save draft on form change (Debounced 900ms, persisted to Firestore only for signed-in users)
-  useEffect(() => {
-    if (!isOpen || showDraftPrompt || step >= 7 || !currentUser?.id) return;
-    const timer = setTimeout(() => {
-      try {
-        const draftObj = {
-          savedAt: new Date().toISOString(),
-          preGeneratedAdId,
-          step,
-          mainCategory,
-          transactionType,
-          propertyType,
-          province,
-          city,
-          neighborhood,
-          vehicleCategory,
-          vehicleBrand,
-          vehicleModel,
-          bricCategory,
-          domesticJobType,
-          jobKind,
-          tutoringKind,
-          tutoringSubject,
-          tutoringLevel,
-          necroMinistry,
-          necroDeceasedName,
-          necroCeremonyDate,
-          necroCeremonyLocation,
-          necroFuneralProgram,
-          necroFamilyContact,
-          eventType,
-          eventDate,
-          eventTime,
-          eventVenue,
-          eventOrganizer,
-          eventDressCode,
-          title,
-          price,
-          priceUnit,
-          description,
-          photos: photos
-            .filter((p) => p.url && !p.url.startsWith('blob:') && !p.url.startsWith('data:'))
-            .map((p) => ({ id: p.id, url: p.url, name: p.name, size: p.size })),
-          hasVideo,
-          videoPreviewUrl: videoPreviewUrl && !videoPreviewUrl.startsWith('blob:') ? videoPreviewUrl : null,
-          videoDuration,
-          contactName,
-          contactPhone,
-          durationDays,
-          isBoostFeatured,
-        };
-        const sanitizedDraft = JSON.parse(JSON.stringify(draftObj));
-        updateDoc(doc(db, 'users', currentUser.id), { publishDraft: sanitizedDraft }).catch((err) =>
-          console.warn('Auto-save draft error:', err)
-        );
-      } catch (err) {
-        console.warn('Auto-save draft error:', err);
-      }
-    }, 900);
-    return () => clearTimeout(timer);
-  }, [
-    isOpen,
-    showDraftPrompt,
-    step,
-    currentUser?.id,
+  const buildDraftPayload = (overrideSavedAt?: string): SavedDraftState => ({
+    savedAt: overrideSavedAt ?? new Date().toISOString(),
     preGeneratedAdId,
+    step,
     mainCategory,
     transactionType,
     propertyType,
     province,
     city,
     neighborhood,
+    saveNeighborhoodToProfile,
     vehicleCategory,
     vehicleBrand,
     vehicleModel,
@@ -449,14 +293,404 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     necroCeremonyLocation,
     necroFuneralProgram,
     necroFamilyContact,
+    avisCategory,
+    avisTargetName,
+    avisLastSeenDate,
+    avisLastSeenLocation,
+    avisHasReward,
+    avisRewardAmount,
+    avisEmergencyContact,
     eventType,
     eventDate,
     eventTime,
     eventVenue,
     eventOrganizer,
     eventDressCode,
+    autresEmploisSubCategory,
+    autresEmploisProfession,
+    autresEmploisContractType,
+    autresEmploisExperience,
+    cvDataUrl: cvDataUrl && !cvDataUrl.startsWith('blob:') && !cvDataUrl.startsWith('data:') ? cvDataUrl : '',
+    cvFileName: cvDataUrl && !cvDataUrl.startsWith('blob:') && !cvDataUrl.startsWith('data:') ? cvFileName : '',
+    cvFileType: cvDataUrl && !cvDataUrl.startsWith('blob:') && !cvDataUrl.startsWith('data:') ? cvFileType : '',
+    cvFileSize: cvDataUrl && !cvDataUrl.startsWith('blob:') && !cvDataUrl.startsWith('data:') ? cvFileSize : 0,
+    cvVisibility,
     title,
     price,
+    priceMax,
+    priceUnit,
+    description,
+    photos: photos
+      .filter((p) => p.url && !p.url.startsWith('blob:') && !p.url.startsWith('data:'))
+      .map((p) => ({ id: p.id, url: p.url, name: p.name, size: p.size })),
+    hasVideo,
+    videoPreviewUrl:
+      videoPreviewUrl && !videoPreviewUrl.startsWith('blob:') && !videoPreviewUrl.startsWith('data:')
+        ? videoPreviewUrl
+        : null,
+    videoDuration,
+    contactName,
+    contactPhone,
+    extraContactPhones: extraContactPhones.map((p) => p.trim()).filter(Boolean).slice(0, 2),
+    applicationPortalUrl,
+    durationDays,
+    isBoostFeatured,
+    couponCode,
+  });
+
+  const getComparableSignature = (draft: SavedDraftState): string => {
+    const { savedAt: _savedAt, preGeneratedAdId: _adId, ...rest } = draft;
+    return JSON.stringify(rest);
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      setDraftDismissed(false);
+      setDraftSaveStatus('idle');
+      setDraftLastSavedAt(null);
+      draftBaselineRef.current = null;
+      userHasEditedRef.current = false;
+      suppressNextAutoSaveRef.current = false;
+      return;
+    }
+    if (draftDismissed || showDraftPrompt || userHasEditedRef.current) return;
+    const savedDraft = currentUser?.publishDraft as unknown as SavedDraftState | null | undefined;
+    if (savedDraft && typeof savedDraft === 'object' && isValidDraftDate(savedDraft.savedAt)) {
+      setExistingDraft(savedDraft);
+      setShowDraftPrompt(true);
+    }
+  }, [isOpen, currentUser?.publishDraft, draftDismissed, showDraftPrompt]);
+
+  const handleResumeDraft = () => {
+    if (!existingDraft) return;
+    if (existingDraft.preGeneratedAdId) setPreGeneratedAdId(existingDraft.preGeneratedAdId);
+    if (existingDraft.mainCategory) setMainCategory(existingDraft.mainCategory);
+    if (existingDraft.transactionType) setTransactionType(existingDraft.transactionType);
+    if (existingDraft.propertyType) setPropertyType(existingDraft.propertyType);
+    if (existingDraft.province) setProvince(existingDraft.province);
+    if (existingDraft.city) setCity(existingDraft.city);
+    if (existingDraft.neighborhood !== undefined) setNeighborhood(existingDraft.neighborhood);
+    if (existingDraft.saveNeighborhoodToProfile !== undefined) {
+      setSaveNeighborhoodToProfile(Boolean(existingDraft.saveNeighborhoodToProfile));
+    }
+    if (existingDraft.vehicleCategory) setVehicleCategory(existingDraft.vehicleCategory);
+    if (existingDraft.vehicleBrand) setVehicleBrand(existingDraft.vehicleBrand);
+    if (existingDraft.vehicleModel) setVehicleModel(existingDraft.vehicleModel);
+    if (existingDraft.bricCategory) setBricCategory(existingDraft.bricCategory);
+    if (existingDraft.domesticJobType) setDomesticJobType(existingDraft.domesticJobType);
+    if (existingDraft.jobKind) setJobKind(existingDraft.jobKind);
+    if (existingDraft.tutoringKind) setTutoringKind(existingDraft.tutoringKind);
+    if (existingDraft.tutoringSubject) setTutoringSubject(existingDraft.tutoringSubject);
+    if (existingDraft.tutoringLevel) setTutoringLevel(existingDraft.tutoringLevel);
+    if (existingDraft.necroMinistry) setNecroMinistry(existingDraft.necroMinistry);
+    if (existingDraft.necroDeceasedName !== undefined) setNecroDeceasedName(existingDraft.necroDeceasedName);
+    if (existingDraft.necroCeremonyDate !== undefined) setNecroCeremonyDate(existingDraft.necroCeremonyDate);
+    if (existingDraft.necroCeremonyLocation !== undefined) setNecroCeremonyLocation(existingDraft.necroCeremonyLocation);
+    if (existingDraft.necroFuneralProgram !== undefined) setNecroFuneralProgram(existingDraft.necroFuneralProgram);
+    if (existingDraft.necroFamilyContact !== undefined) setNecroFamilyContact(existingDraft.necroFamilyContact);
+    if (existingDraft.avisCategory) setAvisCategory(existingDraft.avisCategory);
+    if (existingDraft.avisTargetName !== undefined) setAvisTargetName(existingDraft.avisTargetName);
+    if (existingDraft.avisLastSeenDate !== undefined) setAvisLastSeenDate(existingDraft.avisLastSeenDate);
+    if (existingDraft.avisLastSeenLocation !== undefined) setAvisLastSeenLocation(existingDraft.avisLastSeenLocation);
+    if (existingDraft.avisHasReward !== undefined) setAvisHasReward(Boolean(existingDraft.avisHasReward));
+    if (existingDraft.avisRewardAmount !== undefined) setAvisRewardAmount(existingDraft.avisRewardAmount);
+    if (existingDraft.avisEmergencyContact !== undefined) setAvisEmergencyContact(existingDraft.avisEmergencyContact);
+    if (existingDraft.eventType) setEventType(existingDraft.eventType);
+    if (existingDraft.eventDate !== undefined) setEventDate(existingDraft.eventDate);
+    if (existingDraft.eventTime !== undefined) setEventTime(existingDraft.eventTime);
+    if (existingDraft.eventVenue !== undefined) setEventVenue(existingDraft.eventVenue);
+    if (existingDraft.eventOrganizer !== undefined) setEventOrganizer(existingDraft.eventOrganizer);
+    if (existingDraft.eventDressCode !== undefined) setEventDressCode(existingDraft.eventDressCode);
+    if (existingDraft.autresEmploisSubCategory) setAutresEmploisSubCategory(existingDraft.autresEmploisSubCategory);
+    if (existingDraft.autresEmploisProfession !== undefined) {
+      setAutresEmploisProfession(existingDraft.autresEmploisProfession);
+    }
+    if (existingDraft.autresEmploisContractType) setAutresEmploisContractType(existingDraft.autresEmploisContractType);
+    if (existingDraft.autresEmploisExperience !== undefined) {
+      setAutresEmploisExperience(existingDraft.autresEmploisExperience);
+    }
+
+    const restoredCvUrl =
+      existingDraft.cvDataUrl &&
+      !existingDraft.cvDataUrl.startsWith('blob:') &&
+      !existingDraft.cvDataUrl.startsWith('data:')
+        ? existingDraft.cvDataUrl
+        : '';
+    if (restoredCvUrl) {
+      setCvDataUrl(restoredCvUrl);
+      setCvFileName(existingDraft.cvFileName || 'CV.pdf');
+      setCvFileType(existingDraft.cvFileType || 'pdf');
+      setCvFileSize(existingDraft.cvFileSize || 0);
+    }
+    if (existingDraft.cvVisibility) setCvVisibility(existingDraft.cvVisibility);
+
+    if (existingDraft.title !== undefined) setTitle(existingDraft.title);
+    if (existingDraft.price !== undefined) setPrice(existingDraft.price);
+    if (existingDraft.priceMax !== undefined) setPriceMax(existingDraft.priceMax);
+    if (existingDraft.priceUnit) setPriceUnit(existingDraft.priceUnit);
+    if (existingDraft.description !== undefined) setDescription(existingDraft.description);
+
+    const restoredPhotos = Array.isArray(existingDraft.photos)
+      ? existingDraft.photos.filter(
+          (p) => p && typeof p.url === 'string' && !p.url.startsWith('blob:') && !p.url.startsWith('data:')
+        )
+      : [];
+    if (restoredPhotos.length > 0) {
+      setPhotos(restoredPhotos);
+    }
+
+    const restoredVideoUrl =
+      existingDraft.videoPreviewUrl &&
+      !existingDraft.videoPreviewUrl.startsWith('blob:') &&
+      !existingDraft.videoPreviewUrl.startsWith('data:')
+        ? existingDraft.videoPreviewUrl
+        : null;
+    const restoredHasVideo = Boolean(existingDraft.hasVideo);
+    setHasVideo(restoredHasVideo);
+    setVideoPreviewUrl(restoredVideoUrl);
+    if (existingDraft.videoDuration !== undefined) setVideoDuration(existingDraft.videoDuration);
+    if (existingDraft.contactName !== undefined) setContactName(existingDraft.contactName);
+    if (existingDraft.contactPhone !== undefined) setContactPhone(existingDraft.contactPhone);
+    if (Array.isArray(existingDraft.extraContactPhones)) {
+      setExtraContactPhones(existingDraft.extraContactPhones.filter((p) => typeof p === 'string').slice(0, 2));
+    }
+    if (existingDraft.applicationPortalUrl !== undefined) {
+      setApplicationPortalUrl(existingDraft.applicationPortalUrl);
+    }
+    if (existingDraft.durationDays) setDurationDays(existingDraft.durationDays);
+    if (existingDraft.isBoostFeatured !== undefined) setIsBoostFeatured(Boolean(existingDraft.isBoostFeatured));
+    if (existingDraft.couponCode !== undefined) setCouponCode(existingDraft.couponCode);
+
+    // Validation défensive de l'étape reprise (évite d'atterrir sur le paiement avec un brouillon incomplet)
+    const rawStep = Number(existingDraft.step);
+    let safeStep: PublishStep =
+      Number.isInteger(rawStep) && rawStep >= 1 && rawStep <= 6 ? (rawStep as PublishStep) : 1;
+    let resumeNotice: string | null = null;
+
+    const resumedDesc = (existingDraft.description || '').trim();
+    const resumedCategory = existingDraft.mainCategory || mainCategory;
+    const resumedAutresSub = existingDraft.autresEmploisSubCategory || autresEmploisSubCategory;
+    const needsCv =
+      resumedCategory === 'AUTRES_EMPLOIS' &&
+      (resumedAutresSub === "Demandeur d'emploi" || (resumedAutresSub as any) === 'DEMANDE_EMPLOI');
+
+    if (safeStep >= 3 && resumedDesc.length < 50) {
+      safeStep = 2;
+      resumeNotice = "Veuillez vérifier votre description (50 caractères minimum) avant de poursuivre.";
+    } else if (safeStep >= 4 && needsCv && !restoredCvUrl) {
+      safeStep = 3;
+      resumeNotice = "Votre CV n'avait pas encore été téléversé. Veuillez le sélectionner à nouveau.";
+    } else if (safeStep >= 4 && restoredHasVideo && !restoredVideoUrl) {
+      safeStep = 3;
+      resumeNotice =
+        "Votre vidéo n'avait pas encore été téléversée. Veuillez la sélectionner à nouveau ou désactiver l'option.";
+    } else if (safeStep >= 4 && restoredPhotos.length === 0) {
+      resumeNotice =
+        "Brouillon repris. Les photos non téléversées avant fermeture doivent être ajoutées à nouveau si nécessaire.";
+    }
+
+    setStep(safeStep);
+    setMediaError(resumeNotice);
+    setDraftLastSavedAt(existingDraft.savedAt);
+    setDraftSaveStatus('saved');
+    setDraftDismissed(true);
+    setShowDraftPrompt(false);
+    draftBaselineRef.current = null;
+    userHasEditedRef.current = true;
+    suppressNextAutoSaveRef.current = true;
+  };
+
+  const handleDiscardDraft = async () => {
+    suppressNextAutoSaveRef.current = true;
+    userHasEditedRef.current = false;
+    draftBaselineRef.current = null;
+    setDraftDismissed(true);
+    setExistingDraft(null);
+    setShowDraftPrompt(false);
+    setDraftSaveStatus('idle');
+    setDraftLastSavedAt(null);
+
+    // Libérer les URLs blob actives pour éviter les fuites mémoire
+    createdObjectUrlsRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    });
+    createdObjectUrlsRef.current.clear();
+
+    setPreGeneratedAdId(doc(collection(db, 'ads')).id);
+    setStep(1);
+    setMainCategory('IMMOBILIER');
+    setTransactionType('LOCATION');
+    setPropertyType('Villa');
+    setProvince(profileProvince || 'Estuaire');
+    setCity(profileCity || 'Libreville');
+    setNeighborhood(profileNeighborhood || '');
+    setSaveNeighborhoodToProfile(false);
+    setVehicleCategory('Voitures');
+    setVehicleBrand('TOYOTA');
+    setVehicleModel('Hilux');
+    setBricCategory('Électronique & Smartphones');
+    setDomesticJobType('Nounous (garde-bébé)');
+    setJobKind('OFFRE_EMPLOI');
+    setTutoringKind('OFFRE');
+    setTutoringSubject('Mathématiques');
+    setTutoringLevel('Tous niveaux');
+    setNecroMinistry('Éducation nationale');
+    setNecroDeceasedName('');
+    setNecroCeremonyDate('');
+    setNecroCeremonyLocation('');
+    setNecroFuneralProgram('');
+    setNecroFamilyContact('');
+    setAvisCategory('Personne disparue');
+    setAvisTargetName('');
+    setAvisLastSeenDate('');
+    setAvisLastSeenLocation('');
+    setAvisHasReward(false);
+    setAvisRewardAmount('');
+    setAvisEmergencyContact('');
+    setEventType('Mariage');
+    setEventDate('');
+    setEventTime('');
+    setEventVenue('');
+    setEventOrganizer('');
+    setEventDressCode('');
+    setAutresEmploisSubCategory("Demandeur d'emploi");
+    setAutresEmploisProfession('');
+    setAutresEmploisContractType('CDI');
+    setAutresEmploisExperience('');
+    setCvFile(null);
+    setCvDataUrl('');
+    setCvFileName('');
+    setCvFileType('');
+    setCvFileSize(0);
+    setCvVisibility('SIGNED_IN');
+    setTitle('');
+    setPrice('');
+    setPriceMax('');
+    setPriceUnit('mois');
+    setDescription('');
+    setPhotos([]);
+    setHasVideo(false);
+    setVideoFile(null);
+    setVideoPreviewUrl(null);
+    setVideoDuration(null);
+    setContactName(currentUser?.name || '');
+    setContactPhone(accountRegisteredPhone || '');
+    setExtraContactPhones([]);
+    setApplicationPortalUrl('');
+    setDurationDays(30);
+    setIsBoostFeatured(false);
+    setCouponCode('');
+    setCouponError(null);
+    setMediaError(null);
+
+    if (currentUser?.id) {
+      try {
+        await updateDoc(doc(db, 'users', currentUser.id), { publishDraft: deleteField() });
+      } catch (e) {
+        console.warn('Error clearing draft in Firestore:', e);
+      }
+    }
+  };
+
+  // Auto-save draft on real user change (Debounced 2500ms, persisted to Firestore only for signed-in users)
+  useEffect(() => {
+    if (!isOpen || showDraftPrompt || step >= 7 || !currentUser?.id) return;
+
+    const currentDraft = buildDraftPayload();
+    const signature = getComparableSignature(currentDraft);
+
+    if (suppressNextAutoSaveRef.current) {
+      suppressNextAutoSaveRef.current = false;
+      draftBaselineRef.current = signature;
+      return;
+    }
+
+    if (draftBaselineRef.current === null) {
+      draftBaselineRef.current = signature;
+      return;
+    }
+
+    if (signature === draftBaselineRef.current) {
+      return;
+    }
+
+    userHasEditedRef.current = true;
+    const timer = setTimeout(() => {
+      try {
+        setDraftSaveStatus('saving');
+        const savedAtIso = new Date().toISOString();
+        const sanitizedDraft = JSON.parse(JSON.stringify({ ...currentDraft, savedAt: savedAtIso }));
+        updateDoc(doc(db, 'users', currentUser.id), { publishDraft: sanitizedDraft })
+          .then(() => {
+            draftBaselineRef.current = signature;
+            setDraftLastSavedAt(savedAtIso);
+            setDraftSaveStatus('saved');
+          })
+          .catch((err) => {
+            console.warn('Auto-save draft error:', err);
+            setDraftSaveStatus('error');
+          });
+      } catch (err) {
+        console.warn('Auto-save draft error:', err);
+        setDraftSaveStatus('error');
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [
+    isOpen,
+    showDraftPrompt,
+    step,
+    currentUser?.id,
+    preGeneratedAdId,
+    mainCategory,
+    transactionType,
+    propertyType,
+    province,
+    city,
+    neighborhood,
+    saveNeighborhoodToProfile,
+    vehicleCategory,
+    vehicleBrand,
+    vehicleModel,
+    bricCategory,
+    domesticJobType,
+    jobKind,
+    tutoringKind,
+    tutoringSubject,
+    tutoringLevel,
+    necroMinistry,
+    necroDeceasedName,
+    necroCeremonyDate,
+    necroCeremonyLocation,
+    necroFuneralProgram,
+    necroFamilyContact,
+    avisCategory,
+    avisTargetName,
+    avisLastSeenDate,
+    avisLastSeenLocation,
+    avisHasReward,
+    avisRewardAmount,
+    avisEmergencyContact,
+    eventType,
+    eventDate,
+    eventTime,
+    eventVenue,
+    eventOrganizer,
+    eventDressCode,
+    autresEmploisSubCategory,
+    autresEmploisProfession,
+    autresEmploisContractType,
+    autresEmploisExperience,
+    cvDataUrl,
+    cvFileName,
+    cvFileType,
+    cvFileSize,
+    cvVisibility,
+    title,
+    price,
+    priceMax,
     priceUnit,
     description,
     photos,
@@ -465,8 +699,11 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     videoDuration,
     contactName,
     contactPhone,
+    extraContactPhones,
+    applicationPortalUrl,
     durationDays,
     isBoostFeatured,
+    couponCode,
   ]);
 
   // Quotas calculations
@@ -504,8 +741,6 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
-  const [couponCode, setCouponCode] = useState<string>('');
-  const [couponError, setCouponError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -980,7 +1215,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         }
       }
 
-      // 2. Upload video
+      // 2. Upload video (ou conserver l'URL HTTPS déjà pré-téléversée à l'étape 5 -> 6)
       let finalVideoUrl: string | undefined = undefined;
       if (hasVideo && videoFile) {
         setUploadProgressText('Téléversement de la vidéo descriptive...');
@@ -990,6 +1225,13 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
           console.error('Erreur téléversement vidéo:', vidErr);
           throw new Error('Échec du téléversement de la vidéo descriptive.');
         }
+      } else if (
+        hasVideo &&
+        videoPreviewUrl &&
+        !videoPreviewUrl.startsWith('blob:') &&
+        !videoPreviewUrl.startsWith('data:')
+      ) {
+        finalVideoUrl = videoPreviewUrl;
       }
 
       // 3. Upload CV
@@ -1137,54 +1379,103 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
 
         {/* Modal Body */}
         <div ref={modalBodyRef} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1">
-          {/* Draft Recovery Prompt */}
-          {showDraftPrompt && existingDraft && (
-            <div className="bg-gradient-to-r from-amber-50 to-orange-50 border-2 border-amber-300 rounded-2xl p-4 sm:p-5 shadow-sm animate-in fade-in space-y-3">
-              <div className="flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0 shadow-xs">
-                  <RotateCcw className="w-5 h-5" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="bg-amber-200 text-amber-900 text-[10px] font-black uppercase px-2 py-0.5 rounded-full">
-                      Brouillon sauvegardé
-                    </span>
-                    <span className="text-[11px] text-slate-500">
-                      Modifié le {new Date(existingDraft.savedAt).toLocaleDateString('fr-FR')} à{' '}
-                      {new Date(existingDraft.savedAt).toLocaleTimeString('fr-FR', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </span>
-                  </div>
-                  <h4 className="text-sm font-black text-slate-900 mt-1">
-                    Souhaitez-vous reprendre l'annonce en cours ?
-                  </h4>
-                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
-                    Une annonce non publiée (« {existingDraft.title || existingDraft.mainCategory || 'Sans titre'} ») a été sauvegardée. Vous pouvez reprendre là où vous vous étiez arrêté ou recommencer à zéro.
-                  </p>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={handleDiscardDraft}
-                  className="px-3.5 py-2 text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 min-h-[44px]"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Recommencer à zéro</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleResumeDraft}
-                  className="px-4 py-2 text-xs font-black text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5 min-h-[44px]"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reprendre mon brouillon</span>
-                </button>
-              </div>
+          {/* Indicateur discret de sauvegarde de brouillon */}
+          {!showDraftPrompt && step < 7 && currentUser?.id && draftSaveStatus !== 'idle' && (
+            <div className="flex items-center justify-end text-[11px] -mt-2 mb-1">
+              {draftSaveStatus === 'saving' && (
+                <span className="inline-flex items-center gap-1.5 text-slate-500">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>Sauvegarde du brouillon...</span>
+                </span>
+              )}
+              {draftSaveStatus === 'saved' && draftLastSavedAt && isValidDraftDate(draftLastSavedAt) && (
+                <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>
+                    Brouillon enregistré à{' '}
+                    {new Date(draftLastSavedAt).toLocaleTimeString('fr-FR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                </span>
+              )}
+              {draftSaveStatus === 'error' && (
+                <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+                  <AlertCircle className="w-3 h-3" />
+                  <span>Brouillon non synchronisé (hors-ligne)</span>
+                </span>
+              )}
             </div>
           )}
+
+          {/* Draft Recovery Prompt */}
+          {showDraftPrompt && existingDraft && (() => {
+            const draftDateValid = isValidDraftDate(existingDraft.savedAt);
+            const draftCategoryLabel = getCategoryLabel(existingDraft.mainCategory);
+            const draftTitle = existingDraft.title?.trim() || draftCategoryLabel || 'Sans titre';
+            const draftStep = Number.isInteger(Number(existingDraft.step))
+              ? Math.min(Math.max(Number(existingDraft.step), 1), 6)
+              : 1;
+            const savedPhotosCount = Array.isArray(existingDraft.photos) ? existingDraft.photos.length : 0;
+
+            return (
+              <div className="bg-gradient-to-r from-amber-50 to-orange-50 border-2 border-amber-300 rounded-2xl p-4 sm:p-5 shadow-sm animate-in fade-in space-y-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0 shadow-xs">
+                    <RotateCcw className="w-5 h-5" />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="bg-amber-200 text-amber-900 text-[10px] font-black uppercase px-2 py-0.5 rounded-full">
+                        Brouillon sauvegardé
+                      </span>
+                      <span className="bg-white/80 text-slate-700 border border-amber-200 text-[10px] font-bold px-2 py-0.5 rounded-full">
+                        Étape {draftStep}/6
+                      </span>
+                      {draftDateValid && (
+                        <span className="text-[11px] text-slate-500">
+                          Modifié le {new Date(existingDraft.savedAt).toLocaleDateString('fr-FR')} à{' '}
+                          {new Date(existingDraft.savedAt).toLocaleTimeString('fr-FR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      )}
+                    </div>
+                    <h4 className="text-sm font-black text-slate-900 mt-1">
+                      Souhaitez-vous reprendre l'annonce en cours ?
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                      Une annonce non publiée (« {draftTitle} » — {draftCategoryLabel}) a été sauvegardée
+                      {savedPhotosCount > 0 ? ` avec ${savedPhotosCount} photo${savedPhotosCount > 1 ? 's' : ''}` : ''}.
+                      {draftStep >= 3 && savedPhotosCount === 0
+                        ? ' Note : les photos non envoyées avant fermeture devront être ajoutées à nouveau.'
+                        : ' Vous pouvez reprendre là où vous vous étiez arrêté ou recommencer à zéro.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:flex sm:items-center sm:justify-end gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleDiscardDraft}
+                    className="w-full sm:w-auto justify-center px-3.5 py-2 text-xs font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 min-h-[44px]"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Recommencer à zéro</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResumeDraft}
+                    className="w-full sm:w-auto justify-center px-4 py-2 text-xs font-black text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-xs transition-colors cursor-pointer flex items-center gap-1.5 min-h-[44px]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reprendre mon brouillon</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* STEP 1: Catégorie & Localisation */}
           {step === 1 && (

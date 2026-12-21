@@ -58,7 +58,9 @@ import { Ad, EmployerProofType, UserNotificationItem, UserProfile, SubscriptionT
 import { compressImageForUpload } from '../utils/imageCompressor';
 import { resolveSignedDocumentUrl, uploadPrivateDocument } from '../utils/privateDocs';
 import { formatFCFA, formatRemainingTime, formatFrozenRemainingTime, isAdOwner, formatPriceDisplay, formatAdPrice, getPriceOrSalaryLabel, formatPriceUnit, isJobAd, isBuildingSectorJobAd, getAdTransactionBadge, calculateBill } from '../utils/formatters';
-import { isAdBoostFeatured } from '../utils/personalization';
+import { isAdBoostFeatured, setInMemorySelectedPreferences } from '../utils/personalization';
+import { getCategoryLabel } from '../data/categoriesData';
+import { UserPreferencesModal, UserPreferences } from './UserPreferencesModal';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { KycUploadModal } from './KycUploadModal';
 import { MobilePaymentSimulator } from './MobilePaymentSimulator';
@@ -224,6 +226,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   type UserAdsSortOption = 'DATE_DESC' | 'DATE_ASC' | 'EXPIRY_ASC' | 'VIEWS_DESC' | 'PRICE_DESC' | 'PRICE_ASC';
   const [adsSortBy, setAdsSortBy] = useState<UserAdsSortOption>('DATE_DESC');
   const [isKycModalOpen, setIsKycModalOpen] = useState(false);
+  const [isPreferencesModalOpen, setIsPreferencesModalOpen] = useState(false);
   const [previewDocModal, setPreviewDocModal] = useState<string | null>(null);
   const [isOpeningDocPreview, setIsOpeningDocPreview] = useState(false);
   const [reactivatingFreeAdId, setReactivatingFreeAdId] = useState<string | null>(null);
@@ -2277,7 +2280,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       value={currentPassword}
                       onChange={(e) => setCurrentPassword(e.target.value)}
                       placeholder="Votre mot de passe actuel"
-                      className="w-full pl-3 pr-10 py-2.5 text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      className="w-full pl-3 pr-10 py-2.5 text-base sm:text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
                       required
                       autoComplete="current-password"
                     />
@@ -2301,7 +2304,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="Nouveau mot de passe"
-                      className="w-full pl-3 pr-10 py-2.5 text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+                      className="w-full pl-3 pr-10 py-2.5 text-base sm:text-xs font-bold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
                       required
                       minLength={6}
                       autoComplete="new-password"
@@ -2343,6 +2346,104 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+
+          {/* Card 2b: Préférences d'annonces (Catégories & Provinces) */}
+          <div className="bg-white rounded-3xl p-6 border border-emerald-200 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-emerald-100 text-emerald-700 shrink-0">
+                  <Sparkles className="w-5 h-5" />
+                </div>
+                <div>
+                  <h4 className="font-black text-sm text-slate-900 uppercase tracking-wide">
+                    Préférences d&apos;annonces
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Priorisez vos catégories et provinces préférées dans le catalogue.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 self-start sm:self-center">
+                {((currentUser.preferences?.preferredCategories?.length || 0) > 0 ||
+                  (currentUser.preferences?.preferredProvinces?.length || 0) > 0) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const cleared: UserPreferences = {
+                        preferredCategories: [],
+                        preferredProvinces: [],
+                        configuredAt: new Date().toISOString(),
+                      };
+                      try {
+                        await updateDoc(doc(db, 'users', currentUser.id), {
+                          preferences: { ...cleared, skipped: false },
+                        });
+                        setInMemorySelectedPreferences(cleared);
+                        showAlert("Vos préférences d'annonces ont été réinitialisées.", 'success');
+                      } catch {
+                        showAlert("Impossible de réinitialiser vos préférences pour le moment.", 'error');
+                      }
+                    }}
+                    className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Réinitialiser
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsPreferencesModalOpen(true)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>Modifier mes préférences</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div className="bg-slate-50 rounded-2xl p-3.5 border border-slate-200 space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Catégories favorites
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {currentUser.preferences?.preferredCategories &&
+                  currentUser.preferences.preferredCategories.length > 0 ? (
+                    currentUser.preferences.preferredCategories.map((cat) => (
+                      <span
+                        key={cat}
+                        className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-900 border border-emerald-200 font-bold text-[11px]"
+                      >
+                        {getCategoryLabel(cat)}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-slate-400 italic">Aucune catégorie sélectionnée</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-slate-50 rounded-2xl p-3.5 border border-slate-200 space-y-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Provinces privilégiées
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {currentUser.preferences?.preferredProvinces &&
+                  currentUser.preferences.preferredProvinces.length > 0 ? (
+                    currentUser.preferences.preferredProvinces.map((prov) => (
+                      <span
+                        key={prov}
+                        className="px-2.5 py-1 rounded-full bg-slate-900 text-white font-bold text-[11px]"
+                      >
+                        {prov}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-slate-400 italic">Toutes les provinces</span>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 
@@ -3171,6 +3272,32 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
         onGoToPublish={() => {
           setUpgradedTierModal(null);
           handleSafeOpenPublish();
+        }}
+      />
+
+      {/* User Preferences Editor Modal */}
+      <UserPreferencesModal
+        isOpen={isPreferencesModalOpen}
+        initialPreferences={
+          currentUser.preferences
+            ? {
+                preferredCategories: (currentUser.preferences.preferredCategories || []) as any,
+                preferredProvinces: currentUser.preferences.preferredProvinces || [],
+                configuredAt: currentUser.preferences.configuredAt,
+              }
+            : null
+        }
+        onClose={() => setIsPreferencesModalOpen(false)}
+        onSavePreferences={async (prefs) => {
+          try {
+            await updateDoc(doc(db, 'users', currentUser.id), {
+              preferences: { ...prefs, skipped: false },
+            });
+            setInMemorySelectedPreferences(prefs);
+            showAlert("Vos préférences d'annonces ont été mises à jour.", 'success');
+          } catch {
+            showAlert("Impossible d'enregistrer vos préférences pour le moment. Veuillez réessayer.", 'error');
+          }
         }}
       />
 

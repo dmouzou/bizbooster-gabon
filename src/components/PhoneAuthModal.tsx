@@ -154,6 +154,16 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   // Verrous & Refs
   const sendLockRef = useRef(false);
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const [resendTimer, setResendTimer] = useState(30);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -714,7 +724,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       }
 
       setSuccessNotice('Votre mot de passe a été mis à jour avec succès.');
-      setTimeout(() => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = setTimeout(() => {
+        closeTimerRef.current = null;
         handleModalClose();
       }, 1200);
     } catch (err: unknown) {

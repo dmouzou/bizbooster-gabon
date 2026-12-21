@@ -1,6 +1,6 @@
 import {
-  Ad,
   AvisRechercheCategory,
+  CvVisibility,
   EventType,
   AutresEmploisSubCategory,
   BricABracCategory,
@@ -11,12 +11,10 @@ import {
   PriceUnit,
   PropertyType,
   RollingStockCategory,
-  SubscriptionTier,
   TransactionType,
   TutoringAdKind,
   TutoringLevel,
   TutoringSubject,
-  UserProfile,
 } from '../../types';
 
 export type PublishStep = 1 | 2 | 3 | 4 | 5 | 6 | 7;
@@ -100,8 +98,76 @@ export interface PublishFormState {
   isBoostFeatured: boolean;
 }
 
-export interface SavedDraftState extends Partial<PublishFormState> {
+export interface SavedDraftPhotoItem {
+  id: string;
+  url: string;
+  name?: string;
+  size?: number;
+}
+
+export interface SavedDraftState {
   savedAt: string;
+  preGeneratedAdId?: string;
   step: PublishStep;
+  mainCategory?: MainCategory;
+  transactionType?: TransactionType;
+  propertyType?: PropertyType;
+  province?: string;
+  city?: string;
+  neighborhood?: string;
+  saveNeighborhoodToProfile?: boolean;
+  vehicleCategory?: RollingStockCategory;
+  vehicleBrand?: string;
+  vehicleModel?: string;
+  bricCategory?: BricABracCategory;
+  domesticJobType?: DomesticJobType;
+  jobKind?: JobAdKind;
+  tutoringKind?: TutoringAdKind;
+  tutoringSubject?: TutoringSubject;
+  tutoringLevel?: TutoringLevel;
+  necroMinistry?: NecrologieMinistry;
+  necroDeceasedName?: string;
+  necroCeremonyDate?: string;
+  necroCeremonyLocation?: string;
+  necroFuneralProgram?: string;
+  necroFamilyContact?: string;
+  avisCategory?: AvisRechercheCategory;
+  avisTargetName?: string;
+  avisLastSeenDate?: string;
+  avisLastSeenLocation?: string;
+  avisHasReward?: boolean;
+  avisRewardAmount?: number | '';
+  avisEmergencyContact?: string;
+  eventType?: EventType;
+  eventDate?: string;
+  eventTime?: string;
+  eventVenue?: string;
+  eventOrganizer?: string;
+  eventDressCode?: string;
+  autresEmploisSubCategory?: AutresEmploisSubCategory;
+  autresEmploisProfession?: string;
+  autresEmploisContractType?: string;
+  autresEmploisExperience?: string;
+  cvDataUrl?: string;
+  cvFileName?: string;
+  cvFileType?: string;
+  cvFileSize?: number;
+  cvVisibility?: CvVisibility;
+  title?: string;
+  price?: number | '';
+  priceMax?: number | '';
+  priceUnit?: PriceUnit;
+  description?: string;
+  photos?: SavedDraftPhotoItem[];
+  hasVideo?: boolean;
+  videoPreviewUrl?: string | null;
+  videoDuration?: number | null;
+  contactName?: string;
+  contactPhone?: string;
+  extraContactPhones?: string[];
+  applicationPortalUrl?: string;
+  durationDays?: number;
+  isBoostFeatured?: boolean;
+  couponCode?: string;
 }
 

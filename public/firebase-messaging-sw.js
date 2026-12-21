@@ -44,12 +44,17 @@ try {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = event.notification?.data || {};
-  const targetUrl = data.adId ? `/?adId=${encodeURIComponent(data.adId)}` : '/';
+  const targetUrl = data.adId ? `/?ad=${encodeURIComponent(data.adId)}` : '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
-          return client.focus();
+          return client.focus().then((focused) => {
+            if (data.adId && focused && 'navigate' in focused) {
+              return focused.navigate(targetUrl).catch(() => focused);
+            }
+            return focused;
+          });
         }
       }
       if (self.clients.openWindow) {

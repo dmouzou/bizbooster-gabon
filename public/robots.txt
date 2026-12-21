@@ -1,6 +1,7 @@
 User-agent: *
 Allow: /
 Disallow: /admin
+Disallow: /__ui
 
-Sitemap: https://bizbooster-gabon.web.app/sitemap.xml
+Sitemap: https://bizboosterstore.com/sitemap.xml
 

@@ -316,12 +316,22 @@ service cloud.firestore {
                                 && request.resource.data.preferences.get('preferredCategories', []) is list
                                 && request.resource.data.preferences.get('preferredCategories', []).size() <= 20
                                 && request.resource.data.preferences.get('preferredProvinces', []) is list
-                                && request.resource.data.preferences.get('preferredProvinces', []).size() <= 20))
+                                && request.resource.data.preferences.get('preferredProvinces', []).size() <= 20
+                                && (!('skipped' in request.resource.data.preferences)
+                                    || request.resource.data.preferences.skipped is bool)
+                                && (!('configuredAt' in request.resource.data.preferences)
+                                    || request.resource.data.preferences.configuredAt == null
+                                    || request.resource.data.preferences.configuredAt is string)))
                         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['personalizationSignals'])
                             || (request.resource.data.personalizationSignals is map
                                 && request.resource.data.personalizationSignals.size() <= 10
                                 && request.resource.data.personalizationSignals.get('viewedAdIds', []) is list
-                                && request.resource.data.personalizationSignals.get('viewedAdIds', []).size() <= 60)));
+                                && request.resource.data.personalizationSignals.get('viewedAdIds', []).size() <= 60))
+                        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['publishDraft'])
+                            || !('publishDraft' in request.resource.data)
+                            || request.resource.data.publishDraft == null
+                            || (request.resource.data.publishDraft is map
+                                && request.resource.data.publishDraft.size() <= 70)));
 
       allow delete: if isSuperAdmin();
     }

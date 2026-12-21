@@ -93,7 +93,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         onClick={() => setIsOpen((v) => !v)}
         aria-label={`Notifications (${unreadCount} non lue${unreadCount > 1 ? 's' : ''})`}
         id="header-notifications-bell"
-        className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center border border-slate-200 transition-colors cursor-pointer shrink-0"
+        className="relative w-11 h-11 sm:w-10 sm:h-10 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center border border-slate-200 transition-colors cursor-pointer shrink-0"
       >
         <Bell className="w-4 h-4 sm:w-5 sm:h-5" />
         {unreadCount > 0 && (
@@ -136,7 +136,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                 type="button"
                 onClick={() => setIsOpen(false)}
                 aria-label="Fermer"
-                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>

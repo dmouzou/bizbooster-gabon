@@ -44,6 +44,23 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
   );
 
   useEffect(() => {
+    if (!isOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onSkipPreferences?.();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen, onClose, onSkipPreferences]);
+
+  useEffect(() => {
     if (isOpen && initialPreferences) {
       setSelectedCats(Array.isArray(initialPreferences.preferredCategories) ? initialPreferences.preferredCategories : []);
       setSelectedProvinces(Array.isArray(initialPreferences.preferredProvinces) ? initialPreferences.preferredProvinces : []);
@@ -51,6 +68,8 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
   }, [isOpen, initialPreferences]);
 
   if (!isOpen) return null;
+
+  const hasAnySelection = selectedCats.length > 0 || selectedProvinces.length > 0;
 
   const toggleCategory = (catId: MainCategory) => {
     setSelectedCats((prev) =>
@@ -65,6 +84,7 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
   };
 
   const handleSave = () => {
+    if (!hasAnySelection) return;
     const prefs: UserPreferences = {
       preferredCategories: selectedCats,
       preferredProvinces: selectedProvinces,
@@ -85,8 +105,12 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="pref-modal-title"
+      onClick={handleSkip}
     >
-      <div className="bg-white rounded-t-3xl sm:rounded-3xl max-w-lg w-full max-h-[92dvh] sm:max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 animate-in slide-in-from-bottom-6 sm:zoom-in-95 duration-200">
+      <div
+        className="bg-white rounded-t-3xl sm:rounded-3xl max-w-lg w-full max-h-[92dvh] sm:max-h-[85vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0 animate-in slide-in-from-bottom-6 sm:zoom-in-95 duration-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header - Fixed at top */}
         <div className="shrink-0 p-4 sm:p-6 pb-3 border-b border-slate-100 flex items-start justify-between gap-3 bg-white">
           <div className="flex items-center gap-3">
@@ -105,7 +129,8 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
           <button
             type="button"
             onClick={handleSkip}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            aria-label="Fermer ou passer cette étape"
+            className="w-11 h-11 -mr-1.5 -mt-1.5 flex items-center justify-center text-slate-400 hover:text-slate-700 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
             title="Fermer ou passer cette étape"
           >
             <X className="w-5 h-5" />
@@ -130,8 +155,9 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
                   <button
                     key={cat.id}
                     type="button"
+                    aria-pressed={isChecked}
                     onClick={() => toggleCategory(cat.id)}
-                    className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left text-xs font-bold transition-all cursor-pointer ${
+                    className={`min-h-[44px] flex items-center gap-2.5 p-2.5 rounded-xl border text-left text-xs font-bold transition-all cursor-pointer ${
                       isChecked
                         ? 'bg-emerald-50 border-emerald-500 text-emerald-950 ring-1 ring-emerald-400/50 shadow-xs'
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300'
@@ -169,8 +195,9 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
                   <button
                     key={prov.code}
                     type="button"
+                    aria-pressed={isChecked}
                     onClick={() => toggleProvince(prov.name)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                    className={`min-h-[44px] px-3.5 py-2 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
                       isChecked
                         ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
                         : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
@@ -185,24 +212,32 @@ export const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({
         </div>
 
         {/* Pinned Sticky Footer - Always visible on mobile */}
-        <div className="shrink-0 p-3.5 sm:p-5 bg-white border-t border-slate-200 shadow-[0_-4px_12px_rgba(0,0,0,0.05)] flex flex-col sm:flex-row items-center gap-2">
-          <button
-            type="button"
-            onClick={handleSave}
-            className="w-full sm:flex-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-extrabold text-xs sm:text-sm py-3 rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98]"
-            id="save-preferences-button"
-          >
-            <Check className="w-4 h-4 stroke-[2.5]" />
-            <span>Enregistrer mes préférences</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleSkip}
-            className="w-full sm:w-auto px-4 py-2.5 sm:py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors cursor-pointer text-center"
-            id="skip-preferences-button"
-          >
-            Passer cette étape
-          </button>
+        <div className="shrink-0 p-3.5 sm:p-5 bg-white border-t border-slate-200 shadow-[0_-4px_12px_rgba(0,0,0,0.05)] flex flex-col gap-2">
+          {!hasAnySelection && (
+            <p className="text-[11px] text-slate-500 text-center">
+              Sélectionnez au moins une catégorie ou une province pour enregistrer, ou passez cette étape.
+            </p>
+          )}
+          <div className="flex flex-col sm:flex-row items-center gap-2 w-full">
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={!hasAnySelection}
+              className="w-full sm:flex-1 min-h-[48px] bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white font-extrabold text-xs sm:text-sm py-3 rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
+              id="save-preferences-button"
+            >
+              <Check className="w-4 h-4 stroke-[2.5]" />
+              <span>Enregistrer mes préférences</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSkip}
+              className="w-full sm:w-auto min-h-[44px] px-4 py-2.5 sm:py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors cursor-pointer text-center"
+              id="skip-preferences-button"
+            >
+              Passer cette étape
+            </button>
+          </div>
         </div>
       </div>
     </div>

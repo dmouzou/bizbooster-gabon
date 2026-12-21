@@ -90,13 +90,14 @@ export async function syncCompanyOnEmployerApproval(
     {merge: true}
   );
 
-  // Aligner toutes les annonces de l'entreprise (OWNER + membres)
-  const adsSnap = await db.collection("ads").where("userId", "in", memberUids.slice(0, 10)).get();
-  if (!adsSnap.empty) {
-    const batch = db.batch();
-    let count = 0;
-    adsSnap.forEach((docSnap) => {
-      if (count < 450) {
+  // Aligner toutes les annonces de l'entreprise (OWNER + tous les membres, par lots de 10 pour Firestore `in`)
+  for (let i = 0; i < memberUids.length; i += 10) {
+    const chunk = memberUids.slice(i, i + 10);
+    const adsSnap = await db.collection("ads").where("userId", "in", chunk).get();
+    if (!adsSnap.empty) {
+      let batch = db.batch();
+      let count = 0;
+      for (const docSnap of adsSnap.docs) {
         batch.update(docSnap.ref, {
           isEmployerVerified: true,
           companyId: ownerUid,
@@ -105,9 +106,14 @@ export async function syncCompanyOnEmployerApproval(
           ...(existing.logoUrl ? {companyLogoUrl: existing.logoUrl} : {}),
         });
         count++;
+        if (count >= 450) {
+          await batch.commit();
+          batch = db.batch();
+          count = 0;
+        }
       }
-    });
-    if (count > 0) await batch.commit();
+      if (count > 0) await batch.commit();
+    }
   }
 
   return {slug};
@@ -154,16 +160,10 @@ export const upsertCompanyProfile = onCall(CALLABLE_OPTIONS, async (request) => 
   let logoUrl: string | undefined;
   if (typeof data.logoUrl === "string" && data.logoUrl.trim()) {
     const cleanLogo = data.logoUrl.trim();
-    if (cleanLogo.startsWith("https://firebasestorage.googleapis.com/") || cleanLogo.startsWith("https://storage.googleapis.com/")) {
-      if (cleanLogo.includes(`/company_logos%2F${uid}%2F`) || cleanLogo.includes(`/company_logos/${uid}/`)) {
-        logoUrl = cleanLogo;
-      } else {
-        throw new HttpsError("permission-denied", "Le logo doit appartenir à votre espace entreprise.");
-      }
-    } else if (extractOwnedStoragePath(cleanLogo, uid, ["company_logos"])) {
+    if (extractOwnedStoragePath(cleanLogo, uid, ["company_logos"])) {
       logoUrl = cleanLogo;
     } else {
-      throw new HttpsError("invalid-argument", "URL de logo invalide.");
+      throw new HttpsError("permission-denied", "Le logo doit appartenir à votre espace entreprise.");
     }
   }
 

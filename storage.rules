@@ -26,7 +26,7 @@ service firebase.storage {
       allow list: if false;
       allow create, update: if request.auth != null
                             && request.auth.uid == userId
-                            && request.resource.contentType.matches('video/.*')
+                            && request.resource.contentType.matches('video/(mp4|webm|quicktime|3gpp|x-m4v)')
                             && request.resource.size < 50 * 1024 * 1024;
       allow delete: if request.auth != null && request.auth.uid == userId;
     }

@@ -119,10 +119,11 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       try {
         const tokenResult = await fbUser.getIdTokenResult(true);
         const roleClaim = tokenResult.claims.role;
-        if (roleClaim === 'ADMIN' || roleClaim === 'SUPER_ADMIN') {
+        if (roleClaim === 'ADMIN' || roleClaim === 'SUPER_ADMIN' || roleClaim === 'SUPER ADMIN') {
+          const normalizedClaim = roleClaim === 'SUPER ADMIN' ? 'SUPER_ADMIN' : roleClaim;
           const profile: UserProfile = {
             id: fbUser.uid,
-            role: roleClaim,
+            role: normalizedClaim,
             name: fbUser.displayName || 'Admin',
             contactPhone: fbUser.phoneNumber || '',
             isVerified: true,
@@ -756,7 +757,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
             onChange={(e) => setEmail(e.target.value)}
             placeholder="Email ou Téléphone (+241)"
             required
-            className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+            className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
           />
           <input
             type="password"
@@ -764,7 +765,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Mot de passe"
             required
-            className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
+            className="w-full px-3 py-2.5 border border-slate-300 rounded-xl text-base sm:text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
           />
           <button
             type="submit"

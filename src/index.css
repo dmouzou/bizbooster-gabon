@@ -39,9 +39,19 @@
   background: #10b981;
 }
 
+/* Masquer la croix native de type="search" (éviter le double bouton X avec SearchRow) */
+input[type="search"]::-webkit-search-decoration,
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-results-button,
+input[type="search"]::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 /* Mobile responsive fixes (Point 1) */
 html, body {
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-tap-highlight-color: transparent;
   min-height: 100%;
 }

@@ -13,6 +13,7 @@ import {
   Sparkles,
   ShieldCheck,
   User,
+  ArrowLeft,
   ArrowRight,
   Clock,
   Grid,
@@ -97,6 +98,7 @@ import {
   recordCategoryInterest,
   hydratePersonalizationFromUser,
   setPersonalizationSyncCallback,
+  setPreferencesSyncCallback,
   setInMemorySelectedPreferences,
 } from './utils/personalization';
 import { GABON_PROVINCES } from './data/gabonLocations';
@@ -164,6 +166,7 @@ function useUserProfile() {
     let retryTimeout: ReturnType<typeof setTimeout> | null = null;
     let delay = 1000;
     let isCancelled = false;
+    let lastHydratedPersonalizationKey = '';
 
     const unsubAuth = onAuthStateChanged(auth, (fbUser) => {
       if (unsubUserDoc) {
@@ -197,7 +200,14 @@ function useUserProfile() {
                 ...data,
                 id: fbUser.uid,
               } as UserProfile;
-              hydratePersonalizationFromUser(profileWithId);
+              const personalizationKey = JSON.stringify({
+                p: profileWithId.preferences || null,
+                s: profileWithId.personalizationSignals || null,
+              });
+              if (lastHydratedPersonalizationKey !== personalizationKey) {
+                lastHydratedPersonalizationKey = personalizationKey;
+                hydratePersonalizationFromUser(profileWithId);
+              }
               setCurrentUser(profileWithId);
             } else {
               // T12 : Si users/{uid} n'existe pas encore (inscription incomplète interrompue),
@@ -579,6 +589,8 @@ function PublicApp({
   const prevSearchWasEmptyRef = useRef(true);
   const [isFavoritesOnly, setIsFavoritesOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
+  const ADS_PER_PAGE = 48;
+  const [currentPage, setCurrentPage] = useState(1);
 
   // Immobilier specific filters
   const [immoProvince, setImmoProvince] = useState('');
@@ -790,10 +802,26 @@ function PublicApp({
     };
   }, []);
 
-  // Favorites & preferences management (session-only in memory for guests; persisted in Firestore for signed-in users)
+  // Favorites & preferences management (30-day skip / permanent save in localStorage for guests; persisted in Firestore for signed-in users)
+  const GUEST_PREFS_STATE_KEY = 'bizbooster_guest_prefs_state_v1';
+  const GUEST_PREFS_SKIP_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours
   const [guestFavoriteIds, setGuestFavoriteIds] = useState<string[]>([]);
   const guestFavoriteIdsRef = useRef<string[]>([]);
-  const [guestPreferencesHandled, setGuestPreferencesHandled] = useState<boolean>(false);
+  const [guestPreferencesHandled, setGuestPreferencesHandled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      const raw = window.localStorage.getItem(GUEST_PREFS_STATE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as { status?: string; skippedAtMs?: number };
+      if (parsed?.status === 'saved') return true;
+      if (parsed?.status === 'skipped' && typeof parsed.skippedAtMs === 'number') {
+        return Date.now() - parsed.skippedAtMs < GUEST_PREFS_SKIP_COOLDOWN_MS;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  });
 
   // Merge any guest session favorites into Firestore once the user signs in
   useEffect(() => {
@@ -810,14 +838,14 @@ function PublicApp({
     }
   }, [currentUser?.id]);
 
-  // Sync personalization signals to Firestore (debounced) for signed-in users only
+  // Sync personalization signals & guest preferences to Firestore (debounced) for signed-in users only
   useEffect(() => {
     if (!currentUser?.id) {
       hydratePersonalizationFromUser(null);
       setPersonalizationSyncCallback(null);
+      setPreferencesSyncCallback(null);
       return;
     }
-    hydratePersonalizationFromUser(currentUser);
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
     setPersonalizationSyncCallback((signals) => {
       if (syncTimer) clearTimeout(syncTimer);
@@ -827,9 +855,16 @@ function PublicApp({
         }).catch(() => {});
       }, 1200);
     });
+    setPreferencesSyncCallback((mergedPrefs) => {
+      updateDoc(doc(db, 'users', currentUser.id), {
+        preferences: mergedPrefs,
+      }).catch(() => {});
+    });
+    hydratePersonalizationFromUser(currentUser);
     return () => {
       if (syncTimer) clearTimeout(syncTimer);
       setPersonalizationSyncCallback(null);
+      setPreferencesSyncCallback(null);
     };
   }, [currentUser?.id]);
 
@@ -951,14 +986,12 @@ function PublicApp({
     };
   }, [ads, currentUser]);
 
-  // Point 3: Affichage de la modale de préférences uniquement après 15s ET si dans le catalogue ET si aucun autre onglet/modale n'est ouvert
+  // Point 3: Affichage de la modale de préférences uniquement après 15s ET une fois authReady connu
   useEffect(() => {
-    if (!has15SecondsElapsed || prefModalAttemptedRef.current) return;
-    const hasConfiguredPrefs = Boolean(
-      currentUser?.preferences?.configuredAt ||
-      currentUser?.preferences?.skipped ||
-      guestPreferencesHandled
-    );
+    if (!authReady || !has15SecondsElapsed || prefModalAttemptedRef.current) return;
+    const hasConfiguredPrefs = currentUser
+      ? Boolean(currentUser.preferences?.configuredAt || currentUser.preferences?.skipped)
+      : guestPreferencesHandled;
     if (hasConfiguredPrefs) {
       prefModalAttemptedRef.current = true;
       return;
@@ -982,9 +1015,9 @@ function PublicApp({
       setIsPrefModalOpen(true);
     }
   }, [
+    authReady,
     has15SecondsElapsed,
-    currentUser?.preferences?.configuredAt,
-    currentUser?.preferences?.skipped,
+    currentUser,
     guestPreferencesHandled,
     frontendTab,
     selectedAdForDetail,
@@ -1107,17 +1140,77 @@ function PublicApp({
   type CatalogSortOption = 'RECOMMENDED' | 'RECENT' | 'PRICE_ASC' | 'PRICE_DESC' | 'POPULAR';
   const [feedSortMode, setFeedSortMode] = useState<CatalogSortOption>('RECOMMENDED');
 
-  // Suggestions rapides de la barre de recherche (toutes rubriques confondues)
-  const searchSuggestions = useMemo(
-    () =>
-      getSearchSuggestions(ads, searchQuery, {
-        showTestAds,
-        activeCategory,
-        maxAds: 5,
-        maxCategories: 4,
-      }),
-    [ads, searchQuery, showTestAds, activeCategory, personalizationTick]
-  );
+  // Suggestions rapides de la barre de recherche (alignées sur les filtres globaux actifs, toutes rubriques)
+  const searchSuggestions = useMemo(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      return { totalMatches: 0, matchingCategories: [], topAds: [] };
+    }
+    const basePool = filterCatalogAds(
+      ads,
+      {
+        activeCategory: 'ALL',
+        searchQuery: '',
+        isVipCornerActive,
+        isFavoritesOnly,
+        verifiedEmployerOnly,
+        globalTransaction,
+        globalProvince,
+        globalCity,
+        priceMin,
+        priceMax,
+        immoTransaction: 'ALL',
+        immoPropertyType: 'ALL',
+        immoProvince: '',
+        immoCity: '',
+        immoNeighborhood: '',
+        vehicleSubcategory: 'ALL',
+        vehicleBrand: '',
+        vehicleModel: '',
+        vehicleTransaction: 'ALL',
+        vehicleProvince: '',
+        vehicleCity: '',
+        bricCategory: 'ALL',
+        extraProvince: '',
+        extraCity: '',
+        emploiJobKind: 'ALL',
+        emploiJobType: 'ALL',
+        emploiProvince: '',
+        emploiCity: '',
+        tutoringKind: 'ALL',
+        tutoringSubject: 'ALL',
+        tutoringLevel: 'ALL',
+        tutoringProvince: '',
+        tutoringCity: '',
+        necroMinistry: 'ALL',
+        avisFilterCategory: 'ALL',
+        autresEmploisFilterSub: 'ALL',
+        eventFilterType: 'ALL',
+      },
+      { showTestAds, favoriteIds: activeFavoriteIds }
+    );
+    return getSearchSuggestions(basePool, searchQuery, {
+      showTestAds,
+      activeCategory,
+      maxAds: 5,
+      maxCategories: 4,
+    });
+  }, [
+    ads,
+    searchQuery,
+    showTestAds,
+    activeCategory,
+    isVipCornerActive,
+    isFavoritesOnly,
+    verifiedEmployerOnly,
+    globalTransaction,
+    globalProvince,
+    globalCity,
+    priceMin,
+    priceMax,
+    activeFavoriteIds,
+    personalizationTick,
+  ]);
 
   // Suggestions « Voir plutôt » (annonces boostées et comptes VIP à égalité) si 0 résultat
   const zeroResultsSuggestions = useMemo(
@@ -1237,6 +1330,50 @@ function PublicApp({
     verifiedEmployerOnly,
     personalizationTick,
     showTestAds,
+  ]);
+
+  // Réinitialiser la pagination dès qu'un filtre ou une recherche change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [
+    activeCategory,
+    isVipCornerActive,
+    avisFilterCategory,
+    autresEmploisFilterSub,
+    eventFilterType,
+    searchQuery,
+    globalTransaction,
+    globalProvince,
+    globalCity,
+    priceMin,
+    priceMax,
+    immoTransaction,
+    immoProvince,
+    immoCity,
+    immoNeighborhood,
+    immoPropertyType,
+    vehicleSubcategory,
+    vehicleBrand,
+    vehicleModel,
+    vehicleTransaction,
+    vehicleProvince,
+    vehicleCity,
+    bricCategory,
+    extraProvince,
+    extraCity,
+    tutoringKind,
+    tutoringSubject,
+    tutoringLevel,
+    tutoringProvince,
+    tutoringCity,
+    necroMinistry,
+    emploiJobKind,
+    emploiJobType,
+    emploiProvince,
+    emploiCity,
+    isFavoritesOnly,
+    verifiedEmployerOnly,
+    viewMode,
   ]);
 
   // Active Filter Chips computation for Search row and Filter Sheet (Section 5.5)
@@ -3287,45 +3424,131 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   ))}
                 </div>
               )
-            ) : filteredAds.length > 0 ? (
-              viewMode === 'compact' ? (
-                <div
-                  key={`catalog-results-compact-${activeCategory}-${searchQuery.trim()}-${isVipCornerActive ? 'vip' : 'all'}-${isFavoritesOnly ? 'fav' : 'pub'}-${filteredAds.length}-${filteredAds.slice(0, 5).map((a) => a.id).join(',')}`}
-                  className="space-y-3 max-w-3xl mx-auto"
-                >
-                  {filteredAds.map((ad) => (
-                    <AdCardCompact
-                      key={ad.id}
-                      ad={ad}
-                      isFavorite={activeFavoriteIds.includes(ad.id)}
-                      onToggleFavorite={handleToggleFavorite}
-                      onSelectAd={(selected) => handleSelectAdDetail(selected)}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <div
-                  key={`catalog-results-grid-${activeCategory}-${searchQuery.trim()}-${isVipCornerActive ? 'vip' : 'all'}-${isFavoritesOnly ? 'fav' : 'pub'}-${filteredAds.length}-${filteredAds.slice(0, 5).map((a) => a.id).join(',')}`}
-                  className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6"
-                >
-                  {filteredAds.map((ad) => {
-                    const isOwner = isAdOwner(ad, currentUser);
-                    return (
-                      <AdCard
-                        key={ad.id}
-                        ad={ad}
-                        isOwner={isOwner}
-                        isFavorite={activeFavoriteIds.includes(ad.id)}
-                        onToggleFavorite={handleToggleFavorite}
-                        onSelectAd={(selected) => handleSelectAdDetail(selected)}
-                        onOpenExtendModal={isOwner ? () => handleTriggerExtend(ad) : undefined}
-                        onEditAd={isOwner ? () => handleTriggerEdit(ad) : undefined}
-                      />
-                    );
-                  })}
-                </div>
-              )
-            ) : isFavoritesOnly && visibleFavoriteIds.length === 0 ? (
+            ) : filteredAds.length > 0 ? (() => {
+              const totalPages = Math.max(1, Math.ceil(filteredAds.length / ADS_PER_PAGE));
+              const safePage = Math.min(Math.max(1, currentPage), totalPages);
+              const pageStart = (safePage - 1) * ADS_PER_PAGE;
+              const pageAds = filteredAds.slice(pageStart, pageStart + ADS_PER_PAGE);
+
+              const goToPage = (nextPage: number) => {
+                const clamped = Math.min(Math.max(1, nextPage), totalPages);
+                if (clamped === safePage) return;
+                setCurrentPage(clamped);
+                searchResultsHeaderRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              };
+
+              const getVisiblePageItems = (): Array<number | 'ellipsis'> => {
+                if (totalPages <= 10) {
+                  return Array.from({ length: totalPages }, (_, i) => i + 1);
+                }
+                const items: Array<number | 'ellipsis'> = [1];
+                const windowStart = Math.max(2, safePage - 2);
+                const windowEnd = Math.min(totalPages - 1, safePage + 2);
+                if (windowStart > 2) items.push('ellipsis');
+                for (let p = windowStart; p <= windowEnd; p++) items.push(p);
+                if (windowEnd < totalPages - 1) items.push('ellipsis');
+                items.push(totalPages);
+                return items;
+              };
+
+              return (
+                <>
+                  {viewMode === 'compact' ? (
+                    <div className="space-y-3 max-w-3xl mx-auto">
+                      {pageAds.map((ad, idx) => (
+                        <AdCardCompact
+                          key={ad.id}
+                          ad={ad}
+                          isPriority={idx < 4}
+                          isFavorite={activeFavoriteIds.includes(ad.id)}
+                          onToggleFavorite={handleToggleFavorite}
+                          onSelectAd={(selected) => handleSelectAdDetail(selected)}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+                      {pageAds.map((ad, idx) => {
+                        const isOwner = isAdOwner(ad, currentUser);
+                        return (
+                          <AdCard
+                            key={ad.id}
+                            ad={ad}
+                            isPriority={idx < 4}
+                            isOwner={isOwner}
+                            isFavorite={activeFavoriteIds.includes(ad.id)}
+                            onToggleFavorite={handleToggleFavorite}
+                            onSelectAd={(selected) => handleSelectAdDetail(selected)}
+                            onOpenExtendModal={isOwner ? () => handleTriggerExtend(ad) : undefined}
+                            onEditAd={isOwner ? () => handleTriggerEdit(ad) : undefined}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {totalPages > 1 && (
+                    <nav
+                      aria-label="Pagination du catalogue"
+                      className="flex items-center justify-center gap-1 sm:gap-2 pt-8 pb-2 flex-wrap"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => goToPage(safePage - 1)}
+                        disabled={safePage <= 1}
+                        aria-label="Page précédente"
+                        className="w-11 h-11 rounded-full border border-slate-200 bg-white flex items-center justify-center transition-colors mr-1 sm:mr-3 cursor-pointer text-slate-600 hover:border-slate-400 hover:text-slate-900 disabled:text-slate-300 disabled:border-slate-100 disabled:cursor-not-allowed"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                      </button>
+
+                      {getVisiblePageItems().map((item, idx) =>
+                        item === 'ellipsis' ? (
+                          <span
+                            key={`ellipsis-${idx}`}
+                            className="px-1.5 text-sm text-slate-400 select-none"
+                            aria-hidden="true"
+                          >
+                            …
+                          </span>
+                        ) : (
+                          <button
+                            key={item}
+                            type="button"
+                            onClick={() => goToPage(item)}
+                            aria-label={`Page ${item}`}
+                            aria-current={item === safePage ? 'page' : undefined}
+                            className={`min-w-[36px] sm:min-w-[40px] min-h-[44px] px-2 flex flex-col items-center justify-center text-sm transition-colors cursor-pointer ${
+                              item === safePage
+                                ? 'text-slate-900 font-bold'
+                                : 'text-slate-500 font-medium hover:text-slate-900'
+                            }`}
+                          >
+                            <span
+                              className={`pb-1 px-0.5 leading-none border-b-2 transition-colors ${
+                                item === safePage ? 'border-slate-900' : 'border-transparent'
+                              }`}
+                            >
+                              {item}
+                            </span>
+                          </button>
+                        )
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => goToPage(safePage + 1)}
+                        disabled={safePage >= totalPages}
+                        aria-label="Page suivante"
+                        className="w-11 h-11 rounded-full border border-slate-200 bg-white flex items-center justify-center transition-colors ml-1 sm:ml-3 cursor-pointer text-slate-600 hover:border-slate-400 hover:text-slate-900 disabled:text-slate-300 disabled:border-slate-100 disabled:cursor-not-allowed"
+                      >
+                        <ArrowRight className="w-4 h-4" />
+                      </button>
+                    </nav>
+                  )}
+                </>
+              );
+            })() : isFavoritesOnly && visibleFavoriteIds.length === 0 ? (
               <div
                 key="catalog-favorites-empty"
                 className="bg-white rounded-3xl p-10 text-center border border-slate-200 shadow-xs max-w-md mx-auto space-y-4"
@@ -3595,6 +3818,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 <span className="inline-flex items-center gap-1.5 bg-sky-500/15 border border-sky-400/30 text-sky-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
                   ✓ Moov Money
                 </span>
+                <span className="inline-flex items-center gap-1.5 bg-amber-500/15 border border-amber-400/30 text-amber-200 px-2.5 py-1 rounded-lg text-[11px] font-bold">
+                  ✓ Visa / Mastercard
+                </span>
               </div>
               <p className="text-[11px] text-emerald-200/80 leading-relaxed">
                 Consultation 100% gratuite • Vente & Location • Modération active des publications.
@@ -3604,11 +3830,11 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
 
           <div className="pt-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-emerald-300/75">
             <span>© {new Date().getFullYear()} BIZBOOSTER Gabon — Solution anti-perte de temps</span>
-            <span>Paiements mobiles sécurisés • Gabon</span>
+            <span>Paiements mobiles &amp; cartes sécurisés • Gabon</span>
           </div>
         </div>
-        {/* Spacer guarantee: BottomTabBar on mobile/tablet will never cover footer content */}
-        <div className="h-12 lg:hidden" aria-hidden="true" />
+        {/* Spacer guarantee: BottomTabBar (+ raised publish button + safe area) will never cover footer content */}
+        <div className="h-24 pb-[env(safe-area-inset-bottom)] lg:hidden" aria-hidden="true" />
       </footer>
 
       {/* MODALS */}
@@ -3992,9 +4218,26 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
           if (currentUser?.id) {
             updateDoc(doc(db, 'users', currentUser.id), {
               preferences: { ...prefs, skipped: false },
-            }).catch((err) => console.warn('Could not save preferences to Firestore:', err));
+            })
+              .then(() => {
+                showToast("Vos préférences d'annonces ont été enregistrées !", 'success');
+              })
+              .catch((err) => {
+                console.warn('Could not save preferences to Firestore:', err);
+                showToast(
+                  "Impossible d'enregistrer vos préférences sur le serveur. Elles restent actives localement.",
+                  'error'
+                );
+              });
+          } else {
+            try {
+              window.localStorage.setItem(
+                GUEST_PREFS_STATE_KEY,
+                JSON.stringify({ status: 'saved', savedAtMs: Date.now() })
+              );
+            } catch {}
+            showToast("Vos préférences d'annonces ont été enregistrées !", 'success');
           }
-          showToast("Vos préférences d'annonces ont été enregistrées !", 'success');
         }}
         onSkipPreferences={() => {
           setGuestPreferencesHandled(true);
@@ -4006,6 +4249,13 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 skipped: true,
               },
             }).catch(() => {});
+          } else {
+            try {
+              window.localStorage.setItem(
+                GUEST_PREFS_STATE_KEY,
+                JSON.stringify({ status: 'skipped', skippedAtMs: Date.now() })
+              );
+            } catch {}
           }
         }}
       />
@@ -4036,7 +4286,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       {frontendTab === 'catalog' && showScrollTop && (
         <button
           onClick={scrollToTopInstant}
-          className="fixed bottom-20 lg:bottom-8 right-5 z-30 bg-emerald-700 hover:bg-emerald-800 text-white p-3.5 rounded-full shadow-2xl border-2 border-emerald-400/50 hover:scale-110 active:scale-95 transition-all cursor-pointer flex items-center justify-center group"
+          className="fixed bottom-[calc(5.5rem+env(safe-area-inset-bottom))] lg:bottom-8 right-5 z-30 bg-emerald-700 hover:bg-emerald-800 text-white p-3.5 rounded-full shadow-2xl border-2 border-emerald-400/50 hover:scale-110 active:scale-95 transition-all cursor-pointer flex items-center justify-center group"
           title="Retour immédiat en haut de page"
           aria-label="Retour immédiat en haut du catalogue"
           id="scroll-to-top-button"
@@ -4102,7 +4352,7 @@ export default function App() {
   // Configuration publique temps réel (settings/public_config) :
   // - showTestAds : défaut OFF (false)
   // - comingSoon  : défaut ON (true) sur les domaines personnalisés (ex: bizboosterstore.com) ;
-  //                 bizbooster-gabon.web.app et localhost restent toujours accessibles pour les tests.
+  //                 bizbooster-gabon-e08ff.web.app et localhost restent toujours accessibles pour les tests.
   const [showTestAds, setShowTestAds] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('bizbooster_show_test_ads');
@@ -4255,7 +4505,7 @@ export default function App() {
     );
   }
 
-  if (typeof window !== 'undefined' && window.location.pathname === '/__ui') {
+  if (import.meta.env.DEV && typeof window !== 'undefined' && window.location.pathname === '/__ui') {
     return (
       <React.Suspense
         fallback={

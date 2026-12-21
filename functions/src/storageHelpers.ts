@@ -1,6 +1,6 @@
 import { getStorage } from "firebase-admin/storage";
 
-const DEFAULT_ALLOWED_FOLDERS = ["ads", "cvs", "videos", "kyc", "business_verifications"];
+const DEFAULT_ALLOWED_FOLDERS = ["ads", "cvs", "videos", "kyc", "business_verifications", "company_logos"];
 
 /**
  * Retourne la liste blanche des buckets Storage du projet.

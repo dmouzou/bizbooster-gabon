@@ -11,6 +11,7 @@ import {
   isBuildingSectorJobAd,
 } from '../utils/formatters';
 import { getAdCoverImage, getAdIllustrationBackground } from '../utils/adIllustrations';
+import { getAdContactPhones } from '../utils/privateDocs';
 import { isTestAd } from '../utils/ads';
 import { isAdBoostFeatured, recordAdInteraction } from '../utils/personalization';
 import { ResponsiveImage } from './ui/ResponsiveImage';
@@ -22,6 +23,7 @@ export interface AdCardCompactProps {
   onSelectAd: (ad: Ad) => void;
   isFavorite?: boolean;
   onToggleFavorite?: (adId: string) => void;
+  isPriority?: boolean;
 }
 
 export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
@@ -29,6 +31,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
   onSelectAd,
   isFavorite = false,
   onToggleFavorite,
+  isPriority = false,
 }) => {
   const isBoosted = isAdBoostFeatured(ad);
   const isVerified = Boolean(ad.isOwnerVerified || ad.isOwnerVip);
@@ -37,6 +40,10 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
   const isBuildingJob = isBuildingSectorJobAd(ad);
   const isEvenement = ad.mainCategory === 'EVENEMENTS';
 
+  const isDemoAd = isTestAd(ad);
+  const primaryPhone = isDemoAd ? '' : getAdContactPhones(ad)[0] || '';
+  const hasPhotos = Boolean(ad.images?.length);
+
   const handleClick = () => {
     recordAdInteraction(ad);
     onSelectAd(ad);
@@ -44,8 +51,9 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
 
   const handleWhatsApp = (e: React.MouseEvent) => {
     e.stopPropagation();
+    if (!primaryPhone) return;
     trackAdContactClick(ad.id, 'WHATSAPP');
-    const url = getWhatsAppUrl(ad.contactPhone || '', ad.title || 'Annonce');
+    const url = getWhatsAppUrl(primaryPhone, ad.title || 'Annonce');
     if (url) {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
@@ -67,10 +75,17 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
   const unitText = formatPriceUnit(ad.priceUnit, isJobAd(ad));
 
   return (
-    <div
+    <article
       onClick={handleClick}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          handleClick();
+        }
+      }}
+      tabIndex={0}
       id={`ad-compact-${ad.id}`}
-      className={`group cursor-pointer bg-white rounded-2xl border transition-all duration-200 overflow-hidden flex items-stretch p-3 gap-3.5 hover:shadow-md active:scale-[0.99] select-none ${
+      className={`group cursor-pointer bg-white rounded-2xl border transition-all duration-200 overflow-hidden flex items-stretch p-3 gap-3.5 hover:shadow-md active:scale-[0.99] select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
         isBoosted
           ? 'border-amber-400 ring-1 ring-amber-400/30'
           : 'border-slate-200/90 hover:border-emerald-300'
@@ -89,28 +104,32 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
           ) : null;
         })()}
         <ResponsiveImage
-          thumbUrl={ad.images?.length ? ad.thumbUrl : undefined}
-          mediumUrl={ad.images?.length ? ad.mediumUrl : undefined}
+          thumbUrl={hasPhotos ? ad.thumbUrl : undefined}
+          mediumUrl={hasPhotos ? ad.mediumUrl : undefined}
           src={getAdCoverImage(ad)}
-          dominantColor={ad.images?.length ? ad.dominantColor || '#E2E8F0' : getAdIllustrationBackground(ad)}
+          dominantColor={hasPhotos ? ad.dominantColor || '#E2E8F0' : getAdIllustrationBackground(ad)}
           alt={ad.title || 'Annonce'}
           aspectRatio="1/1"
-          className="w-full h-full object-cover"
+          objectFit={hasPhotos ? 'cover' : 'contain'}
+          isPriority={isPriority}
+          className="w-full h-full"
         />
         {onToggleFavorite && (
           <button
             type="button"
             onClick={handleFavoriteClick}
             aria-label={isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
-            className={`absolute left-1.5 w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950 text-white flex items-center justify-center transition-transform active:scale-90 ${
-              getTierBadgeConfig(ad) ? 'bottom-1.5' : 'top-1.5'
+            className={`absolute left-0 w-11 h-11 flex items-center justify-center transition-transform active:scale-90 cursor-pointer ${
+              getTierBadgeConfig(ad) ? 'bottom-0' : 'top-0'
             }`}
           >
-            <Heart
-              className={`w-3.5 h-3.5 ${
-                isFavorite ? 'fill-rose-500 text-rose-500' : 'text-white'
-              }`}
-            />
+            <span className="w-7 h-7 rounded-full bg-slate-950/60 hover:bg-slate-950 text-white flex items-center justify-center">
+              <Heart
+                className={`w-3.5 h-3.5 ${
+                  isFavorite ? 'fill-rose-500 text-rose-500' : 'text-white'
+                }`}
+              />
+            </span>
           </button>
         )}
       </div>
@@ -173,7 +192,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
           </div>
 
           {/* 44x44 px WhatsApp Icon Button */}
-          {!isTestAd(ad) && ad.contactPhone && ad.hasWhatsapp !== false && (
+          {!isDemoAd && primaryPhone && ad.hasWhatsapp !== false && (
             <IconButton
               aria-label="Contacter sur WhatsApp"
               variant="ghost"
@@ -185,7 +204,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </article>
   );
 };
 
@@ -205,6 +224,7 @@ export const AdCardCompact = React.memo(
     prev.ad.price === next.ad.price &&
     prev.ad.title === next.ad.title &&
     prev.ad.updatedAt === next.ad.updatedAt &&
-    prev.isFavorite === next.isFavorite
+    prev.isFavorite === next.isFavorite &&
+    prev.isPriority === next.isPriority
 );
 

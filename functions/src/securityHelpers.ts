@@ -131,8 +131,23 @@ export async function verifyDynamicAppCheckIfEnabled(
   }
 }
 
+function isPrivateOrLocalIp(ip: string): boolean {
+  const clean = ip.trim().toLowerCase();
+  return (
+    clean.startsWith("10.") ||
+    clean.startsWith("127.") ||
+    clean.startsWith("192.168.") ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(clean) ||
+    clean === "::1" ||
+    clean.startsWith("fc") ||
+    clean.startsWith("fd") ||
+    clean.startsWith("fe80:")
+  );
+}
+
 /**
  * Extrait l'adresse IP client probable depuis les en-têtes Cloud Run / Cloud Functions.
+ * Privilégie la dernière IP publique ajoutée par le proxy (évite l'usurpation du 1er hop x-forwarded-for).
  */
 export function extractClientIp(rawRequest?: {
   ip?: string;
@@ -140,12 +155,27 @@ export function extractClientIp(rawRequest?: {
 }): string {
   if (!rawRequest) return "unknown";
   const forwarded = rawRequest.headers?.["x-forwarded-for"];
-  const firstHop = Array.isArray(forwarded)
-    ? forwarded[0]
+  const rawList = Array.isArray(forwarded)
+    ? forwarded.join(",")
     : typeof forwarded === "string"
-      ? forwarded.split(",")[0]
+      ? forwarded
       : "";
-  const candidate = (firstHop || rawRequest.ip || "").trim();
+  const hops = rawList
+    .split(",")
+    .map((h) => h.trim())
+    .filter(Boolean);
+
+  if (hops.length > 0) {
+    // Parcourir de droite à gauche pour ignorer les proxies internes et le 1er hop spoofable
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (!isPrivateOrLocalIp(hops[i])) {
+        return hops[i];
+      }
+    }
+    return hops[0];
+  }
+
+  const candidate = (rawRequest.ip || "").trim();
   return candidate || "unknown";
 }
 

@@ -25,20 +25,16 @@ export function getFrontendUrl(): string {
     return `${protocol}//${hostname}:3000/`;
   }
 
-  // 4. Firebase Hosting multi-target
-  // Admin hosting: bizbooster-admin.web.app -> Frontend: bizbooster-gabon.web.app
-  if (hostname.includes('bizbooster-admin.web.app')) {
-    return 'https://bizbooster-gabon.web.app/';
-  }
-  if (hostname.includes('bizbooster-admin.firebaseapp.com')) {
-    return 'https://bizbooster-gabon.firebaseapp.com/';
+  // 4. Firebase Hosting multi-target -> canonical custom domain
+  if (hostname.includes('bizbooster-admin.web.app') || hostname.includes('bizbooster-admin.firebaseapp.com')) {
+    return 'https://bizboosterstore.com/';
   }
 
-  // 5. Custom domain (e.g. admin.bizbooster.ga -> bizbooster.ga)
+  // 5. Custom domain (e.g. admin.bizboosterstore.com -> bizboosterstore.com)
   if (hostname.startsWith('admin.')) {
     return `${protocol}//${hostname.replace(/^admin\./, '')}/`;
   }
 
   // 6. Default fallback
-  return 'https://bizbooster-gabon.web.app/';
+  return 'https://bizboosterstore.com/';
 }

@@ -564,7 +564,7 @@ async function enforceRateLimitAndBlocklist(
         dailyCount: dailyCount + 1,
         channel: "sms",
         country,
-        expireAt: new Date(now + 24 * 3600 * 1000).toISOString(),
+        expireAt: new Date(now + 24 * 3600 * 1000),
       },
       {merge: true}
     );
@@ -1133,7 +1133,7 @@ export const sendInfobipOtp = onCall(
       attempts: 0,
       resendCount: 0,
       lastSentAt: now,
-      expireAt: new Date(now + 24 * 3600 * 1000).toISOString(),
+      expireAt: new Date(now + 24 * 3600 * 1000),
     });
 
     await incrementScalabilitySmsCounter(db);
@@ -1494,8 +1494,19 @@ export const verifyInfobipOtp = onCall(
             email: syntheticEmail,
             phoneNumber: e164,
           });
-        } catch (createErr) {
-          console.warn("Création user Auth côté serveur:", createErr);
+        } catch (createErr: unknown) {
+          const code = String((createErr as {code?: string})?.code || "");
+          if (code === "auth/email-already-exists" || code === "auth/phone-number-already-exists") {
+            throw new HttpsError(
+              "already-exists",
+              "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
+            );
+          }
+          console.error("Échec critique création user Auth côté serveur:", createErr);
+          throw new HttpsError(
+            "internal",
+            "Impossible de finaliser la création du compte pour le moment. Veuillez réessayer."
+          );
         }
       }
 

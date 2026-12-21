@@ -23,15 +23,16 @@ describe('Page Bientôt en ligne & contrôle Super Admin', () => {
     expect(html).not.toContain('Accès public temporairement fermé');
   });
 
-  it('autorise toujours bizbooster-gabon.web.app et localhost pour les tests, et bloque les domaines personnalisés', () => {
-    expect(isTestingBypassHost('bizbooster-gabon.web.app')).toBe(true);
-    expect(isTestingBypassHost('BIZBOOSTER-GABON.WEB.APP')).toBe(true);
+  it('autorise toujours bizbooster-gabon-e08ff.web.app et localhost pour les tests, et bloque les domaines personnalisés', () => {
+    expect(isTestingBypassHost('bizbooster-gabon-e08ff.web.app')).toBe(true);
+    expect(isTestingBypassHost('BIZBOOSTER-GABON-E08FF.WEB.APP')).toBe(true);
+    expect(isTestingBypassHost('bizbooster-gabon.web.app')).toBe(false);
     expect(isTestingBypassHost('localhost')).toBe(true);
     expect(isTestingBypassHost('127.0.0.1')).toBe(true);
     expect(isTestingBypassHost('bizboosterstore.com')).toBe(false);
     expect(isTestingBypassHost('www.bizboosterstore.com')).toBe(false);
 
-    expect(shouldShowComingSoonPage(true, 'bizbooster-gabon.web.app')).toBe(false);
+    expect(shouldShowComingSoonPage(true, 'bizbooster-gabon-e08ff.web.app')).toBe(false);
     expect(shouldShowComingSoonPage(true, 'localhost')).toBe(false);
     expect(shouldShowComingSoonPage(true, 'bizboosterstore.com')).toBe(true);
     expect(shouldShowComingSoonPage(true, 'www.bizboosterstore.com')).toBe(true);

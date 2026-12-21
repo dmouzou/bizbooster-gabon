@@ -278,7 +278,14 @@ export const AdDetailModal: React.FC<AdDetailModalProps> = ({
             >
               {/* Photo intégrale non rognée (object-contain) */}
               <img
-                src={activeImageIndex === 0 && ad.images?.length && ad.mediumUrl ? ad.mediumUrl : currentImage}
+                src={
+                  activeImageIndex === 0 &&
+                  ad.images?.length &&
+                  ad.mediumUrl &&
+                  isTrustedMediaUrl(ad.mediumUrl, isDemoAd)
+                    ? ad.mediumUrl
+                    : currentImage
+                }
                 alt={`${ad.title || 'Annonce'} - Photo ${activeImageIndex + 1}`}
                 className="relative z-10 w-full h-full object-contain drop-shadow-md select-none transition-transform duration-300 group-hover/gallery:scale-[1.01]"
                 referrerPolicy="no-referrer"

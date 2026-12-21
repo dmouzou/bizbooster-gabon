@@ -45,7 +45,13 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
-          globIgnores: ['**/firebase-messaging-sw.js'],
+          globIgnores: [
+            '**/firebase-messaging-sw.js',
+            '**/AdminApp-*.js',
+            '**/vendor-charts-*.js',
+            '**/UiKitchenSink-*.js',
+            '**/illustrations/**',
+          ],
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/firebase-messaging-sw\.js/],
           runtimeCaching: [
@@ -56,6 +62,20 @@ export default defineConfig(() => {
                 cacheName: 'firebase-storage-images',
                 expiration: {
                   maxEntries: 100,
+                  maxAgeSeconds: 30 * 24 * 60 * 60,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /\/illustrations\/.*$/,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'bizbooster-illustrations',
+                expiration: {
+                  maxEntries: 80,
                   maxAgeSeconds: 30 * 24 * 60 * 60,
                 },
                 cacheableResponse: {

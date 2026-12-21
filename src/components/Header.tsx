@@ -57,7 +57,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="flex items-center gap-3 sm:gap-4 text-emerald-200 text-xs">
             <span className="hidden md:flex items-center gap-1 text-[11px]">
               <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
-              Paiements sécurisés Airtel Money & Moov Money
+              Paiements sécurisés Airtel Money, Moov Money &amp; Visa / Mastercard
             </span>
             <span className="text-emerald-400 font-bold text-[11px]">
               Consultation 100% Gratuite
@@ -70,7 +70,8 @@ export const Header: React.FC<HeaderProps> = ({
       <div className="max-w-7xl mx-auto px-2.5 sm:px-6 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3">
         {/* Logo and Brand */}
         <div className="flex items-center justify-between w-full md:w-auto min-w-0">
-          <div
+          <button
+            type="button"
             onClick={() => {
               setCurrentTab('catalog');
               try {
@@ -81,19 +82,19 @@ export const Header: React.FC<HeaderProps> = ({
               document.documentElement.scrollTop = 0;
               document.body.scrollTop = 0;
             }}
-            className="cursor-pointer group shrink-0 min-w-0"
+            className="cursor-pointer group shrink-0 min-w-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-lg"
             id="brand-logo"
             title="BIZBOOSTER Gabon - Accueil"
           >
             <BizboosterLogo variant="horizontal" iconSize={36} />
-          </div>
+          </button>
 
           {/* Mobile Actions: Phone login & Publish */}
           <div className="flex items-center gap-1.5 sm:gap-2 md:hidden shrink-0 ml-1">
             {currentUser && isUserAdmin(currentUser) && (
               <button
                 onClick={onSwitchToAdmin}
-                className="p-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-500 hover:to-amber-600 text-slate-950 border border-amber-300 text-xs font-black flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer"
+                className="min-h-[44px] min-w-[44px] justify-center px-2 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-500 hover:to-amber-600 text-slate-950 border border-amber-300 text-xs font-black flex items-center gap-1 shadow-2xs shrink-0 cursor-pointer"
                 title="Accéder au Cockpit Administrateur"
                 id="mobile-header-admin-btn"
               >
@@ -113,17 +114,17 @@ export const Header: React.FC<HeaderProps> = ({
             {currentUser ? (
               <button
                 onClick={() => setCurrentTab('user-dashboard')}
-                className="p-1 sm:p-2 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold flex items-center gap-1 sm:gap-1.5 shadow-2xs shrink-0"
+                className="min-h-[44px] min-w-[44px] justify-center px-2 sm:px-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold flex items-center gap-1 sm:gap-1.5 shadow-2xs shrink-0"
               >
-                <div className="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center text-[10px] sm:text-[11px] font-black shrink-0">
+                <div className="w-6 h-6 rounded-lg bg-emerald-600 text-white flex items-center justify-center text-[11px] font-black shrink-0">
                   {(currentUser.name || 'U').charAt(0).toUpperCase()}
                 </div>
-                <span className="max-w-[60px] sm:max-w-[75px] truncate font-bold text-[11px] sm:text-xs">{(currentUser.name || 'Mon Espace').split(' ')[0]}</span>
+                <span className="max-w-[56px] sm:max-w-[75px] truncate font-bold text-[11px] sm:text-xs">{(currentUser.name || 'Mon Espace').split(' ')[0]}</span>
               </button>
             ) : (
               <button
                 onClick={onOpenPhoneAuth}
-                className="py-1.5 px-2 sm:px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-200 shadow-2xs transition-colors shrink-0 whitespace-nowrap"
+                className="min-h-[44px] px-2.5 sm:px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-200 shadow-2xs transition-colors shrink-0 whitespace-nowrap"
               >
                 Connexion
               </button>
@@ -131,7 +132,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             <button
               onClick={onOpenPublishModal}
-              className="flex items-center gap-1 bg-emerald-600 active:bg-emerald-700 hover:bg-emerald-500 text-white text-xs font-bold py-1.5 px-2.5 sm:px-3 rounded-xl shadow-xs transition-all shrink-0 whitespace-nowrap"
+              className="min-h-[44px] flex items-center gap-1 bg-emerald-600 active:bg-emerald-700 hover:bg-emerald-500 text-white text-xs font-bold px-2.5 sm:px-3 rounded-xl shadow-xs transition-all shrink-0 whitespace-nowrap"
             >
               <PlusCircle className="w-3.5 h-3.5 shrink-0" />
               <span>Publier</span>

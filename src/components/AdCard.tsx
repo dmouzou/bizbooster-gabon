@@ -41,6 +41,7 @@ export interface AdCardProps {
   isOwner?: boolean;
   isFavorite?: boolean;
   onToggleFavorite?: (adId: string) => void;
+  isPriority?: boolean;
 }
 
 const AdCardComponent: React.FC<AdCardProps> = ({
@@ -48,6 +49,7 @@ const AdCardComponent: React.FC<AdCardProps> = ({
   onSelectAd,
   isFavorite = false,
   onToggleFavorite,
+  isPriority = false,
 }) => {
   const isBoosted = isAdBoostFeatured(ad);
   const isVerified = Boolean(ad.isOwnerVerified || ad.isOwnerVip);
@@ -165,7 +167,9 @@ const AdCardComponent: React.FC<AdCardProps> = ({
           dominantColor={hasPhotos ? ad.dominantColor || '#DCE3EA' : getAdIllustrationBackground(ad)}
           alt={ad.title || 'Annonce'}
           aspectRatio="16/10"
-          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+          objectFit={hasPhotos ? 'cover' : 'contain'}
+          isPriority={isPriority}
+          className="w-full h-full transition-transform duration-300 group-hover:scale-[1.02]"
         />
 
         {/* Overlay: Transaction Badge (shifts to bottom-left when a tier ribbon occupies top-left) */}
@@ -404,5 +408,6 @@ export const AdCard = React.memo(
     prev.ad.price === next.ad.price &&
     prev.ad.title === next.ad.title &&
     prev.ad.updatedAt === next.ad.updatedAt &&
-    prev.isFavorite === next.isFavorite
+    prev.isFavorite === next.isFavorite &&
+    prev.isPriority === next.isPriority
 );

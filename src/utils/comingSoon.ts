@@ -4,7 +4,7 @@
 export function isTestingBypassHost(hostname: string): boolean {
   const normalized = (hostname || '').trim().toLowerCase();
   return (
-    normalized === 'bizbooster-gabon.web.app' ||
+    normalized === 'bizbooster-gabon-e08ff.web.app' ||
     normalized === 'localhost' ||
     normalized === '127.0.0.1' ||
     normalized === '0.0.0.0'

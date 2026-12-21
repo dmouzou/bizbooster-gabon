@@ -27,6 +27,7 @@ import {
   QuoteLine,
 } from '../services/payment';
 import { GABON_MOBILE_PREFIXES, detectOperator, normalizeGabonPhone } from '../utils/phone';
+import { sanitizeHttpsUrl } from '../utils/privateDocs';
 
 interface MobilePaymentSimulatorProps {
   amount?: number;
@@ -367,12 +368,17 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
         startCountdownFromExpiresAt(initResult.expiresAt);
       }
 
-      if (initResult.checkoutUrl) {
-        setCheckoutUrl(initResult.checkoutUrl);
+      let popupBlocked = false;
+      const safeCheckoutUrl = initResult.checkoutUrl
+        ? sanitizeHttpsUrl(initResult.checkoutUrl)
+        : null;
+      if (safeCheckoutUrl) {
+        setCheckoutUrl(safeCheckoutUrl);
         try {
-          window.open(initResult.checkoutUrl, '_blank', 'noopener,noreferrer');
+          const opened = window.open(safeCheckoutUrl, '_blank', 'noopener,noreferrer');
+          if (!opened) popupBlocked = true;
         } catch {
-          // Si le bloqueur de popup empêche l'ouverture automatique, le bouton dédié dans WAITING reste cliquable.
+          popupBlocked = true;
         }
       }
 
@@ -380,7 +386,9 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
       setStep('WAITING');
       setStatusMessage(
         operator === 'VISA_MASTERCARD'
-          ? 'Page de paiement Visa / Mastercard générée. Finalisez le règlement dans l’onglet sécurisé.'
+          ? popupBlocked
+            ? "Votre navigateur a bloqué l'ouverture automatique. Appuyez sur « Ouvrir la page de paiement carte » ci-dessous."
+            : 'Page de paiement Visa / Mastercard générée. Finalisez le règlement dans l’onglet sécurisé.'
           : `Demande USSD Push transmise sur votre mobile ${operatorLabel}.`
       );
 
@@ -827,12 +835,12 @@ export const MobilePaymentSimulator: React.FC<MobilePaymentSimulatorProps> = ({
             </p>
           </div>
 
-          {operator === 'VISA_MASTERCARD' && checkoutUrl && (
+          {operator === 'VISA_MASTERCARD' && checkoutUrl && sanitizeHttpsUrl(checkoutUrl) && (
             <a
-              href={checkoutUrl}
+              href={sanitizeHttpsUrl(checkoutUrl)!}
               target="_blank"
               rel="noopener noreferrer"
-              className="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black py-3 px-4 rounded-xl shadow-lg transition-all flex items-center justify-center gap-2"
+              className="w-full min-h-[48px] bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black py-3 px-4 rounded-xl shadow-lg transition-all flex items-center justify-center gap-2"
             >
               <ExternalLink className="w-4 h-4" />
               <span>Ouvrir la page de paiement carte</span>

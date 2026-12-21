@@ -5834,7 +5834,7 @@ export const logUserPasswordChanged = onCall({cors: ALLOWED_CORS_ORIGINS}, async
   }
   const authTime = Number(request.auth.token?.auth_time || 0);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (authTime > 0 && nowSec - authTime > 600) {
+  if (!authTime || nowSec - authTime > 600) {
     throw new HttpsError("failed-precondition", "Session de ré-authentification expirée.");
   }
   const db = getFirestore();
@@ -5869,7 +5869,7 @@ export const saveSecurityAdminConfig = onCall({cors: ALLOWED_CORS_ORIGINS}, asyn
   const uid = await assertSuperAdmin(request);
   const authTime = Number(request.auth?.token?.auth_time || 0);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (authTime > 0 && nowSec - authTime > 600) {
+  if (!authTime || nowSec - authTime > 600) {
     throw new HttpsError("failed-precondition", "reauth-required");
   }
 
@@ -5986,7 +5986,16 @@ export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
     adId?: unknown;
     paymentReference?: unknown;
   };
-  if (!adId || typeof adId !== "string" || !paymentReference || typeof paymentReference !== "string") {
+  if (
+    !adId ||
+    typeof adId !== "string" ||
+    adId.includes("/") ||
+    adId.length > 128 ||
+    !paymentReference ||
+    typeof paymentReference !== "string" ||
+    paymentReference.includes("/") ||
+    paymentReference.length > 128
+  ) {
     throw new HttpsError("invalid-argument", "Identifiant d'annonce et référence de paiement requis.");
   }
 
@@ -6009,35 +6018,48 @@ export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
     throw new HttpsError("failed-precondition", resolved.failureReason || "Paiement non vérifié.");
   }
 
-  const nowIso = new Date().toISOString();
-  const updates: Record<string, unknown> = {
-    status: "PENDING_REVIEW",
-    paymentReference,
-    paymentVerified: true,
-    durationDays: resolved.durationDays,
-    expiresAt: resolved.expiresAt,
-    paidAmount: resolved.paidAmount,
-    paymentMethod: resolved.paymentMethod,
-    transactionRef: resolved.transactionRef,
-    maxPhotos: resolved.maxPhotos || 3,
-    hasVideo: Boolean(resolved.withVideo),
-    moderationReason: FieldValue.delete(),
-    updatedAt: nowIso,
-  };
-  if (resolved.boostRequested) {
-    updates.boostRequested = true;
-  }
-  if (resolved.maxPhotos && Array.isArray(adData.images) && adData.images.length > resolved.maxPhotos) {
-    updates.images = adData.images.slice(0, resolved.maxPhotos);
-  }
-  if (!resolved.withVideo) {
-    if (adData.videoUrl) {
-      updates.videoUrl = FieldValue.delete();
+  await db.runTransaction(async (tx) => {
+    const freshSnap = await tx.get(adRef);
+    if (!freshSnap.exists) {
+      throw new HttpsError("not-found", "Annonce introuvable.");
     }
-    updates.hasVideo = false;
-  }
+    const freshData = freshSnap.data() || {};
+    if (freshData.userId !== request.auth!.uid) {
+      throw new HttpsError("permission-denied", "Vous n'êtes pas le propriétaire de cette annonce.");
+    }
+    if (freshData.status !== "PENDING_PAYMENT") {
+      throw new HttpsError("failed-precondition", "Seule une annonce en attente de paiement peut être régularisée.");
+    }
 
-  await adRef.update(updates);
+    const nowIso = new Date().toISOString();
+    const updates: Record<string, unknown> = {
+      status: "PENDING_REVIEW",
+      paymentReference,
+      paymentVerified: true,
+      durationDays: resolved.durationDays,
+      expiresAt: resolved.expiresAt,
+      paidAmount: resolved.paidAmount,
+      paymentMethod: resolved.paymentMethod,
+      transactionRef: resolved.transactionRef,
+      maxPhotos: resolved.maxPhotos || 3,
+      hasVideo: Boolean(resolved.withVideo),
+      moderationReason: FieldValue.delete(),
+      updatedAt: nowIso,
+    };
+    if (resolved.boostRequested) {
+      updates.boostRequested = true;
+    }
+    if (resolved.maxPhotos && Array.isArray(freshData.images) && freshData.images.length > resolved.maxPhotos) {
+      updates.images = freshData.images.slice(0, resolved.maxPhotos);
+    }
+    if (!resolved.withVideo) {
+      if (freshData.videoUrl) {
+        updates.videoUrl = FieldValue.delete();
+      }
+      updates.hasVideo = false;
+    }
+    tx.update(adRef, updates);
+  });
   return {success: true, adId, status: "PENDING_REVIEW"};
 });
 
@@ -6082,10 +6104,32 @@ export const logAuthActivity = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
     throw new HttpsError("unauthenticated", "Authentification requise.");
   }
   const {eventType} = (request.data || {}) as {eventType?: unknown};
-  const isAdminLogin = eventType === "ADMIN_LOGIN";
+  const wantsAdminLogin = eventType === "ADMIN_LOGIN";
   const db = getFirestore();
   const uid = request.auth.uid;
 
+  if (wantsAdminLogin) {
+    const isAdmin = await checkIsAdmin(uid, request.auth);
+    if (!isAdmin) {
+      throw new HttpsError("permission-denied", "Accès réservé aux administrateurs.");
+    }
+  }
+
+  // Limite anti-spam simple par utilisateur (max 1 entrée par 30s)
+  const rateRef = db.collection("sms_rate_limits").doc(`authlog_${uid}`);
+  const nowMs = Date.now();
+  const allowed = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(rateRef);
+    const lastAt = Number(snap.data()?.lastAt || 0);
+    if (nowMs - lastAt < 30_000) return false;
+    tx.set(rateRef, {lastAt: nowMs, expireAt: new Date(nowMs + 3600_000)}, {merge: true});
+    return true;
+  });
+  if (!allowed) {
+    return {success: true, throttled: true};
+  }
+
+  const isAdminLogin = wantsAdminLogin;
   await safeWriteActivityLog(db, {
     action: isAdminLogin ? "ADMIN_LOGIN" : "USER_LOGIN",
     category: "SECURITY",

@@ -178,10 +178,21 @@ type PersonalizationSyncCallback = (signals: {
   viewedAdIds: string[];
 }) => void;
 
+type PreferencesSyncCallback = (prefs: {
+  preferredCategories: string[];
+  preferredProvinces: string[];
+  configuredAt: string;
+}) => void;
+
 let onPersonalizationSync: PersonalizationSyncCallback | null = null;
+let onPreferencesSync: PreferencesSyncCallback | null = null;
 
 export function setPersonalizationSyncCallback(cb: PersonalizationSyncCallback | null): void {
   onPersonalizationSync = cb;
+}
+
+export function setPreferencesSyncCallback(cb: PreferencesSyncCallback | null): void {
+  onPreferencesSync = cb;
 }
 
 export function hydratePersonalizationFromUser(user?: {
@@ -291,7 +302,7 @@ export function hydratePersonalizationFromUser(user?: {
   memoryState.preferredProvinces = mergedPrefProvs;
 
   if (local) {
-    // Sauvegarder les signaux fusionnés côté serveur sans écraser les préférences existantes
+    // Sauvegarder les signaux fusionnés côté serveur
     if (mergedAny && onPersonalizationSync) {
       memoryState.lastLocalMutationAt = nowMs;
       onPersonalizationSync({
@@ -300,6 +311,17 @@ export function hydratePersonalizationFromUser(user?: {
         viewedAdIds: [...mergedViewed],
         updatedAtMs: nowMs,
       } as any);
+    }
+    // Fusionner et persister les préférences choisies en mode invité vers Firestore
+    const hasNewGuestPrefs =
+      mergedPrefCats.length > serverPrefCats.length ||
+      mergedPrefProvs.length > serverPrefProvs.length;
+    if (hasNewGuestPrefs && onPreferencesSync && (mergedPrefCats.length > 0 || mergedPrefProvs.length > 0)) {
+      onPreferencesSync({
+        preferredCategories: [...mergedPrefCats],
+        preferredProvinces: [...mergedPrefProvs],
+        configuredAt: new Date(nowMs).toISOString(),
+      });
     }
     writeLocalBrowsingPrefs();
   }
@@ -571,21 +593,24 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
   const scoreMap = new Map<string, number>();
   const relevanceMap = new Map<string, number>();
   const q = ctx.searchQuery ? normalizeSearchText(ctx.searchQuery) : '';
+  const organicCtx = q ? { ...ctx, searchQuery: '' } : ctx;
 
   for (const ad of ads) {
-    scoreMap.set(ad.id, computeOrganicScore(ad, ctx, favCatSet, favIdSet, viewedIdSet));
-    if (q) relevanceMap.set(ad.id, scoreAdSearchRelevance(ad, ctx.searchQuery!));
+    const rel = q ? scoreAdSearchRelevance(ad, ctx.searchQuery!) : 0;
+    if (q) relevanceMap.set(ad.id, rel);
+    scoreMap.set(ad.id, computeOrganicScore(ad, organicCtx, favCatSet, favIdSet, viewedIdSet) + rel);
   }
 
   // Mode Recherche : la pertinence prime STRICTEMENT (boost/palier départagent à tranche égale)
   if (q) {
     const bucketOf = (ad: Ad): number => {
-      if (normalizeSearchText(ad.title || '') === q) return 4;
+      if (normalizeSearchText(ad.title || '') === q) return 5;
       const rel = relevanceMap.get(ad.id) || 0;
-      if (rel >= 650) return 3;
-      if (rel >= 240) return 2;
-      if (rel > 0) return 1;
-      return 0;
+      if (rel >= 650) return 4; // exact / stem dans le titre
+      if (rel >= 460) return 3; // préfixe 4-5 dans le titre ou phrase structurée
+      if (rel >= 240) return 2; // fuzzy titre ou structuré
+      if (rel >= 45) return 1; // description exact / stem / préfixe
+      return 0; // repli fuzzy faible
     };
     const sortedSearch = [...ads].sort((a, b) => {
       const bDiff = bucketOf(b) - bucketOf(a);

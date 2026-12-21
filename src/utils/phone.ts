@@ -31,7 +31,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Gabon',
     flag: '🇬🇦',
     dialCode: '+241',
-    placeholder: 'Ex: 074 00 00 00 ou 062 00 00 00',
+    placeholder: 'Ex: 074 43 21 88 ou 062 34 56 78',
     digitsLength: 8,
     label: 'Gabon (+241)',
   },

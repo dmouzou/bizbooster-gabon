@@ -81,25 +81,37 @@ const FR_STOP_WORDS = new Set([
   'c', 's', 'n', 'm', 't', 'qu',
 ]);
 
-const SEARCH_SYNONYMS: Record<string, string[]> = {
-  frigo: ['refrigerateur', 'congelateur'],
-  refrigerateur: ['frigo'],
-  clim: ['climatiseur', 'climatisation'],
-  climatiseur: ['clim', 'climatisation'],
-  pc: ['ordinateur', 'laptop', 'macbook'],
-  ordinateur: ['pc', 'laptop'],
-  tel: ['telephone', 'smartphone', 'iphone', 'android'],
-  telephone: ['tel', 'smartphone'],
-  appart: ['appartement'],
-  appartement: ['appart'],
-  voiture: ['vehicule', 'auto', 'berline', 'suv'],
-  auto: ['voiture', 'vehicule'],
-  moto: ['scooter', 'bajaj', 'boxer'],
-  lbv: ['libreville'],
-  libreville: ['lbv'],
-  pog: ['port', 'gentil'],
-  btp: ['macon', 'batiment', 'chantier'],
+const SYNONYM_GROUPS: string[][] = [
+  ['frigo', 'refrigerateur', 'congelateur'],
+  ['clim', 'climatiseur', 'climatisation'],
+  ['pc', 'ordinateur', 'laptop', 'macbook'],
+  ['tel', 'telephone', 'smartphone', 'iphone', 'android'],
+  ['appart', 'appartement'],
+  ['voiture', 'vehicule', 'auto', 'berline', 'suv'],
+  ['moto', 'scooter', 'bajaj', 'boxer'],
+  ['lbv', 'libreville'],
+  ['btp', 'macon', 'batiment', 'chantier'],
+  ['camion', 'benne', 'sinotruk', 'howo'],
+];
+
+const PHRASE_SYNONYMS: Record<string, string[]> = {
+  pog: ['port gentil'],
+  'port gentil': ['pog'],
 };
+
+const SEARCH_SYNONYMS: Record<string, string[]> = (() => {
+  const map: Record<string, string[]> = {};
+  for (const group of SYNONYM_GROUPS) {
+    for (const term of group) {
+      const existing = new Set(map[term] || []);
+      for (const other of group) {
+        if (other !== term) existing.add(other);
+      }
+      map[term] = Array.from(existing);
+    }
+  }
+  return map;
+})();
 
 function tokenizeQuery(normalized: string): string[] {
   const raw = normalized.split(' ').filter(Boolean);
@@ -107,29 +119,47 @@ function tokenizeQuery(normalized: string): string[] {
   return meaningful.length > 0 ? meaningful : raw;
 }
 
+/**
+ * Distance de Damerau-Levenshtein (Optimal String Alignment) inspirée de Typesense :
+ * traite aussi la transposition de deux lettres adjacentes (ex: "vlila" <-> "villa") comme distance 1.
+ */
 function damerauLevenshteinWithin(a: string, b: string, maxDist: number): boolean {
   if (Math.abs(a.length - b.length) > maxDist) return false;
   if (a === b) return true;
   const la = a.length;
   const lb = b.length;
-  const prev = new Array<number>(lb + 1);
-  const curr = new Array<number>(lb + 1);
-  for (let j = 0; j <= lb; j++) prev[j] = j;
+  const d: number[][] = Array.from({ length: la + 1 }, () => new Array<number>(lb + 1).fill(0));
+  for (let i = 0; i <= la; i++) d[i][0] = i;
+  for (let j = 0; j <= lb; j++) d[0][j] = j;
   for (let i = 1; i <= la; i++) {
-    curr[0] = i;
-    let rowMin = curr[0];
+    let rowMin = Infinity;
     for (let j = 1; j <= lb; j++) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
-      if (curr[j] < rowMin) rowMin = curr[j];
+      let val = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        val = Math.min(val, d[i - 2][j - 2] + 1);
+      }
+      d[i][j] = val;
+      if (val < rowMin) rowMin = val;
     }
     if (rowMin > maxDist) return false;
-    for (let j = 0; j <= lb; j++) prev[j] = curr[j];
   }
-  return prev[lb] <= maxDist;
+  return d[la][lb] <= maxDist;
 }
 
-function singleWordMatches(word: string, token: string, allowFuzzy: boolean): boolean {
+function hasPhraseSynonymMatch(text: string, token: string): boolean {
+  const phrases = PHRASE_SYNONYMS[token];
+  if (!phrases) return false;
+  const padded = ` ${text} `;
+  return phrases.some((phrase) => padded.includes(` ${phrase} `));
+}
+
+function singleWordMatches(
+  word: string,
+  token: string,
+  allowFuzzy: boolean,
+  allowPrefix45 = false
+): boolean {
   if (word === token) return true;
   if (token.length >= 3) {
     if (
@@ -148,6 +178,9 @@ function singleWordMatches(word: string, token: string, allowFuzzy: boolean): bo
   }
   if (token.length >= 1 && token.length <= 3 && word.startsWith(token)) return true;
   if (token.length >= 6 && word.startsWith(token)) return true;
+  if (allowPrefix45 && token.length >= 4 && token.length <= 5 && word.startsWith(token)) {
+    return true;
+  }
   if (allowFuzzy && token.length >= 4) {
     const maxDist = token.length >= 7 ? 2 : 1;
     if (word.length >= 4 && damerauLevenshteinWithin(word, token, maxDist)) return true;
@@ -155,25 +188,42 @@ function singleWordMatches(word: string, token: string, allowFuzzy: boolean): bo
   return false;
 }
 
-function matchesTokenWithLightPlural(text: string, token: string, allowFuzzy = false): boolean {
+function matchesTokenWithLightPlural(
+  text: string,
+  token: string,
+  allowFuzzy = false,
+  allowPrefix45 = false
+): boolean {
   if (!token) return true;
+  if (hasPhraseSynonymMatch(text, token)) return true;
   const words = text.split(' ').filter(Boolean);
-  if (words.some((w) => singleWordMatches(w, token, allowFuzzy))) return true;
+  if (words.some((w) => singleWordMatches(w, token, allowFuzzy, allowPrefix45))) return true;
   const syns = SEARCH_SYNONYMS[token];
   if (syns) {
-    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false)));
+    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false, allowPrefix45)));
   }
   return false;
 }
 
-function matchesTokenExactOrStem(words: string[], token: string): boolean {
+function matchesTokenExactOrStem(
+  words: string[],
+  token: string,
+  allowPrefix45 = false,
+  joinedText?: string
+): boolean {
   if (!token) return true;
-  if (words.some((w) => singleWordMatches(w, token, false))) return true;
+  if (joinedText && hasPhraseSynonymMatch(joinedText, token)) return true;
+  if (words.some((w) => singleWordMatches(w, token, false, allowPrefix45))) return true;
   const syns = SEARCH_SYNONYMS[token];
   if (syns) {
-    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false)));
+    return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false, allowPrefix45)));
   }
   return false;
+}
+
+function hasMidLengthOrTypoToken(rawQuery: string): boolean {
+  const tokens = tokenizeQuery(normalizeSearchText(rawQuery));
+  return tokens.some((t) => t.length >= 4);
 }
 
 export function getAdSearchableFields(ad: Ad): string[] {
@@ -226,15 +276,23 @@ export function getAdSearchableFields(ad: Ad): string[] {
   ];
 }
 
-export function doesAdMatchSearchQuery(ad: Ad, rawQuery: string): boolean {
+export function doesAdMatchSearchQuery(
+  ad: Ad,
+  rawQuery: string,
+  options?: { allowPrefix45?: boolean; allowFuzzy?: boolean }
+): boolean {
   const query = normalizeSearchText(rawQuery);
   if (!query) return true;
 
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return true;
 
+  const allowPrefix45 = options?.allowPrefix45 === true;
+  const allowFuzzy = options?.allowFuzzy ?? true;
   const fullText = normalizeSearchText(getAdSearchableFields(ad).join(' '));
-  return tokens.every((token) => matchesTokenWithLightPlural(fullText, token, true));
+  return tokens.every((token) =>
+    matchesTokenWithLightPlural(fullText, token, allowFuzzy, allowPrefix45)
+  );
 }
 
 export function scoreAdSearchRelevance(ad: Ad, rawQuery: string): number {
@@ -297,33 +355,39 @@ export function scoreAdSearchRelevance(ad: Ad, rawQuery: string): number {
     score += 750;
   }
 
-  if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(titleWords, t))) {
+  if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(titleWords, t, false, title))) {
     score += 650;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(titleWords, t, true, title))) {
+    score += 460;
   } else if (tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(title, t, true))) {
-    score += 360;
+    score += 320;
   } else if (tokens.length > 0) {
-    const titleHits = tokens.filter((t) => matchesTokenExactOrStem(titleWords, t)).length;
+    const titleHits = tokens.filter((t) => matchesTokenExactOrStem(titleWords, t, true, title)).length;
     if (titleHits > 0) score += titleHits * 150;
   }
 
   if (structured && new RegExp(`(^| )${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(structured)) {
     score += 500;
-  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(structuredWords, t))) {
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(structuredWords, t, false, structured))) {
     score += 360;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(structuredWords, t, true, structured))) {
+    score += 240;
   } else if (tokens.length > 0) {
-    const sHits = tokens.filter((t) => matchesTokenExactOrStem(structuredWords, t)).length;
+    const sHits = tokens.filter((t) => matchesTokenExactOrStem(structuredWords, t, true, structured)).length;
     if (sHits > 0) score += sHits * 120;
   }
 
   if (desc && new RegExp(`(^| )${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( |$)`).test(desc)) {
     score += 120;
-  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(descWords, t))) {
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(descWords, t, false, desc))) {
     score += 60;
+  } else if (tokens.length > 0 && tokens.every((t) => matchesTokenExactOrStem(descWords, t, true, desc))) {
+    score += 45;
   }
 
-  // Repli fuzzy si aucune correspondance exacte/stem n'a scoré
-  if (score === 0 && tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(`${title} ${structured} ${desc}`, t, true))) {
-    score += 40;
+  // Repli fuzzy si aucune correspondance exacte/stem/préfixe n'a scoré
+  if (score === 0 && tokens.length > 0 && tokens.every((t) => matchesTokenWithLightPlural(`${title} ${structured} ${desc}`, t, true, true))) {
+    score += 35;
   }
 
   return score;
@@ -361,9 +425,17 @@ export function getSearchSuggestions(
   const maxAds = options.maxAds ?? 5;
   const maxCategories = options.maxCategories ?? 4;
 
-  const matched = ads.filter(
-    (ad) => isPublicCatalogAd(ad, options.showTestAds, now) && doesAdMatchSearchQuery(ad, rawQuery)
+  const publicAds = ads.filter((ad) => isPublicCatalogAd(ad, options.showTestAds, now));
+  // Passe 1 (style Typesense) : exact / pluriel / synonyme (pas de bruit fuzzy qui bloquerait les préfixes)
+  let matched = publicAds.filter((ad) =>
+    doesAdMatchSearchQuery(ad, rawQuery, { allowFuzzy: false, allowPrefix45: false })
   );
+  // Passe 2 : si aucun match exact, ouvrir préfixe 4-5 + Damerau-Levenshtein (ex: "cami", "terr" même si "terre" existe, "vlila")
+  if (matched.length === 0 && hasMidLengthOrTypoToken(rawQuery)) {
+    matched = publicAds.filter((ad) =>
+      doesAdMatchSearchQuery(ad, rawQuery, { allowFuzzy: true, allowPrefix45: true })
+    );
+  }
 
   const counts = new Map<MainCategory, number>();
   const scored: { ad: Ad; score: number; catBoost: number; time: number }[] = [];
@@ -544,7 +616,7 @@ export function filterCatalogAds(
   const hasMinPrice = Number.isFinite(minPriceParsed) && minPriceParsed >= 0;
   const hasMaxPrice = Number.isFinite(maxPriceParsed) && maxPriceParsed >= 0;
 
-  return ads.filter((ad) => {
+  const filterWithMode = (allowFuzzy: boolean, allowPrefix45: boolean): Ad[] => ads.filter((ad) => {
     const anyAd = ad as Ad & Record<string, unknown>;
 
     if (!isPublicCatalogAd(ad, opts.showTestAds, now)) {
@@ -577,7 +649,10 @@ export function filterCatalogAds(
     }
 
     // 2. Recherche textuelle globale
-    if (state.searchQuery.trim() && !doesAdMatchSearchQuery(ad, state.searchQuery)) {
+    if (
+      state.searchQuery.trim() &&
+      !doesAdMatchSearchQuery(ad, state.searchQuery, { allowFuzzy, allowPrefix45 })
+    ) {
       return false;
     }
 
@@ -806,6 +881,14 @@ export function filterCatalogAds(
 
     return true;
   });
+
+  // Passe 1 (style Typesense) : exact / pluriel / synonyme (évite qu'un match fuzzy "terre" masque le préfixe "terrain")
+  const exactResults = filterWithMode(false, false);
+  if (exactResults.length > 0 || !state.searchQuery.trim() || !hasMidLengthOrTypoToken(state.searchQuery)) {
+    return exactResults;
+  }
+  // Passe 2 : si aucun match exact, ouvrir préfixe 4-5 + Damerau-Levenshtein (classés exact > préfixe > typo)
+  return filterWithMode(true, true);
 }
 
 function hasActivePaidBoost(ad: Ad, now: number): boolean {

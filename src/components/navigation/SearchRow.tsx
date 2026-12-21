@@ -138,6 +138,11 @@ export const SearchRow: React.FC<SearchRowProps> = ({
           <input
             ref={inputRef}
             type="search"
+            enterKeyHint="search"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={showSuggestions}
+            aria-controls={showSuggestions ? 'search-suggestions-dropdown' : undefined}
             data-top-search="true"
             value={internalValue}
             onChange={handleInputChange}
@@ -153,16 +158,18 @@ export const SearchRow: React.FC<SearchRowProps> = ({
             }}
             placeholder={placeholder}
             aria-label="Recherche textuelle"
-            className="w-full h-12 min-h-[48px] pl-10 pr-9 bg-white border border-slate-200/90 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 shadow-2xs focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/20 transition-all"
+            className="w-full h-12 min-h-[48px] pl-10 pr-11 bg-white border border-slate-200/90 rounded-xl text-base sm:text-sm text-slate-900 placeholder:text-slate-400 shadow-2xs focus:outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-500/20 transition-all"
           />
           {internalValue && (
             <button
               type="button"
               onClick={handleClear}
               aria-label="Effacer la recherche"
-              className="absolute right-2.5 w-7 h-7 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer transition-colors"
+              className="absolute right-0.5 w-11 h-11 rounded-full flex items-center justify-center cursor-pointer transition-colors"
             >
-              <X className="w-4 h-4" />
+              <span className="w-7 h-7 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center">
+                <X className="w-4 h-4" />
+              </span>
             </button>
           )}
         </div>
@@ -239,15 +246,17 @@ export const SearchRow: React.FC<SearchRowProps> = ({
             )}
           </div>
 
-          {/* Top matching ads */}
-          {!isSyncing && suggestions.topAds.length > 0 && (
-            <div className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+          {/* Top matching ads (gardés visibles pendant les 200ms de debounce pour éviter le clignotement) */}
+          {suggestions.topAds.length > 0 && (
+            <div role="listbox" aria-label="Suggestions d'annonces" className="max-h-72 overflow-y-auto divide-y divide-slate-100">
               {suggestions.topAds.map((ad, idx) => {
                 const priceText = formatAdPrice(ad);
                 return (
                   <button
                     key={ad.id}
                     type="button"
+                    role="option"
+                    aria-selected={idx === activeIndex}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       setIsDropdownOpen(false);

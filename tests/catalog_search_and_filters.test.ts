@@ -609,4 +609,105 @@ describe('Système de recherche & filtres multi-catégories', () => {
       }).map((a) => a.id)
     ).toEqual(['ad-moto-real']);
   });
+
+  it('trouve les résultats de manière continue pour tous les préfixes progressifs (cam, cami, camio, camion, ordi, appa)', () => {
+    const camionAd = makeAd({
+      id: 'ad-camion-benne',
+      title: 'Camion Benne HOWO Sinotruk 10 roues 20m³',
+      mainCategory: 'MATERIEL_ROULANT',
+      vehicleData: { category: 'Camions Bennes' },
+      location: { province: 'Estuaire', city: 'Owendo', neighborhood: "Port d'Owendo" },
+    });
+    const ordiAd = makeAd({
+      id: 'ad-ordinateur',
+      title: 'Ordinateur portable HP EliteBook i7',
+      mainCategory: 'BRIC_A_BRAC',
+    });
+    const appartAd = makeAd({
+      id: 'ad-appartement',
+      title: 'Appartement F3 moderne à Akanda',
+      mainCategory: 'IMMOBILIER',
+    });
+
+    const pool = [camionAd, ordiAd, appartAd];
+
+    for (const prefix of ['c', 'ca', 'cam', 'cami', 'camio', 'camion']) {
+      expect(
+        filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: prefix }), {
+          showTestAds: false,
+          favoriteIds: [],
+        }).map((a) => a.id)
+      ).toEqual(['ad-camion-benne']);
+
+      expect(
+        getSearchSuggestions(pool, prefix, { showTestAds: false }).totalMatches
+      ).toBe(1);
+    }
+
+    expect(
+      filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: 'ordi' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-ordinateur']);
+
+    expect(
+      filterCatalogAds(pool, makeBaseState({ activeCategory: 'ALL', searchQuery: 'appa' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      }).map((a) => a.id)
+    ).toEqual(['ad-appartement']);
+  });
+
+  it('applique les améliorations inspirées de Typesense (préfixes non bloqués par le fuzzy, transpositions, synonymes symétriques et phrase pog)', () => {
+    const terrainAd = makeAd({ id: 'ad-terrain', title: 'Terrain plat 1000 m² à Akanda', mainCategory: 'IMMOBILIER' });
+    const terreAd = makeAd({ id: 'ad-terre', title: 'Livraison de terre végétale', mainCategory: 'BRIC_A_BRAC' });
+    const ordiAd = makeAd({ id: 'ad-ordi', title: 'Ordinateur Dell XPS 15', mainCategory: 'BRIC_A_BRAC' });
+    const ordreAd = makeAd({ id: 'ad-ordre', title: 'Remise en ordre électrique maison', mainCategory: 'EMPLOI' });
+    const villaAd = makeAd({ id: 'ad-villa-tr', title: 'Villa F5 avec piscine', mainCategory: 'IMMOBILIER' });
+    const pcAd = makeAd({ id: 'ad-pc', title: 'PC HP Pavilion neuf', mainCategory: 'BRIC_A_BRAC' });
+    const frigoAd = makeAd({ id: 'ad-frigo', title: 'Frigo Samsung 400L', mainCategory: 'BRIC_A_BRAC' });
+    const btpAd = makeAd({ id: 'ad-btp', title: 'Entreprise BTP tous corps d’état', mainCategory: 'EMPLOI' });
+    const pogAd = makeAd({
+      id: 'ad-pog',
+      title: 'Appartement à louer',
+      location: { province: 'Ogooué-Maritime', city: 'Port-Gentil', neighborhood: 'Centre' },
+    });
+    const owendoPortAd = makeAd({
+      id: 'ad-owendo-port',
+      title: 'Terrain proche Port d’Owendo',
+      location: { province: 'Estuaire', city: 'Owendo', neighborhood: 'Port' },
+    });
+
+    const pool = [terrainAd, terreAd, ordiAd, ordreAd, villaAd, pcAd, frigoAd, btpAd, pogAd, owendoPortAd];
+
+    // 1. Préfixe non masqué par un voisin fuzzy (dist 1)
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'terr' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-terrain');
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'ordi' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-ordi');
+
+    // 2. Transposition adjacente (Damerau-Levenshtein = distance 1)
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'vlila' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-villa-tr');
+
+    // 3. Synonymes symétriques
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'laptop' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-pc');
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'congelateur' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-frigo');
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'batiment' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toContain('ad-btp');
+
+    // 4. Synonyme de phrase exacte "pog" -> "port gentil" (jamais "Port d'Owendo")
+    expect(
+      filterCatalogAds(pool, makeBaseState({ searchQuery: 'pog' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
+    ).toEqual(['ad-pog']);
+  });
 });
