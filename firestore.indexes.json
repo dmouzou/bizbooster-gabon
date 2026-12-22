@@ -319,16 +319,6 @@
       "queryScope": "COLLECTION",
       "fields": [
         {
-          "fieldPath": "createdAt",
-          "order": "ASCENDING"
-        }
-      ]
-    },
-    {
-      "collectionGroup": "activity_logs",
-      "queryScope": "COLLECTION",
-      "fields": [
-        {
           "fieldPath": "sensitive",
           "order": "ASCENDING"
         },
