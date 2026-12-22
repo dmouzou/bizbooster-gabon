@@ -1,7 +1,8 @@
 import { httpsCallable } from 'firebase/functions';
-import { functions } from './firebase';
+import { auth, db, functions } from './firebase';
 import { PaymentOperator } from '../types';
 import { withGlobalLoading } from '../utils/loadingManager';
+import { ensureAppCheckReady } from '../utils/appCheck';
 
 export type PaymentGatewayId = 'mypvit' | 'singpay';
 
@@ -22,6 +23,8 @@ export interface AppliedPromoSummary {
   finalAmount: number;
   applyToBaseOnly: boolean;
   isWelcomeFirst100?: boolean;
+  overriddenCouponCode?: string;
+  overrideNotice?: string;
 }
 
 export interface PreviewQuoteParams {
@@ -99,6 +102,10 @@ export async function getPaymentGatewayCapabilities(): Promise<PaymentGatewayCap
  * Prévisualisation officielle du devis calculé par le serveur (Phase 8.1).
  */
 export async function previewQuote(params: PreviewQuoteParams): Promise<PreviewQuoteResult> {
+  const preCheck = await ensureAppCheckReady(auth.app, db);
+  if (preCheck.enabled && !preCheck.ready) {
+    throw new Error(preCheck.errorMessage || 'Vérification anti-robot App Check requise.');
+  }
   const callable = httpsCallable<PreviewQuoteParams, PreviewQuoteResult>(
     functions,
     'previewQuote'
@@ -111,6 +118,10 @@ export async function previewQuote(params: PreviewQuoteParams): Promise<PreviewQ
  * Déclenche un prélèvement USSD Push officiel via la passerelle active (myPvit par défaut, Airtel Money & Moov Money).
  */
 export async function initiatePayment(params: PaymentInitiateParams): Promise<PaymentInitiateResult> {
+  const preCheck = await ensureAppCheckReady(auth.app, db);
+  if (preCheck.enabled && !preCheck.ready) {
+    throw new Error(preCheck.errorMessage || 'Vérification anti-robot App Check requise.');
+  }
   const callable = httpsCallable<PaymentInitiateParams, PaymentInitiateResult>(
     functions,
     'initiatePayment'

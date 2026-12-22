@@ -120,8 +120,9 @@ describe('Suite de vérification des correctifs audit & UI', () => {
     expect(adminAuthSrc).not.toContain('userData?.isSuperAdmin === true');
 
     const setRoleSrc = fs.readFileSync(path.resolve(__dirname, '../functions/src/setRole.ts'), 'utf-8');
-    expect(setRoleSrc).toContain('Vous ne pouvez pas rétrograder votre propre compte Super Administrateur.');
-    expect(setRoleSrc).toContain('Impossible de rétrograder le dernier Super Administrateur actif.');
-    expect(setRoleSrc).toContain("Un compte utilisateur standard doit d'abord être modérateur (ADMIN) avant toute promotion Super Administrateur.");
+    expect(setRoleSrc).toContain('Un Super Administrateur ne peut pas être modifié ou rétrogradé depuis l\'interface.');
+    expect(setRoleSrc).toContain('Vous ne pouvez pas modifier votre propre rôle Super Administrateur.');
+    expect(setRoleSrc).toContain('Un compte utilisateur standard ne peut pas être promu administrateur depuis l\'interface');
+    expect(setRoleSrc).toContain("Seule la promotion d'un modérateur (ADMIN) vers Super Administrateur (SUPER_ADMIN) est autorisée");
   });
 });

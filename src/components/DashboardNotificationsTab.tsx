@@ -14,14 +14,7 @@ import {
   CheckCircle2,
   XCircle,
 } from 'lucide-react';
-import {
-  collection,
-  onSnapshot,
-  orderBy,
-  query,
-  where,
-  limit,
-} from 'firebase/firestore';
+import { doc, collection, onSnapshot, orderBy, query, updateDoc, where, limit } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from '../services/firebase';
 import {
@@ -41,7 +34,11 @@ import {
   subscribeAlertSubscriptions,
   upsertAlertSubscriptionApi,
 } from '../services/notificationService';
-import { disableFcmWebPush, enableFcmWebPush } from '../utils/webPush';
+import {
+  disableFcmWebPush,
+  enableFcmWebPush,
+  getBrowserNotificationPermission,
+} from '../utils/webPush';
 import { resolveSignedDocumentUrl } from '../utils/privateDocs';
 import { AlertSubscriptionModal } from './AlertSubscriptionModal';
 
@@ -49,9 +46,24 @@ interface DashboardNotificationsTabProps {
   currentUser: UserProfile;
   notifications: UserNotificationItem[];
   fcmVapidKey?: string;
+  hasMoreNotifications?: boolean;
+  onLoadMoreNotifications?: () => void;
   onNotificationNavigate?: (notif: UserNotificationItem) => void;
   onShowAlert?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
+
+const PUSH_CATEGORY_ITEMS: Array<{
+  key: 'payments' | 'ads' | 'subscriptions' | 'alerts' | 'applications' | 'account';
+  label: string;
+  description: string;
+}> = [
+  { key: 'payments', label: 'Paiements', description: 'Confirmations, échecs et vérifications de paiement' },
+  { key: 'ads', label: 'Annonces', description: 'Validation, rejet, suspension et expiration' },
+  { key: 'subscriptions', label: 'Abonnements & Boosters', description: 'Activation, renouvellement, rappels J-3 et fin de boost' },
+  { key: 'alerts', label: 'Alertes de recherche', description: 'Résumés horaires des nouvelles annonces' },
+  { key: 'applications', label: 'Candidatures & Entreprise', description: 'Candidatures, invitations et justificatifs' },
+  { key: 'account', label: 'Compte & KYC', description: 'Vérification d’identité et sécurité' },
+];
 
 const APP_STATUS_LABELS: Record<JobApplicationStatus, string> = {
   NEW: 'Nouveau',
@@ -71,6 +83,8 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
   currentUser,
   notifications,
   fcmVapidKey,
+  hasMoreNotifications = false,
+  onLoadMoreNotifications,
   onNotificationNavigate,
   onShowAlert,
 }) => {
@@ -90,7 +104,11 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
   );
   const companyId = currentUser.companyId || (isCompanyOwnerOrVerified ? currentUser.id : '');
   const isOwner = isCompanyOwnerOrVerified && (!currentUser.companyRole || currentUser.companyRole === 'OWNER');
-  const browserPushEnabled = currentUser.notificationPreferences?.browserPushEnabled === true;
+  const browserPushPref = currentUser.notificationPreferences?.browserPushEnabled === true;
+  const browserPermission = getBrowserNotificationPermission();
+  const isPermissionBlocked = browserPermission === 'denied';
+  const browserPushEnabled = browserPushPref && browserPermission === 'granted';
+  const pushCategories = currentUser.notificationPreferences?.categories || {};
   const unreadNotifs = notifications.filter((n) => !n.isRead).length;
 
   useEffect(() => {
@@ -142,47 +160,6 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
       }
     }
 
-    const handleMarkAllRead = async () => {
-    const unreadIds = notifications.filter((n) => !n.isRead).map((n) => n.id);
-    if (unreadIds.length === 0) return;
-    setBusyAction('mark_all_read');
-    try {
-      await markAllUserNotificationsRead(currentUser.id, unreadIds);
-      onShowAlert?.('Toutes les notifications ont été marquées comme lues.', 'success');
-    } catch (err: any) {
-      onShowAlert?.(
-        err?.message || 'Impossible de marquer toutes les notifications comme lues.',
-        'error'
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDeleteNotification = async (id: string) => {
-    setBusyAction(`del_${id}`);
-    try {
-      await deleteUserNotification(id);
-    } catch (err: any) {
-      onShowAlert?.(err?.message || 'Impossible de supprimer cette notification.', 'error');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDeleteAllNotifications = async () => {
-    if (notifications.length === 0) return;
-    setBusyAction('del_all_notifs');
-    try {
-      await deleteAllUserNotifications(currentUser.id);
-      onShowAlert?.('Toutes vos notifications ont été supprimées.', 'success');
-    } catch (err: any) {
-      onShowAlert?.(err?.message || 'Impossible de supprimer les notifications.', 'error');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   return () => {
       unsubAlerts();
       unsubMyApps();
@@ -195,7 +172,7 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
   const handleToggleBrowserPush = async () => {
     setBusyAction('push');
     try {
-      if (browserPushEnabled) {
+      if (browserPushEnabled || browserPushPref) {
         await disableFcmWebPush();
         onShowAlert?.('Notifications navigateur désactivées.', 'info');
       } else {
@@ -206,6 +183,24 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
           onShowAlert?.(res.reason || 'Notifications navigateur non disponibles.', 'info');
         }
       }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleTogglePushCategory = async (
+    categoryKey: 'payments' | 'ads' | 'subscriptions' | 'alerts' | 'applications' | 'account'
+  ) => {
+    const nextValue = pushCategories[categoryKey] === false;
+    setBusyAction(`cat_${categoryKey}`);
+    try {
+      await updateDoc(doc(db, 'users', currentUser.id), {
+        [`notificationPreferences.categories.${categoryKey}`]: nextValue,
+        'notificationPreferences.browserPushEnabled': browserPushPref,
+        'notificationPreferences.updatedAt': new Date().toISOString(),
+      });
+    } catch (err: any) {
+      onShowAlert?.(err?.message || 'Impossible de mettre à jour vos préférences.', 'error');
     } finally {
       setBusyAction(null);
     }
@@ -276,11 +271,11 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
   };
 
   const handleMarkAllRead = async () => {
-    const unreadIds = notifications.filter((n) => !n.isRead).map((n) => n.id);
-    if (unreadIds.length === 0) return;
+    if (unreadNotifs === 0) return;
     setBusyAction('mark_all_read');
     try {
-      await markAllUserNotificationsRead(currentUser.id, unreadIds);
+      // ANOM-09 : Appeler la Cloud Function bouclée (traite aussi > 40 chargées)
+      await markAllUserNotificationsRead();
       onShowAlert?.('Toutes les notifications ont été marquées comme lues.', 'success');
     } catch (err: any) {
       onShowAlert?.(
@@ -487,32 +482,89 @@ export const DashboardNotificationsTab: React.FC<DashboardNotificationsTabProps>
               ))}
             </div>
           )}
+
+          {hasMoreNotifications && onLoadMoreNotifications && (
+            <div className="pt-2 text-center">
+              <button
+                type="button"
+                onClick={onLoadMoreNotifications}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Charger plus de notifications
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       {/* 2. Alertes catégories / recherches + Notifications navigateur */}
       {subTab === 'ALERTS' && (
         <div className="space-y-4">
-          <div className="bg-sky-50 border border-sky-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-black text-sky-950">Notifications navigateur</p>
-              <p className="text-[11px] text-sky-800">
-                Désactivées par défaut. Activez-les pour recevoir vos alertes même lorsque l'onglet est fermé.
-              </p>
+          <div className="bg-sky-50 border border-sky-200 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-black text-sky-950">Notifications navigateur</p>
+                <p className="text-[11px] text-sky-800">
+                  {isPermissionBlocked
+                    ? 'Autorisation bloquée dans les réglages de votre navigateur. Débloquez-la dans les paramètres du site pour recevoir des push.'
+                    : browserPushPref && browserPermission === 'default'
+                      ? 'Activez à nouveau la permission navigateur sur cet appareil.'
+                      : 'Désactivées par défaut. Activez-les pour recevoir vos alertes même lorsque l’onglet est fermé.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction === 'push'}
+                onClick={handleToggleBrowserPush}
+                className={`px-4 py-2 rounded-xl text-xs font-black cursor-pointer inline-flex items-center gap-1.5 ${
+                  browserPushEnabled
+                    ? 'bg-emerald-700 text-white'
+                    : isPermissionBlocked
+                      ? 'bg-amber-100 border border-amber-300 text-amber-900 hover:bg-amber-200'
+                      : 'bg-white border border-sky-300 text-sky-900 hover:bg-sky-100'
+                }`}
+              >
+                {busyAction === 'push' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {browserPushEnabled
+                    ? 'Notifications activées (Désactiver)'
+                    : isPermissionBlocked
+                      ? 'Bloquées par le navigateur'
+                      : 'Activer les notifications'}
+                </span>
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={busyAction === 'push'}
-              onClick={handleToggleBrowserPush}
-              className={`px-4 py-2 rounded-xl text-xs font-black cursor-pointer inline-flex items-center gap-1.5 ${
-                browserPushEnabled
-                  ? 'bg-emerald-700 text-white'
-                  : 'bg-white border border-sky-300 text-sky-900 hover:bg-sky-100'
-              }`}
-            >
-              {busyAction === 'push' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{browserPushEnabled ? 'Notifications activées (Désactiver)' : 'Activer les notifications'}</span>
-            </button>
+
+            {browserPushPref && (
+              <div className="pt-3 border-t border-sky-200/80 space-y-2">
+                <p className="text-[11px] font-black text-sky-950 uppercase tracking-wider">
+                  Préférences Push par catégorie
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {PUSH_CATEGORY_ITEMS.map((cat) => {
+                    const enabled = pushCategories[cat.key] !== false;
+                    return (
+                      <label
+                        key={cat.key}
+                        className="flex items-start justify-between gap-2 bg-white/90 border border-sky-200/80 rounded-xl p-2.5 cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <span className="block text-xs font-bold text-slate-900">{cat.label}</span>
+                          <span className="block text-[10px] text-slate-500">{cat.description}</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          disabled={busyAction === `cat_${cat.key}`}
+                          onChange={() => handleTogglePushCategory(cat.key)}
+                          className="mt-0.5 h-4 w-4 rounded border-sky-300 text-emerald-700 cursor-pointer shrink-0"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4">

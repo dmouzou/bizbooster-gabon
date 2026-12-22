@@ -48,11 +48,14 @@ import {
 import {
   EmailAuthProvider,
   reauthenticateWithCredential,
+  signInWithCustomToken,
+  signInWithEmailAndPassword,
+  signOut,
   updatePassword,
 } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { auth, db, functions } from '../services/firebase';
+import { auth, db, functions, clearLocalFirestoreCache } from '../services/firebase';
 import { trackDownloadRequest } from '../services/platformMetrics';
 import { Ad, EmployerProofType, UserNotificationItem, UserProfile, SubscriptionTier, BoosterPackType, AdPackType, PaymentOperator, isUserAdmin, isUserSuperAdmin } from '../types';
 import { compressImageForUpload } from '../utils/imageCompressor';
@@ -93,6 +96,8 @@ interface UserDashboardProps {
   initialTab?: 'ADS' | 'FAVORITES' | 'NOTIFICATIONS' | 'SUBSCRIPTIONS' | 'PROFILE';
   notifications?: UserNotificationItem[];
   fcmVapidKey?: string;
+  hasMoreNotifications?: boolean;
+  onLoadMoreNotifications?: () => void;
   onNotificationNavigate?: (notif: UserNotificationItem) => void;
   onOpenCompanyPage?: (slugOrId: string) => void;
 }
@@ -208,6 +213,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   initialTab = 'ADS',
   notifications = [],
   fcmVapidKey = '',
+  hasMoreNotifications = false,
+  onLoadMoreNotifications,
   onNotificationNavigate,
   onOpenCompanyPage,
 }) => {
@@ -304,9 +311,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       }
 
       const nowIso = new Date().toISOString();
+      // accountType et isEmployerAccount sont verrouillés par firestore.rules
+      // et appliqués exclusivement côté serveur par approveEmployerVerification.
       await updateDoc(doc(db, 'users', currentUser.id), {
-        accountType: 'EMPLOYER',
-        isEmployerAccount: true,
         companyPhone: empCompanyPhone.trim(),
         businessAddress: empBusinessAddress.trim(),
         businessRegistrationNumber: empRegNumber.trim() || null,
@@ -327,6 +334,40 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   };
   const [adToReactivate, setAdToReactivate] = useState<Ad | null>(null);
   const [adToRegularize, setAdToRegularize] = useState<Ad | null>(null);
+  const [regularizeQuote, setRegularizeQuote] = useState<PreviewQuoteResult | null>(null);
+  const [boostCouponCode, setBoostCouponCode] = useState<string>('');
+  const [boostCouponError, setBoostCouponError] = useState<string | null>(null);
+  const [boostQuote, setBoostQuote] = useState<PreviewQuoteResult | null>(null);
+  const [boostQuoteLoading, setBoostQuoteLoading] = useState<boolean>(false);
+
+  // ANOM-24 : Charger le devis officiel serveur pour régulariser une annonce PENDING_PAYMENT
+  useEffect(() => {
+    if (!adToRegularize) {
+      setRegularizeQuote(null);
+      return;
+    }
+    let cancelled = false;
+    previewQuote({
+      productId: 'AD_PUBLISH',
+      metadata: {
+        adId: adToRegularize.id,
+        durationDays: adToRegularize.durationDays || 30,
+        photoCount: adToRegularize.images?.length || 0,
+        hasVideo: Boolean(adToRegularize.videoUrl),
+        withBoost: Boolean(adToRegularize.boostRequested),
+        requiresSubscription: false,
+      },
+    })
+      .then((q) => {
+        if (!cancelled) setRegularizeQuote(q);
+      })
+      .catch(() => {
+        if (!cancelled) setRegularizeQuote(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [adToRegularize]);
 
   // Boost modal state (Requirement 4: single vs pack)
   const [adToBoost, setAdToBoost] = useState<Ad | null>(null);
@@ -370,11 +411,19 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  // Auto-suppression de compte utilisateur
+  const [showSelfDeleteModal, setShowSelfDeleteModal] = useState(false);
+  const [selfDeletePassword, setSelfDeletePassword] = useState('');
+  const [selfDeleteReason, setSelfDeleteReason] = useState('');
+  const [selfDeleteConfirmText, setSelfDeleteConfirmText] = useState('');
+  const [selfDeleteLoading, setSelfDeleteLoading] = useState(false);
+  const [selfDeleteError, setSelfDeleteError] = useState<string | null>(null);
   const [showCurrentPwd, setShowCurrentPwd] = useState(false);
   const [showNewPwd, setShowNewPwd] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
   const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [pwdLoading, setPwdLoading] = useState(false);
+  const pwdLockRef = useRef(false);
 
   // Cities matching selected province in profile
   const profileCities = GABON_PROVINCES.find((p) => p.name === profileProvince)?.cities || [];
@@ -491,6 +540,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     const targetRank = TIER_ORDER[targetTier] || 0;
     const targetPrice = TIER_PRICES[targetTier] || 0;
     const currentPrice = TIER_PRICES[effectiveTier] || 0;
+
+    // Q3 (A) : Autoriser le renouvellement anticipé du même forfait (+30 jours cumulés)
+    if (isSubscriptionActive && targetRank === currentRank) {
+      return {
+        type: 'RENEWAL' as const,
+        priceToPay: targetPrice,
+      };
+    }
 
     if (targetRank === currentRank) {
       return {
@@ -634,10 +691,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           return;
         }
       }
+      const packPurchased = selectedPackForBoost;
       showAlert(
-        `Félicitations ! Votre paiement a été validé. Votre annonce "${adToBoost.title}" est propulsée En Tête pour 7 jours.`,
+        packPurchased
+          ? `Votre ${packPurchased.name} est activé ! 1 boost est appliqué si votre annonce est active, et le reste est crédité sur votre solde.`
+          : `Félicitations ! Votre paiement a été validé. Votre annonce "${adToBoost.title}" est propulsée En Tête pour 7 jours.`,
         'success',
-        "Annonce Propulsée !"
+        packPurchased ? 'Pack Boosters Activé !' : 'Annonce Propulsée !'
       );
       setAdToBoost(null);
       setShowBoostPayment(false);
@@ -683,6 +743,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
   // Section 3.7 : Changement de mot de passe du tableau de bord par réauthentification directe
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pwdLockRef.current || pwdLoading) return;
     setPwdError(null);
     setPwdSuccess(null);
 
@@ -704,34 +765,156 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
     }
 
     const phone = currentUser.contactPhone || currentUser.phoneNumber || '';
-    const syntheticEmail = toSyntheticEmail(phone);
+    const userCountry = (currentUser as { country?: any }).country || 'GA';
+    const syntheticEmail = auth.currentUser.email || toSyntheticEmail(phone, userCountry);
     if (!syntheticEmail) {
-      setPwdError('Numéro de téléphone invalide associé à ce compte.');
+      setPwdError('Identifiant invalide associé à ce compte.');
       return;
     }
 
+    pwdLockRef.current = true;
     setPwdLoading(true);
+    let passwordUpdated = false;
+    let sessionsRevoked = false;
     try {
       await withGlobalLoading(async () => {
         const cred = EmailAuthProvider.credential(syntheticEmail, currentPassword);
-        // Réauthentification avec le mot de passe actuel
+        // Réauthentification avec le mot de passe actuel + rafraîchissement auth_time
         await reauthenticateWithCredential(auth.currentUser!, cred);
+        await auth.currentUser!.getIdToken(true);
         // Mise à jour de Firebase Auth en premier (l'ordre compte, Section 3.7)
         await updatePassword(auth.currentUser!, newPassword);
-        httpsCallable(functions, 'logUserPasswordChanged')().catch(() => {});
+        passwordUpdated = true;
+        // Journalise et révoque toutes les anciennes sessions sur les autres appareils
+        let freshCustomToken: string | undefined;
+        try {
+          const revRes = await httpsCallable<
+            { returnCustomToken?: boolean },
+            { success: boolean; sessionsRevoked?: boolean; customToken?: string }
+          >(
+            functions,
+            'logUserPasswordChanged'
+          )({ returnCustomToken: true });
+          sessionsRevoked = Boolean(revRes?.data?.sessionsRevoked);
+          freshCustomToken = revRes?.data?.customToken;
+        } catch (revErr) {
+          console.warn('logUserPasswordChanged failed after password update:', revErr);
+        }
+        // Émet un nouveau jeton frais sur l'appareil courant après révocation globale
+        if (sessionsRevoked) {
+          try {
+            if (freshCustomToken) {
+              await signInWithCustomToken(auth, freshCustomToken);
+            } else {
+              await signInWithEmailAndPassword(auth, syntheticEmail, newPassword);
+            }
+          } catch (reloginErr) {
+            console.warn('Silent relogin after password change failed:', reloginErr);
+          }
+        }
       }, 'Mise à jour du mot de passe...');
 
-      setPwdSuccess('Votre mot de passe a été modifié avec succès.');
+      setPwdSuccess(
+        sessionsRevoked
+          ? 'Votre mot de passe a été modifié et vos autres sessions ont été déconnectées.'
+          : 'Votre mot de passe a été modifié avec succès. (La déconnexion immédiate des autres appareils sera effective à l’expiration de leurs jetons.)'
+      );
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      setTimeout(() => setPwdSuccess(null), 5000);
+      setTimeout(() => setPwdSuccess(null), 6000);
     } catch (err: any) {
       console.error('Password change error in UserDashboard:', err);
-      const msg = getAuthErrorMessage(err);
-      setPwdError(msg);
+      if (passwordUpdated) {
+        setPwdSuccess('Votre mot de passe a été modifié. Veuillez vous reconnecter avec votre nouveau mot de passe.');
+      } else {
+        const msg = getAuthErrorMessage(err, userCountry);
+        setPwdError(msg);
+      }
     } finally {
       setPwdLoading(false);
+      pwdLockRef.current = false;
+    }
+  };
+
+  const handleConfirmSelfDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (selfDeleteLoading) return;
+    setSelfDeleteError(null);
+
+    if (selfDeleteConfirmText.trim().toUpperCase() !== 'SUPPRIMER') {
+      setSelfDeleteError('Veuillez saisir exactement le mot SUPPRIMER pour confirmer.');
+      return;
+    }
+    if (!selfDeletePassword) {
+      setSelfDeleteError('Veuillez saisir votre mot de passe actuel pour confirmer.');
+      return;
+    }
+    if (!auth.currentUser) {
+      setSelfDeleteError('Session expirée. Veuillez vous reconnecter.');
+      return;
+    }
+
+    const phone = currentUser.contactPhone || currentUser.phoneNumber || '';
+    const userCountry = (currentUser as { country?: any }).country || 'GA';
+    const syntheticEmail = auth.currentUser.email || toSyntheticEmail(phone, userCountry);
+    if (!syntheticEmail) {
+      setSelfDeleteError('Identifiant de compte introuvable.');
+      return;
+    }
+
+    setSelfDeleteLoading(true);
+    try {
+      await withGlobalLoading(async () => {
+        const cred = EmailAuthProvider.credential(syntheticEmail, selfDeletePassword);
+        await reauthenticateWithCredential(auth.currentUser!, cred);
+        await auth.currentUser!.getIdToken(true);
+        const delFn = httpsCallable<{ reason?: string }, { success: boolean }>(
+          functions,
+          'deleteMyAccount'
+        );
+        await delFn({ reason: selfDeleteReason.trim() || undefined });
+        try {
+          await signOut(auth);
+        } catch {
+          // Déjà supprimé côté Auth
+        }
+        try {
+          sessionStorage.clear();
+          const uid = currentUser.id;
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (
+              k &&
+              (k.startsWith('bizbooster_publish_draft') ||
+                k.startsWith('bizbooster_user_') ||
+                k === `bizbooster_seen_notifications_${uid}` ||
+                k === 'bizbooster_guest_favorites' ||
+                k === 'bizbooster_interactions_today')
+            ) {
+              keysToRemove.push(k);
+            }
+          }
+          keysToRemove.forEach((k) => localStorage.removeItem(k));
+        } catch {
+          // ignore storage errors
+        }
+        await clearLocalFirestoreCache();
+      }, 'Suppression définitive du compte...');
+
+      window.location.replace('/');
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setSelfDeleteError('Mot de passe actuel incorrect.');
+      } else if (code === 'auth/too-many-requests') {
+        setSelfDeleteError('Trop de tentatives. Patientez quelques minutes avant de réessayer.');
+      } else {
+        setSelfDeleteError(err?.message || 'Impossible de supprimer votre compte pour le moment.');
+      }
+    } finally {
+      setSelfDeleteLoading(false);
     }
   };
 
@@ -779,12 +962,14 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       return;
     }
 
-    // If upgrade or new subscription:
+    // If upgrade, renewal or new subscription:
     setItemToPurchase({
       type: 'SUBSCRIPTION',
-      title: upgradeInfo.type === 'UPGRADE_SURPLUS'
-        ? `Surclassement vers ${tier.name} (Surplus 1ère semaine : ${formatFCFA(upgradeInfo.priceToPay)})`
-        : `Abonnement ${tier.name} (${formatFCFA(upgradeInfo.priceToPay)}/mois)`,
+      title: upgradeInfo.type === 'RENEWAL'
+        ? `Renouvellement ${tier.name} (+30 jours : ${formatFCFA(upgradeInfo.priceToPay)})`
+        : upgradeInfo.type === 'UPGRADE_SURPLUS'
+          ? `Surclassement vers ${tier.name} (Surplus 1ère semaine, proratisé : ${formatFCFA(upgradeInfo.priceToPay)})`
+          : `Abonnement ${tier.name} (${formatFCFA(upgradeInfo.priceToPay)}/mois)`,
       price: upgradeInfo.priceToPay,
       tier: tier.tier,
     });
@@ -805,10 +990,11 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
       const expiryDate = currentUser?.subscriptionExpiresAt
         ? new Date(currentUser.subscriptionExpiresAt).toLocaleDateString('fr-FR')
         : 'la fin de la période active';
+      // Q4 (A) : Message fidèle au fonctionnement Mobile Money USSD Push (pas de prélèvement automatique)
       showAlert(
-        `Votre forfait actuel reste actif avec tous ses avantages jusqu'à son échéance (${expiryDate}). Le non-renouvellement automatique a été enregistré : votre compte passera au forfait ${targetTier.name} à cette date.`,
+        `Votre forfait actuel reste actif jusqu'au ${expiryDate}. À cette date, votre compte repassera en Standard et vous recevrez une notification vous invitant à souscrire au forfait ${targetTier.name} (aucun prélèvement automatique).`,
         'info',
-        "Rétrogradation programmée"
+        "Changement de fin de cycle enregistré"
       );
     } catch (err: any) {
       console.error('Error downgrading:', err);
@@ -1950,27 +2136,45 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       </ul>
                     </div>
 
-                    <div className="pt-6 mt-6 border-t border-slate-100">
+                    <div className="pt-6 mt-6 border-t border-slate-100 space-y-2">
+                      {!isExempt && (() => {
+                        const tierBoosts = tier.tier === 'BUSINESS' ? 6 : tier.tier === 'ELITE' ? 3 : 1;
+                        const curBoosts = currentUser.freeBoostsRemaining ?? currentUser.freeBoosts ?? 0;
+                        const curTierBoosts = effectiveTier === 'BUSINESS' ? 6 : effectiveTier === 'ELITE' ? 3 : effectiveTier === 'PRO' ? 1 : 0;
+                        const boostsToAdd = upgradeInfo.type === 'UPGRADE_SURPLUS'
+                          ? Math.max(0, tierBoosts - curTierBoosts)
+                          : tierBoosts;
+                        const overflow = curBoosts + boostsToAdd - 20;
+                        if (overflow <= 0) return null;
+                        return (
+                          <p className="text-[10px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                            Plafond 20 boosters : +{Math.max(0, 20 - curBoosts)} crédité(s) sur {boostsToAdd} ({overflow} non cumulable(s)).
+                          </p>
+                        );
+                      })()}
                       <button
                         type="button"
-                        disabled={isCurrent}
                         onClick={() => handleSelectSubscription(tier)}
                         className={`w-full py-3 px-4 rounded-xl text-xs font-extrabold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                          isCurrent
-                            ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
-                            : isExempt
+                          isExempt
                             ? 'bg-amber-500 hover:bg-amber-600 text-slate-950 font-black shadow-md'
-                            : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md'
+                            : isCurrent
+                              ? 'bg-emerald-700 hover:bg-emerald-800 text-white shadow-md'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md'
                         }`}
                       >
                         <span>
-                          {isCurrent
-                            ? 'Forfait Actif'
-                            : isExempt
-                            ? `Activer ${tier.name} (Gratuit VIP)`
-                            : `Choisir ${tier.name}`}
+                          {isExempt
+                            ? isCurrent
+                              ? `Forfait ${tier.name} Actif`
+                              : `Activer ${tier.name} (Gratuit VIP)`
+                            : isCurrent
+                              ? `Renouveler ${tier.name} (+30j)`
+                              : upgradeInfo.type === 'DOWNGRADE'
+                                ? `Passer à ${tier.name} à l'échéance`
+                                : `Choisir ${tier.name}`}
                         </span>
-                        {!isCurrent && <ArrowRight className="w-3.5 h-3.5" />}
+                        <ArrowRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
@@ -1997,7 +2201,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {BOOSTER_PACKS.map((pack) => {
-                const isBoosterFull = (currentUser.freeBoostsRemaining || 0) >= 20;
+                // Q6 (A) & ANOM-20 : Bloquer si solde actuel + pack > 20 boosters
+                const curBoosts = currentUser.freeBoostsRemaining ?? currentUser.freeBoosts ?? 0;
+                const isBoosterFull = isExempt ? curBoosts >= 20 : curBoosts + pack.boostsCount > 20;
 
                 return (
                   <div
@@ -2058,6 +2264,8 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
           currentUser={currentUser}
           notifications={notifications}
           fcmVapidKey={fcmVapidKey}
+          hasMoreNotifications={hasMoreNotifications}
+          onLoadMoreNotifications={onLoadMoreNotifications}
           onNotificationNavigate={onNotificationNavigate}
           onShowAlert={(msg, type) => showAlert(msg, type)}
         />
@@ -2220,7 +2428,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </form>
             </div>
 
-            {/* Card 2: Security & Password Management (With 24h limit) */}
+            {/* Card 2: Security & Password Management */}
             <div className="bg-white rounded-3xl p-6 border border-slate-200 shadow-sm space-y-4">
               <div className="flex items-center gap-2 pb-3 border-b border-slate-100">
                 <KeyRound className="w-4 h-4 text-emerald-600" />
@@ -2718,6 +2926,148 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
               </form>
             )}
           </div>
+
+          {/* Card 4: Zone dangereuse — Auto-suppression du compte (réservée aux comptes standards) */}
+          {!isUserAdmin(currentUser) && !isUserSuperAdmin(currentUser) && (
+            <div className="bg-red-50/60 rounded-3xl p-6 border border-red-200 shadow-sm space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h4 className="font-black text-sm text-red-900 uppercase tracking-wide flex items-center gap-2">
+                    <Trash2 className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>Supprimer définitivement mon compte</span>
+                  </h4>
+                  <p className="text-xs text-red-800/90 leading-relaxed max-w-2xl">
+                    Cette action est <strong>irréversible</strong> : elle supprime votre profil, toutes vos annonces et médias associés, vos notifications et vos alertes. Les justificatifs de paiement restent archivés de façon anonymisée pour obligations comptables.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelfDeletePassword('');
+                    setSelfDeleteReason('');
+                    setSelfDeleteConfirmText('');
+                    setSelfDeleteError(null);
+                    setShowSelfDeleteModal(true);
+                  }}
+                  className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white text-xs font-black rounded-xl shadow-xs transition-colors shrink-0 cursor-pointer flex items-center gap-2 self-start sm:self-center"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Supprimer mon compte</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modale d'auto-suppression de compte utilisateur */}
+      {showSelfDeleteModal && (
+        <div
+          className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !selfDeleteLoading && setShowSelfDeleteModal(false)}
+        >
+          <div
+            className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-red-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="self-delete-modal-title"
+          >
+            <div className="bg-red-600 text-white p-5 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h3 id="self-delete-modal-title" className="font-black text-base">
+                  Suppression définitive du compte
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={selfDeleteLoading}
+                onClick={() => setShowSelfDeleteModal(false)}
+                aria-label="Fermer"
+                className="p-1 rounded-lg hover:bg-white/15 disabled:opacity-40 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmSelfDeleteAccount} className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                Toutes vos données personnelles, annonces et médias seront supprimés définitivement. Pour confirmer votre identité, saisissez <strong>SUPPRIMER</strong> puis votre mot de passe actuel.
+              </p>
+
+              {selfDeleteError && (
+                <div role="alert" className="bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-xl font-semibold flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+                  <span>{selfDeleteError}</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Confirmation (tapez SUPPRIMER)
+                </label>
+                <input
+                  type="text"
+                  value={selfDeleteConfirmText}
+                  onChange={(e) => setSelfDeleteConfirmText(e.target.value)}
+                  placeholder="SUPPRIMER"
+                  required
+                  disabled={selfDeleteLoading}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-red-500 focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Mot de passe actuel *
+                </label>
+                <input
+                  type="password"
+                  value={selfDeletePassword}
+                  onChange={(e) => setSelfDeletePassword(e.target.value)}
+                  placeholder="Votre mot de passe actuel"
+                  required
+                  autoComplete="current-password"
+                  disabled={selfDeleteLoading}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-red-500 focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                  Motif (optionnel)
+                </label>
+                <input
+                  type="text"
+                  value={selfDeleteReason}
+                  onChange={(e) => setSelfDeleteReason(e.target.value)}
+                  placeholder="Ex: Je n'utilise plus la plateforme"
+                  maxLength={300}
+                  disabled={selfDeleteLoading}
+                  className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-xs text-slate-900 focus:bg-white focus:ring-2 focus:ring-red-500 focus:outline-hidden"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={selfDeleteLoading}
+                  onClick={() => setShowSelfDeleteModal(false)}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={selfDeleteLoading || !selfDeletePassword || selfDeleteConfirmText.trim().toUpperCase() !== 'SUPPRIMER'}
+                  className="px-4 py-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-xl text-xs font-black shadow-md cursor-pointer flex items-center gap-1.5"
+                >
+                  {selfDeleteLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  <span>{selfDeleteLoading ? 'Suppression...' : 'Supprimer définitivement'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -2758,15 +3108,45 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
 
             {/* Condition: Evaluate payment first so simulator doesn't unmount on purchase (D6) */}
             {showBoostPayment ? (
-              <div className="pt-2">
+              <div className="pt-2 space-y-3">
+                <CouponCodeBox
+                  appliedCode={boostCouponCode}
+                  onApplyCode={async (code) => {
+                    setBoostCouponCode(code);
+                    setBoostCouponError(null);
+                    setBoostQuoteLoading(true);
+                    try {
+                      const pid = boostOption === 'SINGLE' || !selectedPackForBoost ? 'BOOST_SINGLE' : selectedPackForBoost.type;
+                      const q = await previewQuote({
+                        productId: pid,
+                        metadata: { adId: adToBoost.id, couponCode: code },
+                      });
+                      setBoostQuote(q);
+                    } catch (err: any) {
+                      setBoostCouponError(err?.message || 'Code promo invalide.');
+                      setBoostQuote(null);
+                    } finally {
+                      setBoostQuoteLoading(false);
+                    }
+                  }}
+                  onClearCode={() => {
+                    setBoostCouponCode('');
+                    setBoostCouponError(null);
+                    setBoostQuote(null);
+                  }}
+                  appliedPromo={boostQuote?.appliedPromo}
+                  loading={boostQuoteLoading}
+                  error={boostCouponError}
+                />
                 <MobilePaymentSimulator
                   productId={boostOption === 'SINGLE' || !selectedPackForBoost ? 'BOOST_SINGLE' : selectedPackForBoost.type}
                   metadata={{
                     adId: adToBoost.id,
                     boostOption,
                     packType: selectedPackForBoost?.type,
+                    ...(boostCouponCode && !boostCouponError ? { couponCode: boostCouponCode } : {}),
                   }}
-                  amount={boostOption === 'SINGLE' || !selectedPackForBoost ? 5000 : selectedPackForBoost.price}
+                  amount={boostQuote?.amount ?? (boostOption === 'SINGLE' || !selectedPackForBoost ? 5000 : selectedPackForBoost.price)}
                   itemDescription={
                     boostOption === 'SINGLE' || !selectedPackForBoost
                       ? `Mise en tête de liste 7 jours - ${adToBoost.title}`
@@ -2774,10 +3154,16 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                   }
                   onSuccess={(info) => {
                     setIsWaitingPayment(false);
+                    setBoostCouponCode('');
+                    setBoostCouponError(null);
+                    setBoostQuote(null);
                     handleBoostPurchaseSuccess(info);
                   }}
                   onCancel={() => {
                     setIsWaitingPayment(false);
+                    setBoostCouponCode('');
+                    setBoostCouponError(null);
+                    setBoostQuote(null);
                     setShowBoostPayment(false);
                     setSelectedPackForBoost(null);
                   }}
@@ -2847,7 +3233,7 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                       className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       <ShieldCheck className="w-4 h-4 text-amber-300" />
-                      <span>Payer 5 000 FCFA via Airtel Money</span>
+                      <span>Payer 5 000 FCFA</span>
                     </button>
                   </div>
                 ) : (
@@ -2943,7 +3329,9 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
             {/* Pack Cards */}
             <div className="space-y-3.5">
               {BOOSTER_PACKS.map((pack) => {
-                const isBoosterFull = (currentUser.freeBoostsRemaining || 0) >= 20;
+                // Q6 (A) & ANOM-20 : Bloquer si solde actuel + pack > 20 boosters
+                const curBoosts = currentUser.freeBoostsRemaining ?? currentUser.freeBoosts ?? 0;
+                const isBoosterFull = isExempt ? curBoosts >= 20 : curBoosts + pack.boostsCount > 20;
                 return (
                   <div
                     key={pack.type}
@@ -3133,12 +3521,13 @@ export const UserDashboard: React.FC<UserDashboardProps> = ({
                 requiresSubscription: false,
               }}
               amount={
-                calculateBill(
+                regularizeQuote?.amount ??
+                (calculateBill(
                   adToRegularize.durationDays || 30,
                   adToRegularize.images?.length || 0,
                   Boolean(adToRegularize.videoUrl),
                   effectiveTier
-                ).total + (adToRegularize.boostRequested ? 5000 : 0)
+                ).total + (adToRegularize.boostRequested ? 5000 : 0))
               }
               itemDescription={`Régularisation : ${adToRegularize.title}`}
               onSuccess={async (info) => {

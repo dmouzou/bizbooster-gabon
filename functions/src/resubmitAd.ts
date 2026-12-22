@@ -4,6 +4,7 @@ import { extractOwnedStoragePath, deleteOwnedStorageFiles } from "./storageHelpe
 import { txWriteActivityLog } from "./activityJournal";
 import { safeWriteAdminNotification } from "./notifications";
 import { isAdVipCornerEligible } from "./vipCorner";
+import { assertNotBanned } from "./adminAuth";
 import {
   ALLOWED_CORS_ORIGINS,
   sanitizeHttpsPortalUrl,
@@ -83,9 +84,7 @@ const CATEGORY_SPECIFIC_KEYS = [
  * Permet la transition ACTIVE | REJECTED -> PENDING_REVIEW sans faille de privilèges.
  */
 export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Authentification requise pour modifier une annonce.");
-  }
+  const callerUid = await assertNotBanned(request.auth);
 
   const { adId, updates, deletedKeys } = request.data || {};
   if (!adId || typeof adId !== "string") {
@@ -110,12 +109,11 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
 
   // Validation préliminaire des URLs d'images appartenant à l'utilisateur ; le plafond réel ad.maxPhotos est vérifié en transaction
   if (Array.isArray(filteredUpdates.images)) {
-    const uid = request.auth.uid;
     filteredUpdates.images = filteredUpdates.images
       .filter(
         (img: unknown) =>
           typeof img === "string" &&
-          extractOwnedStoragePath(img, uid, ["ads"]) !== null
+          extractOwnedStoragePath(img, callerUid, ["ads"]) !== null
       )
       .slice(0, 5);
   }
@@ -361,7 +359,7 @@ export const resubmitAd = onCall(CALLABLE_OPTIONS, async (request) => {
   });
 
   if (filesToCleanup.length > 0) {
-    await deleteOwnedStorageFiles(filesToCleanup, request.auth.uid, ["ads", "cvs", "videos"]);
+    await deleteOwnedStorageFiles(filesToCleanup, callerUid, ["ads", "cvs", "videos"]);
   }
 
   await safeWriteAdminNotification(db, {

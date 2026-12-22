@@ -22,6 +22,7 @@ interface HeaderProps {
   totalActiveAdsCount: number;
   onSwitchToAdmin?: () => void;
   notifications?: UserNotificationItem[];
+  unreadNotificationsCount?: number;
   onNotificationNavigate?: (notif: UserNotificationItem) => void;
   onOpenNotificationsTab?: () => void;
 }
@@ -36,6 +37,7 @@ export const Header: React.FC<HeaderProps> = ({
   totalActiveAdsCount,
   onSwitchToAdmin,
   notifications = [],
+  unreadNotificationsCount,
   onNotificationNavigate,
   onOpenNotificationsTab,
 }) => {
@@ -106,6 +108,7 @@ export const Header: React.FC<HeaderProps> = ({
             {currentUser && (
               <NotificationBell
                 notifications={notifications}
+                unreadCountOverride={unreadNotificationsCount}
                 onNavigate={onNotificationNavigate}
                 onOpenNotificationsTab={onOpenNotificationsTab}
               />

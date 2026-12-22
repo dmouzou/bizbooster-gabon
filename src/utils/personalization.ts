@@ -14,10 +14,13 @@ export interface RankingConfig {
   windowDurationMs: number; // 120 min = 7 200 000 ms
   slotDurationMs: number; // 12 min = 720 000 ms
   totalSlots: number; // 10 créneaux
-  headBlockRatio: number; // 30% des 20 premières positions
-  headBlockSizeMax: number; // Jamais plus de 6
+  headBlockRatio: number; // 35% des 20 premières positions (7 places)
+  headBlockSizeMax: number; // Jamais plus de 7 (2 boosts max = 28.6% <= 30% CGU Art. 3.3)
   maxAdsPerAdvertiserInHead: number; // Au plus 2 par userId
   boostDurationDays: number; // 7 jours
+  discoveryWindowHours?: number; // Fenêtre de découverte des nouvelles annonces (défaut 48h)
+  discoverySlotsInHead?: number; // Places de découverte réservées en tête (défaut 1)
+  discoveryMaxExposure?: number; // Seuil d'impressions/vues considéré comme sous-exposé (défaut 30)
   tierFrequencies: Record<string, number>;
 }
 
@@ -25,10 +28,13 @@ export const DEFAULT_RANKING_CONFIG: RankingConfig = {
   windowDurationMs: 120 * 60 * 1000,
   slotDurationMs: 12 * 60 * 1000,
   totalSlots: 10,
-  headBlockRatio: 0.3,
-  headBlockSizeMax: 6,
+  headBlockRatio: 0.35,
+  headBlockSizeMax: 7,
   maxAdsPerAdvertiserInHead: 2,
   boostDurationDays: 7,
+  discoveryWindowHours: 48,
+  discoverySlotsInHead: 1,
+  discoveryMaxExposure: 30,
   tierFrequencies: {
     STANDARD: 1,
     PRO: 2,
@@ -578,6 +584,8 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
   const SLOT_DURATION_MS = config.slotDurationMs || 12 * 60 * 1000;
   const epoch = Math.floor(ctx.now / TWO_HOURS_MS);
   const slot = Math.floor((ctx.now % TWO_HOURS_MS) / SLOT_DURATION_MS);
+  // DIST-01 : Compteur de créneau global monotonic (ne se bloque plus sur 0..9)
+  const globalSlot = Math.floor(ctx.now / SLOT_DURATION_MS);
 
   const favIdSet = new Set(ctx.favoriteIds || []);
   const viewedIdSet = new Set(ctx.signals.viewedAdIds || []);
@@ -616,7 +624,8 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
       const bDiff = bucketOf(b) - bucketOf(a);
       if (bDiff !== 0) return bDiff;
       const rDiff = (relevanceMap.get(b.id) || 0) - (relevanceMap.get(a.id) || 0);
-      if (Math.abs(rDiff) >= 100) return rDiff;
+      // DIST-05 : le boost ne départage que les quasi-égalités de pertinence (< 25 pts)
+      if (Math.abs(rDiff) >= 25) return rDiff;
       const boostDiff = (isAdBoostFeatured(b, ctx.now) ? 1 : 0) - (isAdBoostFeatured(a, ctx.now) ? 1 : 0);
       if (boostDiff !== 0) return boostDiff;
       const sDiff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
@@ -680,14 +689,14 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
   sortBand(proSpotlight);
   sortBand(standardSpotlight);
 
-  // Bloc de tête borné : ≤ 30% des 20 premiers (max 6)
-  // Boosts payants plafonnés à max 30% du bloc de tête (ex: max 2 sur 6 -> 4 créneaux réservés spotlight/organique)
+  // Bloc de tête borné : ≤ 35% des 20 premiers (max 7 places - décision métier #3)
+  // Boosts payants plafonnés à strictement ≤ 30% du bloc de tête (2/7 = 28.6% <= 30% CGU Art. 3.3)
   const topPageSize = Math.min(20, ads.length);
   const maxHeadSize = Math.min(
     config.headBlockSizeMax,
     Math.max(1, Math.floor(topPageSize * config.headBlockRatio))
   );
-  const maxBoostsInHead = Math.max(1, Math.floor(maxHeadSize * 0.34));
+  const maxBoostsInHead = Math.max(1, Math.floor(maxHeadSize * 0.3));
 
   const headBlock: Ad[] = [];
   const headAdIds = new Set<string>();
@@ -705,13 +714,48 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
     return true;
   };
 
-  // Rotation des boosts uniquement si excédent > maxBoostsInHead (tous les boosts actifs tournent à tour de rôle)
+  // DIST-01 : Rotation globale des boosts excédentaires (100% des boosts tournent en tête)
   let boostAdded = 0;
   if (level1Boosted.length > 0) {
-    const offset = level1Boosted.length > maxBoostsInHead ? slot % level1Boosted.length : 0;
+    const offset =
+      level1Boosted.length > maxBoostsInHead
+        ? (globalSlot * maxBoostsInHead) % level1Boosted.length
+        : 0;
     for (let i = 0; i < level1Boosted.length && boostAdded < maxBoostsInHead; i++) {
       const candidate = level1Boosted[(i + offset) % level1Boosted.length];
       if (tryAddToHead(candidate)) boostAdded++;
+    }
+  }
+
+  // DIST-03 (décision métier #6) : Fenêtre de découverte pour les nouvelles annonces (< 48h, sous-exposées)
+  const discoveryWindowMs = (config.discoveryWindowHours ?? 48) * 3600000;
+  const discoveryMaxExp = config.discoveryMaxExposure ?? 30;
+  const discoverySlotsInHead = maxHeadSize >= 5 ? (config.discoverySlotsInHead ?? 1) : 0;
+  const isDiscoveryCandidate = (ad: Ad): boolean => {
+    const pubMs = new Date(ad.publishedAt || ad.createdAt || 0).getTime() || 0;
+    if (pubMs <= 0 || ctx.now - pubMs > discoveryWindowMs) return false;
+    const exposure = ad.impressionsCount ?? ad.viewsCount ?? 0;
+    return exposure < discoveryMaxExp;
+  };
+  const discoveryPool = ads
+    .filter((ad) => !headAdIds.has(ad.id) && !isAdBoostFeatured(ad, ctx.now) && isDiscoveryCandidate(ad))
+    .sort((a, b) => {
+      // Favoriser les annonces STANDARD/PRO sous-exposées puis les plus récentes
+      const expA = a.impressionsCount ?? a.viewsCount ?? 0;
+      const expB = b.impressionsCount ?? b.viewsCount ?? 0;
+      if (expA !== expB) return expA - expB;
+      const tA = new Date(a.publishedAt || a.createdAt || 0).getTime() || 0;
+      const tB = new Date(b.publishedAt || b.createdAt || 0).getTime() || 0;
+      return tB - tA;
+    });
+  let discoveryAddedInHead = 0;
+  if (discoveryPool.length > 0 && discoverySlotsInHead > 0) {
+    const dOffset = globalSlot % discoveryPool.length;
+    for (let i = 0; i < discoveryPool.length && discoveryAddedInHead < discoverySlotsInHead; i++) {
+      const candidate = discoveryPool[(i + dOffset) % discoveryPool.length];
+      if (!headAdIds.has(candidate.id) && tryAddToHead(candidate)) {
+        discoveryAddedInHead++;
+      }
     }
   }
 
@@ -732,27 +776,70 @@ export function rankAds(ads: Ad[], ctx: RankingContext): Ad[] {
     }
   }
 
-  // Reste du flux : boosts excédentaires intercalés avec le flux organique trié par score
-  const remainingBoosts = level1Boosted.filter((ad) => !headAdIds.has(ad.id));
+  // DIST-02 : Bonus de palier modéré hors bloc de tête pour préserver la valeur VIP=BUSINESS > ELITE > PRO > STANDARD
+  const getTierTailBonus = (ad: Ad): number => {
+    const t = getAdEffectiveTier(ad);
+    if (t === 'VIP' || t === 'BUSINESS') return 25;
+    if (t === 'ELITE') return 15;
+    if (t === 'PRO') return 8;
+    return 0;
+  };
+
+  // Reste du flux : boosts excédentaires tournant par globalSlot + flux organique stratifié
+  const rawRemainingBoosts = level1Boosted.filter((ad) => !headAdIds.has(ad.id));
+  const remainingBoosts =
+    rawRemainingBoosts.length > 1
+      ? (() => {
+          const rot = (globalSlot * 3) % rawRemainingBoosts.length;
+          return [...rawRemainingBoosts.slice(rot), ...rawRemainingBoosts.slice(0, rot)];
+        })()
+      : rawRemainingBoosts;
+
   const remainingOrganic = ads
     .filter((ad) => !headAdIds.has(ad.id) && !isAdBoostFeatured(ad, ctx.now))
     .sort((a, b) => {
-      const sDiff = (scoreMap.get(b.id) || 0) - (scoreMap.get(a.id) || 0);
+      const sDiff =
+        (scoreMap.get(b.id) || 0) +
+        getTierTailBonus(b) -
+        ((scoreMap.get(a.id) || 0) + getTierTailBonus(a));
       if (sDiff !== 0) return sDiff;
       const tA = new Date(a.publishedAt || a.createdAt || 0).getTime() || 0;
       const tB = new Date(b.publishedAt || b.createdAt || 0).getTime() || 0;
       return tB - tA;
     });
 
-  // Intercaler les boosts excédentaires tous les 3 slots organiques pour éviter tout "effet falaise"
+  // Réserver 1 place de découverte supplémentaire juste après le bloc de tête (top 12) si disponible
   const tail: Ad[] = [];
+  const usedInTail = new Set<string>();
+  const extraDiscovery =
+    ads.length >= 20 && discoverySlotsInHead > 0
+      ? discoveryPool.find((ad) => !headAdIds.has(ad.id))
+      : undefined;
+
   let bIdx = 0;
   let oIdx = 0;
+  let extraDiscoveryInserted = false;
   while (oIdx < remainingOrganic.length || bIdx < remainingBoosts.length) {
-    if (bIdx < remainingBoosts.length && (tail.length % 4 === 1 || oIdx >= remainingOrganic.length)) {
-      tail.push(remainingBoosts[bIdx++]);
+    if (!extraDiscoveryInserted && extraDiscovery && tail.length === 1) {
+      extraDiscoveryInserted = true;
+      if (!usedInTail.has(extraDiscovery.id)) {
+        tail.push(extraDiscovery);
+        usedInTail.add(extraDiscovery.id);
+        continue;
+      }
+    }
+    if (bIdx < remainingBoosts.length && (tail.length % 3 === 1 || oIdx >= remainingOrganic.length)) {
+      const bAd = remainingBoosts[bIdx++];
+      if (!usedInTail.has(bAd.id)) {
+        tail.push(bAd);
+        usedInTail.add(bAd.id);
+      }
     } else if (oIdx < remainingOrganic.length) {
-      tail.push(remainingOrganic[oIdx++]);
+      const oAd = remainingOrganic[oIdx++];
+      if (!usedInTail.has(oAd.id)) {
+        tail.push(oAd);
+        usedInTail.add(oAd.id);
+      }
     }
   }
 

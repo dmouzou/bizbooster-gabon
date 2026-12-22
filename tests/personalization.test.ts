@@ -187,8 +187,8 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
     const returnedIds = new Set(ranked.map((a) => a.id));
     expect(returnedIds.size).toBe(ads.length);
 
-    // Bloc de tête borné (≤ 30% des 20 premières positions => au plus 6)
-    const headBlock = ranked.slice(0, 6);
+    // Bloc de tête borné (≤ 35% des 20 premières positions => au plus 7 places, max 2 boosts = 28.6%)
+    const headBlock = ranked.slice(0, 7);
     const heavyInHead = headBlock.filter((a) => a.userId === 'user_monopolist');
     expect(heavyInHead.length).toBeLessThanOrEqual(2);
   });
@@ -434,5 +434,62 @@ describe('Phase 4: Algorithme de personnalisation & classement (personalization.
       if (ranked[i].userId !== 'spam_seller') continue;
       expect(windowSlice).not.toContain('spam_seller');
     }
+  });
+
+  // 13. DIST-01 : 100% des boosts excédentaires (> 11) tournent dans le bloc de tête via globalSlot
+  it('13. DIST-01 : 30 annonces boostées accèdent toutes au bloc de tête sur 15 créneaux successifs', () => {
+    const boostedAds: Ad[] = Array.from({ length: 30 }, (_, i) =>
+      createMockAd({
+        id: `b_${i}`,
+        userId: `seller_b_${i}`,
+        ownerTier: 'STANDARD',
+        isFeatured: true,
+        featuredAt: new Date(baseNow - 3600000).toISOString(),
+        featuredUntil: new Date(baseNow + 7 * 86400000).toISOString(),
+      })
+    );
+    const seenInHead = new Set<string>();
+    for (let s = 0; s < 15; s++) {
+      const ranked = rankAds(boostedAds, {
+        now: baseNow + s * DEFAULT_RANKING_CONFIG.slotDurationMs,
+        signals: createMockSignals(),
+        favoriteIds: [],
+        config: DEFAULT_RANKING_CONFIG,
+      });
+      ranked.slice(0, 7).forEach((ad) => seenInHead.add(ad.id));
+    }
+    expect(seenInHead.size).toBe(30);
+  });
+
+  // 14. DIST-03 : Découverte des nouvelles annonces (< 48h, faible exposition) dans le top 7/12
+  it('14. DIST-03 : une nouvelle annonce Standard non boostée (< 48h) obtient un créneau découverte', () => {
+    const oldVips: Ad[] = Array.from({ length: 25 }, (_, i) =>
+      createMockAd({
+        id: `vip_old_${i}`,
+        userId: `vip_u_${i}`,
+        ownerTier: 'BUSINESS',
+        publishedAt: new Date(baseNow - 10 * 86400000).toISOString(),
+        viewsCount: 100,
+        impressionsCount: 200,
+      })
+    );
+    const brandNewStd = createMockAd({
+      id: 'new_std_discovery',
+      userId: 'new_seller',
+      ownerTier: 'STANDARD',
+      isFeatured: false,
+      publishedAt: new Date(baseNow - 2 * 3600000).toISOString(),
+      viewsCount: 0,
+      impressionsCount: 0,
+    });
+    const ranked = rankAds([...oldVips, brandNewStd], {
+      now: baseNow,
+      signals: createMockSignals(),
+      favoriteIds: [],
+      config: DEFAULT_RANKING_CONFIG,
+    });
+    const idx = ranked.findIndex((a) => a.id === 'new_std_discovery');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(idx).toBeLessThan(7);
   });
 });

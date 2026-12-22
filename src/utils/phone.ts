@@ -31,7 +31,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Gabon',
     flag: '🇬🇦',
     dialCode: '+241',
-    placeholder: 'Ex: 074 43 21 88 ou 062 34 56 78',
+    placeholder: 'Ex: 74 43 21 88 ou 62 34 56 78',
     digitsLength: 8,
     label: 'Gabon (+241)',
   },
@@ -76,7 +76,7 @@ export const COUNTRIES: Record<SupportedCountry, CountryInfo> = {
     name: 'Ghana',
     flag: '🇬🇭',
     dialCode: '+233',
-    placeholder: 'Ex: 024 123 4567 ou 050 123 4567',
+    placeholder: 'Ex: 24 123 4567 ou 50 123 4567',
     digitsLength: 9,
     label: 'Ghana (+233)',
   },
@@ -604,6 +604,12 @@ export function getAuthErrorMessage(err: unknown, country: SupportedCountry = 'G
 
     case 'auth/weak-password':
       return 'Mot de passe trop faible (6 caractères minimum).';
+
+    case 'auth/password-does-not-meet-requirements':
+      return 'Ce mot de passe ne respecte pas les exigences de sécurité requises.';
+
+    case 'auth/user-disabled':
+      return 'Ce compte est suspendu. Veuillez contacter le support.';
 
     case 'auth/requires-recent-login':
       return 'Pour votre sécurité, recommencez la vérification.';

@@ -3,6 +3,7 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import { txWriteActivityLog } from "./activityJournal";
 import { ALLOWED_CORS_ORIGINS } from "./securityHelpers";
+import { assertSuperAdmin, normalizeRoleValue } from "./adminAuth";
 
 export const setRole = onCall(
   {
@@ -13,29 +14,16 @@ export const setRole = onCall(
     cors: ALLOWED_CORS_ORIGINS,
   },
   async (request) => {
-  if (!request.auth || !request.auth.uid) {
-    throw new HttpsError("unauthenticated", "Authentification requise.");
-  }
+  const callerUid = await assertSuperAdmin({ auth: request.auth as any });
 
-  // Vérifier rôle SUPER_ADMIN (custom claim ou Firestore)
-  const tokenRole = request.auth.token?.role;
-  let isSuper = tokenRole === "SUPER_ADMIN" || tokenRole === "SUPER ADMIN";
-  if (!isSuper) {
-    const db = getFirestore();
-    const callerDoc = await db.collection("users").doc(request.auth.uid).get();
-    const callerData = callerDoc.data() || {};
-    const normalized = String(callerData.role || "").trim().toUpperCase().replace(/[\s_-]+/g, "");
-    if (normalized === "SUPERADMIN" || callerData.role === "SUPER_ADMIN") {
-      isSuper = true;
-    }
-  }
-
-  if (!isSuper) {
-    throw new HttpsError("permission-denied", "Accès réservé exclusivement au Super Administrateur.");
+  const authTime = Number(request.auth?.token?.auth_time || 0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!authTime || nowSec - authTime > 600) {
+    throw new HttpsError("failed-precondition", "reauth-required");
   }
 
   const { targetUid, role } = (request.data || {}) as { targetUid?: string; role?: string };
-  if (!targetUid || typeof targetUid !== "string") {
+  if (!targetUid || typeof targetUid !== "string" || targetUid.includes("/")) {
     throw new HttpsError("invalid-argument", "Identifiant utilisateur cible manquant.");
   }
 
@@ -44,58 +32,66 @@ export const setRole = onCall(
   }
 
   const db = getFirestore();
+  const authAdmin = getAuth();
   const userRef = db.collection("users").doc(targetUid);
-  const userDoc = await userRef.get();
-  if (!userDoc.exists) {
-    throw new HttpsError("not-found", "Utilisateur cible introuvable.");
-  }
 
-  const currentData = userDoc.data() || {};
-  const currentNorm = String(currentData.role || "USER").trim().toUpperCase().replace(/[\s_-]+/g, "");
-  const currentRole = currentNorm === "SUPERADMIN" ? "SUPER_ADMIN" : currentNorm === "ADMIN" ? "ADMIN" : "USER";
-
-  // S5 : Interdire de se rétrograder soi-même
-  if (targetUid === request.auth.uid && role !== "SUPER_ADMIN") {
-    throw new HttpsError(
-      "failed-precondition",
-      "Vous ne pouvez pas rétrograder votre propre compte Super Administrateur."
-    );
-  }
-
-  // S5 : Interdire le saut direct USER -> SUPER_ADMIN (doit passer par ADMIN ou création manuelle)
-  if (currentRole === "USER" && role === "SUPER_ADMIN") {
-    throw new HttpsError(
-      "failed-precondition",
-      "Un compte utilisateur standard doit d'abord être modérateur (ADMIN) avant toute promotion Super Administrateur."
-    );
-  }
-
-  // S5 : Protéger le dernier Super Administrateur contre toute rétrogradation
-  if (currentRole === "SUPER_ADMIN" && role !== "SUPER_ADMIN") {
-    const superAdminsSnap = await db
-      .collection("users")
-      .where("role", "in", ["SUPER_ADMIN", "SUPER ADMIN"])
-      .get();
-    if (superAdminsSnap.size <= 1) {
-      throw new HttpsError(
-        "failed-precondition",
-        "Impossible de rétrograder le dernier Super Administrateur actif."
-      );
+  // Vérifier aussi les claims Auth existantes (ne pas écraser phoneVerified/country/isBanned)
+  let existingAuthClaims: Record<string, unknown> = {};
+  try {
+    const targetAuth = await authAdmin.getUser(targetUid);
+    existingAuthClaims = { ...(targetAuth.customClaims || {}) };
+  } catch (authErr: any) {
+    if (authErr?.code !== "auth/user-not-found") {
+      throw new HttpsError("internal", "Impossible de vérifier les droits Auth actuels du compte cible.");
     }
   }
 
-  // 1. Poser le custom claim sur Firebase Auth
-  await getAuth().setCustomUserClaims(targetUid, { role });
+  // Gouvernance stricte alignée entre l'UI et le backend :
+  // - Un compte standard (USER) ne peut pas être promu ADMIN ou SUPER_ADMIN via l'API.
+  // - Un SUPER_ADMIN ne peut pas être rétrogradé via l'API (révocation manuelle en base uniquement).
+  // - Un modérateur (ADMIN) ne peut être que promu SUPER_ADMIN via l'API.
+  let targetLabel = targetUid;
+  let currentRole: "USER" | "ADMIN" | "SUPER_ADMIN" = "USER";
 
-  // B16: Révoquer immédiatement les jetons pour qu'une rétrogradation prenne effet sans attendre 1 heure
-  try {
-    await getAuth().revokeRefreshTokens(targetUid);
-  } catch (revErr) {
-    console.warn("[setRole] Erreur lors de revokeRefreshTokens:", revErr);
-  }
-
-  // 2. Mettre à jour Firestore et journaliser dans la même transaction
   await db.runTransaction(async (tx) => {
+    const userDoc = await tx.get(userRef);
+    if (!userDoc.exists) {
+      throw new HttpsError("not-found", "Utilisateur cible introuvable.");
+    }
+
+    const currentData = userDoc.data() || {};
+    targetLabel = (currentData.name as string) || targetUid;
+    currentRole = normalizeRoleValue(currentData.role);
+    const claimRole = existingAuthClaims.role !== undefined ? normalizeRoleValue(existingAuthClaims.role) : currentRole;
+
+    if (currentRole === "SUPER_ADMIN" || claimRole === "SUPER_ADMIN") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Un Super Administrateur ne peut pas être modifié ou rétrogradé depuis l'interface. Toute révocation doit être effectuée manuellement en base."
+      );
+    }
+
+    if (targetUid === callerUid) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Vous ne pouvez pas modifier votre propre rôle Super Administrateur."
+      );
+    }
+
+    if (currentRole === "USER" || claimRole === "USER") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Un compte utilisateur standard ne peut pas être promu administrateur depuis l'interface (création réservée manuellement)."
+      );
+    }
+
+    if (currentRole !== "ADMIN" || role !== "SUPER_ADMIN") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Seule la promotion d'un modérateur (ADMIN) vers Super Administrateur (SUPER_ADMIN) est autorisée via cette interface."
+      );
+    }
+
     tx.update(userRef, {
       role,
       updatedAt: new Date().toISOString(),
@@ -106,7 +102,7 @@ export const setRole = onCall(
       action: "SET_ROLE",
       targetUid,
       role,
-      actorUid: request.auth!.uid,
+      actorUid: callerUid,
       timestamp: FieldValue.serverTimestamp(),
     });
 
@@ -116,19 +112,38 @@ export const setRole = onCall(
       source: "ADMIN_PANEL",
       severity: "CRITICAL",
       sensitive: true,
-      summary: `Rôle système modifié (${currentRole} → ${role}) pour ${currentData.name || targetUid}`,
-      actorId: request.auth!.uid,
+      summary: `Rôle système modifié (${currentRole} → ${role}) pour ${targetLabel}`,
+      actorId: callerUid,
       actorEmail: (request.auth!.token as any)?.email || null,
       actorRole: "SUPER_ADMIN",
       targetType: "USER",
       targetId: targetUid,
-      targetLabel: (currentData.name as string) || targetUid,
+      targetLabel,
       metadata: {
         before: {role: currentRole},
         after: {role},
       },
     });
   });
+
+  // 2. Fusionner les custom claims sur Firebase Auth (rollback Firestore si échec)
+  try {
+    await authAdmin.setCustomUserClaims(targetUid, {
+      ...existingAuthClaims,
+      role,
+    });
+  } catch (claimErr) {
+    console.error("[setRole] Échec setCustomUserClaims, rollback Firestore:", claimErr);
+    await userRef.update({ role: currentRole, updatedAt: new Date().toISOString() }).catch(() => undefined);
+    throw new HttpsError("internal", "Impossible de mettre à jour les droits d'authentification.");
+  }
+
+  // B16: Révoquer immédiatement les jetons pour forcer le renouvellement avec la nouvelle claim
+  try {
+    await authAdmin.revokeRefreshTokens(targetUid);
+  } catch (revErr) {
+    console.warn("[setRole] Erreur lors de revokeRefreshTokens:", revErr);
+  }
 
   return { success: true, targetUid, role };
 });

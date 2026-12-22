@@ -54,10 +54,17 @@ const CALLABLE_OPTIONS = {
 };
 
 /**
- * Initialise le document système promotions/welcome_first_100 s'il n'existe pas encore.
+ * Initialise le document système promotions/welcome_first_100 s'il n'existe pas encore
+ * et n'a pas été définitivement supprimé par le Super Admin (Q-03 A).
  */
 export async function ensureWelcomePromoExists(db: Firestore): Promise<void> {
-  const ref = db.collection("promotions").doc(WELCOME_PROMO_ID);
+  const [metaSnap, ref] = await Promise.all([
+    db.collection("system_meta").doc("welcome_promo").get(),
+    Promise.resolve(db.collection("promotions").doc(WELCOME_PROMO_ID)),
+  ]);
+  if (metaSnap.exists && metaSnap.data()?.deleted === true) {
+    return;
+  }
   const snap = await ref.get();
   if (!snap.exists) {
     const nowIso = new Date().toISOString();
@@ -71,7 +78,7 @@ export async function ensureWelcomePromoExists(db: Firestore): Promise<void> {
 
 /**
  * Inscrit un nouveau compte (uniquement les nouvelles inscriptions USER)
- * dans l'offre des 100 premiers comptes si celle-ci est active et non saturée.
+ * dans l'offre des 100 premiers comptes si celle-ci est active, non supprimée et non saturée.
  */
 export async function enrollNewUserInWelcomePromo(
   db: Firestore,
@@ -83,6 +90,7 @@ export async function enrollNewUserInWelcomePromo(
   if (roleNorm !== "USER") return;
 
   const promoRef = db.collection("promotions").doc(WELCOME_PROMO_ID);
+  const metaRef = db.collection("system_meta").doc("welcome_promo");
   const userRef = db.collection("users").doc(uid);
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
@@ -92,13 +100,25 @@ export async function enrollNewUserInWelcomePromo(
   let discountPct = 60;
 
   await db.runTransaction(async (tx) => {
-    const [promoSnap, freshUserSnap] = await Promise.all([
+    const [metaSnap, promoSnap, freshUserSnap] = await Promise.all([
+      tx.get(metaRef),
       tx.get(promoRef),
       tx.get(userRef),
     ]);
     if (!freshUserSnap.exists) return;
     const freshUser = freshUserSnap.data() || {};
     if (freshUser.welcomePromoEvaluated === true) return;
+
+    // Q-03 (A) : si l'offre de bienvenue a été définitivement supprimée, ne jamais la recréer.
+    if (metaSnap.exists && metaSnap.data()?.deleted === true) {
+      tx.update(userRef, {
+        welcomePromoEvaluated: true,
+        welcomePromoEligible: false,
+        welcomePromoRemainingAds: 0,
+        updatedAt: nowIso,
+      });
+      return;
+    }
 
     let promoData = promoSnap.exists ? promoSnap.data() || {} : null;
     if (!promoData) {
@@ -382,58 +402,64 @@ export const savePromotion = onCall(CALLABLE_OPTIONS, async (request) => {
   const applyToBaseOnly = isWelcome ? true : Boolean(payload.applyToBaseOnly);
 
   const db = getFirestore();
-  if (kind === "COUPON" && code) {
-    const dupSnap = await db
-      .collection("promotions")
-      .where("kind", "==", "COUPON")
-      .where("code", "==", code)
-      .get();
-    const conflict = dupSnap.docs.find((d) => d.id !== promoId);
-    if (conflict) {
-      throw new HttpsError(
-        "already-exists",
-        `Un autre coupon utilise déjà le code « ${code} ».`
-      );
-    }
-  }
-
   const nowIso = new Date().toISOString();
   const targetRef = promoId
     ? db.collection("promotions").doc(promoId)
     : db.collection("promotions").doc();
-  const existingSnap = promoId ? await targetRef.get() : null;
-  const isUpdate = Boolean(existingSnap?.exists);
-  const prevData = existingSnap?.data() || {};
+  let isUpdate = false;
+  let prevData: Record<string, unknown> = {};
 
-  const docData: Record<string, unknown> = {
-    kind,
-    name,
-    description,
-    ...(code ? {code} : {code: FieldValue.delete()}),
-    discountType,
-    discountValue: Math.round(discountValue),
-    scopes,
-    applyToBaseOnly,
-    isActive,
-    isWelcomeFirst100: isWelcome,
-    maxTotalUses,
-    maxUsesPerUser: isWelcome ? maxUsesPerUser ?? 3 : maxUsesPerUser,
-    ...(isWelcome ? {maxAccountsCount} : {}),
-    minAmountFcfa,
-    startsAt,
-    endsAt,
-    updatedAt: nowIso,
-    updatedBy: adminUid,
-  };
+  // ANOM-MOY-10 : Vérification atomique d'unicité du code coupon en transaction
+  await db.runTransaction(async (tx) => {
+    if (kind === "COUPON" && code) {
+      const dupQuery = db
+        .collection("promotions")
+        .where("kind", "==", "COUPON")
+        .where("code", "==", code);
+      const dupSnap = await tx.get(dupQuery);
+      const conflict = dupSnap.docs.find((d) => d.id !== targetRef.id);
+      if (conflict) {
+        throw new HttpsError(
+          "already-exists",
+          `Un autre coupon utilise déjà le code « ${code} ».`
+        );
+      }
+    }
 
-  if (!isUpdate) {
-    docData.currentUsesCount = 0;
-    if (isWelcome) docData.enrolledAccountsCount = 0;
-    docData.createdAt = nowIso;
-    docData.createdBy = adminUid;
-  }
+    const existingSnap = promoId ? await tx.get(targetRef) : null;
+    isUpdate = Boolean(existingSnap?.exists);
+    prevData = existingSnap?.data() || {};
 
-  await targetRef.set(docData, {merge: true});
+    const docData: Record<string, unknown> = {
+      kind,
+      name,
+      description,
+      ...(code ? {code} : {code: FieldValue.delete()}),
+      discountType,
+      discountValue: Math.round(discountValue),
+      scopes,
+      applyToBaseOnly,
+      isActive,
+      isWelcomeFirst100: isWelcome,
+      maxTotalUses,
+      maxUsesPerUser: isWelcome ? maxUsesPerUser ?? 3 : maxUsesPerUser,
+      ...(isWelcome ? {maxAccountsCount} : {}),
+      minAmountFcfa,
+      startsAt,
+      endsAt,
+      updatedAt: nowIso,
+      updatedBy: adminUid,
+    };
+
+    if (!isUpdate) {
+      docData.currentUsesCount = 0;
+      if (isWelcome) docData.enrolledAccountsCount = 0;
+      docData.createdAt = nowIso;
+      docData.createdBy = adminUid;
+    }
+
+    tx.set(targetRef, docData, {merge: true});
+  });
 
   if (isWelcome) {
     await db.collection("settings").doc("public_config").set(
@@ -553,11 +579,18 @@ export const deletePromotion = onCall(CALLABLE_OPTIONS, async (request) => {
   const data = snap.data() || {};
   await ref.delete();
   if (promoId === WELCOME_PROMO_ID) {
-    await db.collection("system_meta").doc("welcome_promo").set({
-      deleted: true,
-      deletedBy: adminUid,
-      deletedAt: new Date().toISOString(),
-    }, {merge: true});
+    const nowIso = new Date().toISOString();
+    await Promise.all([
+      db.collection("system_meta").doc("welcome_promo").set({
+        deleted: true,
+        deletedBy: adminUid,
+        deletedAt: nowIso,
+      }, {merge: true}),
+      db.collection("settings").doc("public_config").set(
+        {welcomePromoActive: false, updatedAt: nowIso},
+        {merge: true}
+      ),
+    ]);
   }
 
   await safeWriteActivityLog(db, {

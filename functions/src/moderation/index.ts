@@ -7,41 +7,17 @@ import { txWriteActivityLog, safeWriteActivityLog } from "../activityJournal";
 import { ALLOWED_CORS_ORIGINS, sanitizeCvVisibility } from "../securityHelpers";
 import { txWriteUserNotification, cleanText } from "../notifications";
 import { syncCompanyOnEmployerApproval } from "../companies";
+import { assertAnyAdmin, normalizeBlocklistPhoneDigits, normalizeRoleValue } from "../adminAuth";
 
 /**
- * Garde d'authentification et de rôle pour la modération côté serveur (Phase 3 - Étape 3.1)
+ * Garde d'authentification et de rôle pour la modération côté serveur (délègue à adminAuth.ts)
  */
 export async function assertAdmin(auth: any): Promise<{ uid: string; email?: string; isSuperAdmin: boolean }> {
-  if (!auth) {
-    throw new HttpsError("unauthenticated", "Authentification requise.");
-  }
-  const role = auth.token?.role;
-  if (role === "SUPER_ADMIN" || role === "SUPER ADMIN") {
-    return { uid: auth.uid, email: auth.token?.email, isSuperAdmin: true };
-  }
-  if (role === "ADMIN") {
-    return { uid: auth.uid, email: auth.token?.email, isSuperAdmin: false };
-  }
-
-  // Repli sécurisé sur le document Firestore si le claim n'est pas encore rechargé
-  const db = getFirestore();
-  const userSnap = await db.collection("users").doc(auth.uid).get();
-  if (userSnap.exists) {
-    const data = userSnap.data() || {};
-    const docRole = String(data.role || "").toUpperCase().replace(/[\s_-]+/g, "");
-    if (docRole === "SUPERADMIN") {
-      return { uid: auth.uid, email: auth.token?.email || data.email, isSuperAdmin: true };
-    }
-    if (docRole === "ADMIN") {
-      return { uid: auth.uid, email: auth.token?.email || data.email, isSuperAdmin: false };
-    }
-  }
-
-  throw new HttpsError("permission-denied", "Action réservée aux administrateurs.");
+  return assertAnyAdmin({ auth });
 }
 
 export async function assertSuperAdmin(auth: any): Promise<{ uid: string; email?: string }> {
-  const admin = await assertAdmin(auth);
+  const admin = await assertAnyAdmin({ auth });
   if (!admin.isSuperAdmin) {
     throw new HttpsError("permission-denied", "Action strictement réservée au Super Administrateur.");
   }
@@ -385,6 +361,9 @@ export const deleteAd = onCall(CALLABLE_OPTIONS, async (request) => {
         previousStatus: ad.status || null,
         ownerUserId: ad.userId || null,
         category: ad.mainCategory || null,
+        paidAmount: Number(ad.paidAmount || 0),
+        paymentMethod: ad.paymentMethod || null,
+        transactionRef: ad.transactionRef || null,
       },
     });
   });
@@ -512,7 +491,11 @@ export const approveKyc = onCall(CALLABLE_OPTIONS, async (request) => {
     }
   } catch (err) {
     if (err instanceof HttpsError) throw err;
-    console.warn("[approveKyc] Erreur vérification existence fichier Storage:", err);
+    console.error("[approveKyc] Erreur vérification existence fichier Storage:", err);
+    throw new HttpsError(
+      "unavailable",
+      "Impossible de vérifier la présence du document KYC dans Storage. Veuillez réessayer."
+    );
   }
 
   const db = getFirestore();
@@ -594,6 +577,18 @@ export const approveKyc = onCall(CALLABLE_OPTIONS, async (request) => {
     });
   });
 
+  // ANOM-MOY-14 : Synchroniser également la vitrine companies/{uid} lors d'un rejet Employeur
+  await db.collection("companies").doc(uid).set(
+    {
+      isVerifiedEmployer: false,
+      isBadgePaused: true,
+      badgePausedReason: "EMPLOYER_REJECTED",
+      isPublic: false,
+      updatedAt: nowIso,
+    },
+    { merge: true }
+  ).catch(() => {});
+
   return { success: true, uid };
 });
 
@@ -620,6 +615,12 @@ export const rejectKyc = onCall(CALLABLE_OPTIONS, async (request) => {
     }
 
     const targetUserData = userDoc.data() || {};
+    if (targetUserData.idVerificationStatus === "VERIFIED") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Ce KYC est déjà validé (VERIFIED). Utilisez une révocation explicite si nécessaire."
+      );
+    }
 
     tx.update(userRef, {
       idVerificationStatus: "REJECTED",
@@ -676,6 +677,18 @@ export const rejectKyc = onCall(CALLABLE_OPTIONS, async (request) => {
     });
   });
 
+  // ANOM-MOY-14 : Synchroniser également la vitrine companies/{uid} lors d'un rejet Employeur
+  await db.collection("companies").doc(uid).set(
+    {
+      isVerifiedEmployer: false,
+      isBadgePaused: true,
+      badgePausedReason: "EMPLOYER_REJECTED",
+      isPublic: false,
+      updatedAt: nowIso,
+    },
+    { merge: true }
+  ).catch(() => {});
+
   return { success: true, uid };
 });
 
@@ -708,11 +721,29 @@ export const setSubscription = onCall(CALLABLE_OPTIONS, async (request) => {
     const data = userDoc.data() || {};
     const oldTier = data.subscriptionTier || "STANDARD";
 
+    const nowMs = Date.now();
     tx.update(userRef, {
       subscriptionTier,
       subscriptionExpiresAt: subscriptionTier === "STANDARD" ? FieldValue.delete() : newExpiresAt,
       subscriptionStartedAt: nowIso,
+      scheduledDowngradeTier: FieldValue.delete(),
       updatedAt: nowIso,
+    });
+
+    txWriteUserNotification(tx, db, {
+      userId,
+      notifId: `sub_adm_${userId}_${nowMs}`,
+      type: "SUBSCRIPTION_ACTIVATED",
+      severity: "SUCCESS",
+      title: subscriptionTier === "STANDARD"
+        ? "Retour au forfait Standard"
+        : `Forfait ${subscriptionTier} activé`,
+      message: subscriptionTier === "STANDARD"
+        ? "Votre compte a été replacé au forfait Standard par l'administration."
+        : `Votre forfait ${subscriptionTier} est actif jusqu'au ${new Date(newExpiresAt).toLocaleDateString("fr-FR")}.`,
+      targetType: "SUBSCRIPTION",
+      targetId: userId,
+      timestampMs: nowMs,
     });
 
     const logRef = db.collection("moderation_logs").doc();
@@ -761,8 +792,8 @@ export const adjustBoosters = onCall(CALLABLE_OPTIONS, async (request) => {
     throw new HttpsError("invalid-argument", "Identifiant utilisateur requis.");
   }
   const numericDelta = Number(delta);
-  if (isNaN(numericDelta) || numericDelta === 0) {
-    throw new HttpsError("invalid-argument", "Variation de boosters invalide.");
+  if (!Number.isInteger(numericDelta) || numericDelta === 0) {
+    throw new HttpsError("invalid-argument", "Variation de boosters invalide (entier non nul requis).");
   }
 
   const db = getFirestore();
@@ -775,12 +806,26 @@ export const adjustBoosters = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("not-found", "Utilisateur introuvable.");
     }
     const data = userDoc.data() || {};
-    const current = Number(data.freeBoostsRemaining) || 0;
+    const current = Number(data.freeBoostsRemaining ?? data.freeBoosts) || 0;
     newTotal = Math.max(0, Math.min(20, current + numericDelta));
+    const nowMs = Date.now();
 
     tx.update(userRef, {
       freeBoostsRemaining: newTotal,
-      updatedAt: new Date().toISOString(),
+      freeBoosts: newTotal,
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+
+    txWriteUserNotification(tx, db, {
+      userId,
+      notifId: `boost_adm_${userId}_${nowMs}`,
+      type: "BOOSTER_PACK_ACTIVATED",
+      severity: "INFO",
+      title: "Solde de boosters mis à jour",
+      message: `Votre solde de boosters est désormais de ${newTotal} / 20.`,
+      targetType: "SUBSCRIPTION",
+      targetId: userId,
+      timestampMs: nowMs,
     });
 
     const logRef = db.collection("moderation_logs").doc();
@@ -839,6 +884,13 @@ export const resolveReport = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("not-found", "Signalement introuvable.");
     }
     const reportData = repDoc.data() || {};
+    const currentStatus = String(reportData.status || "PENDING").toUpperCase();
+    if (currentStatus !== "PENDING" && currentStatus !== "ESCALATED") {
+      throw new HttpsError(
+        "failed-precondition",
+        `Ce signalement a déjà été traité (statut actuel : ${currentStatus}).`
+      );
+    }
 
     tx.update(reportRef, {
       status: "RESOLVED",
@@ -848,8 +900,8 @@ export const resolveReport = onCall(CALLABLE_OPTIONS, async (request) => {
       resolvedBy: admin.uid,
     });
 
-    // F4: Décrémenter le compteur de signalements de l'annonce si le rapport était PENDING
-    if (reportData.status === "PENDING" && reportData.adId) {
+    // F4: Décrémenter le compteur de signalements de l'annonce si le rapport était actif
+    if ((currentStatus === "PENDING" || currentStatus === "ESCALATED") && reportData.adId) {
       const adRef = db.collection("ads").doc(reportData.adId);
       const adDoc = await tx.get(adRef);
       if (adDoc.exists) {
@@ -916,6 +968,13 @@ export const dismissReport = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("not-found", "Signalement introuvable.");
     }
     const reportData = repDoc.data() || {};
+    const currentStatus = String(reportData.status || "PENDING").toUpperCase();
+    if (currentStatus !== "PENDING" && currentStatus !== "ESCALATED") {
+      throw new HttpsError(
+        "failed-precondition",
+        `Ce signalement a déjà été traité (statut actuel : ${currentStatus}).`
+      );
+    }
 
     tx.update(reportRef, {
       status: "DISMISSED",
@@ -926,8 +985,8 @@ export const dismissReport = onCall(CALLABLE_OPTIONS, async (request) => {
       dismissedBy: admin.uid,
     });
 
-    // F4: Décrémenter le compteur de signalements de l'annonce si le rapport était PENDING
-    if (reportData.status === "PENDING" && reportData.adId) {
+    // F4: Décrémenter le compteur de signalements de l'annonce si le rapport était actif
+    if ((currentStatus === "PENDING" || currentStatus === "ESCALATED") && reportData.adId) {
       const adRef = db.collection("ads").doc(reportData.adId);
       const adDoc = await tx.get(adRef);
       if (adDoc.exists) {
@@ -999,7 +1058,6 @@ export const setExemption = onCall(CALLABLE_OPTIONS, async (request) => {
     tx.update(userRef, {
       exemptFromPaymentAndKyc: boolExempt,
       isExempt: boolExempt,
-      ...(!boolExempt ? { freeBoostsRemaining: 0 } : {}),
       updatedAt: new Date().toISOString(),
     });
 
@@ -1117,7 +1175,7 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
   const authAdmin = getAuth();
   const userRef = db.collection("users").doc(targetUserId);
 
-  // 1. Interdire le ban d'un administrateur
+  // 1. Interdire le ban d'un administrateur (vérifier Firestore ET custom claims Auth)
   const targetDoc = await userRef.get();
   if (targetDoc.exists) {
     const targetData = targetDoc.data() || {};
@@ -1126,13 +1184,42 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
       throw new HttpsError("permission-denied", "Impossible de bannir un compte administrateur.");
     }
   }
-
-  // 2. Désactiver le compte Auth et révoquer les tokens
+  let targetAuthRecord: Awaited<ReturnType<typeof authAdmin.getUser>> | null = null;
   try {
-    await authAdmin.updateUser(targetUserId, { disabled: true });
-    await authAdmin.revokeRefreshTokens(targetUserId);
-  } catch (err: any) {
-    console.warn(`[banUser] Avertissement désactivation Auth (${targetUserId}):`, err?.message);
+    targetAuthRecord = await authAdmin.getUser(targetUserId);
+    const claimRole = String(targetAuthRecord.customClaims?.role || "")
+      .toUpperCase()
+      .replace(/[\s_-]+/g, "");
+    if (
+      claimRole === "ADMIN" ||
+      claimRole === "SUPERADMIN" ||
+      targetAuthRecord.customClaims?.isSuperAdmin === true
+    ) {
+      throw new HttpsError("permission-denied", "Impossible de bannir un compte administrateur.");
+    }
+  } catch (authLookupErr: any) {
+    if (authLookupErr instanceof HttpsError) throw authLookupErr;
+    if (authLookupErr?.code !== "auth/user-not-found") {
+      console.warn(`[banUser] Avertissement lecture Auth (${targetUserId}):`, authLookupErr?.message);
+    }
+  }
+
+  // 2. Désactiver le compte Auth, poser la claim isBanned: true et révoquer les tokens
+  if (targetAuthRecord) {
+    try {
+      await authAdmin.updateUser(targetUserId, { disabled: true });
+      await authAdmin.setCustomUserClaims(targetUserId, {
+        ...(targetAuthRecord.customClaims || {}),
+        isBanned: true,
+      });
+      await authAdmin.revokeRefreshTokens(targetUserId);
+    } catch (err: any) {
+      console.error(`[banUser] Échec désactivation Auth (${targetUserId}):`, err?.message);
+      throw new HttpsError(
+        "internal",
+        "Impossible de désactiver le compte Firebase Auth. Le bannissement n'a pas été finalisé."
+      );
+    }
   }
 
   const nowIso = new Date().toISOString();
@@ -1140,7 +1227,10 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
   const phoneNumbersToBlock: string[] = [];
   if (userData.phoneNumber) phoneNumbersToBlock.push(String(userData.phoneNumber).trim());
   if (userData.contactPhone) phoneNumbersToBlock.push(String(userData.contactPhone).trim());
-  const emailToBlock = userData.email ? String(userData.email).trim().toLowerCase() : null;
+  if (targetAuthRecord?.phoneNumber) phoneNumbersToBlock.push(String(targetAuthRecord.phoneNumber).trim());
+  const emailToBlock = (userData.email || targetAuthRecord?.email)
+    ? String(userData.email || targetAuthRecord?.email).trim().toLowerCase()
+    : null;
 
   await db.runTransaction(async (tx) => {
     tx.set(
@@ -1155,13 +1245,15 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
       { merge: true }
     );
 
+    const seenDigits = new Set<string>();
     for (const phone of phoneNumbersToBlock) {
-      const cleanDigits = phone.replace(/\D/g, "");
-      if (cleanDigits) {
+      const cleanDigits = normalizeBlocklistPhoneDigits(phone);
+      if (cleanDigits && !seenDigits.has(cleanDigits)) {
+        seenDigits.add(cleanDigits);
         const blockRef = db.collection("blocklist").doc(`phone_${cleanDigits}`);
         tx.set(blockRef, {
           type: "PHONE",
-          value: phone,
+          value: `+${cleanDigits}`,
           userId: targetUserId,
           reason: cleanReason,
           bannedBy: admin.uid,
@@ -1241,7 +1333,506 @@ export const banUser = onCall(CALLABLE_OPTIONS, async (request) => {
     console.warn(`[banUser] Erreur lors de la suspension des annonces de ${targetUserId}:`, err);
   }
 
+  try {
+    await db.collection("companies").doc(targetUserId).set(
+      {
+        isVerifiedEmployer: false,
+        isBadgePaused: true,
+        badgePausedReason: "ACCOUNT_BANNED",
+        isPublic: false,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+  } catch {
+    // Non bloquant si pas d'entreprise
+  }
+
   return { success: true, targetUserId };
+});
+
+/**
+ * 11b. unbanUser (Q-01) : Réactivation d'un compte banni, strictement réservée au SUPER_ADMIN.
+ */
+export const unbanUser = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertSuperAdmin(request.auth);
+  const authTime = Number(request.auth?.token?.auth_time || 0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!authTime || nowSec - authTime > 600) {
+    throw new HttpsError("failed-precondition", "reauth-required");
+  }
+
+  const { targetUserId, reason } = (request.data || {}) as {
+    targetUserId?: unknown;
+    reason?: unknown;
+  };
+  if (!targetUserId || typeof targetUserId !== "string" || targetUserId.includes("/")) {
+    throw new HttpsError("invalid-argument", "Identifiant utilisateur cible requis.");
+  }
+
+  const cleanReason = cleanText(
+    typeof reason === "string" ? reason : "Réactivation administrative par Super Admin",
+    500
+  );
+  const db = getFirestore();
+  const authAdmin = getAuth();
+  const userRef = db.collection("users").doc(targetUserId);
+  const nowIso = new Date().toISOString();
+
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) {
+    throw new HttpsError("not-found", "Utilisateur introuvable.");
+  }
+  const userData = userSnap.data() || {};
+
+  try {
+    const authRec = await authAdmin.getUser(targetUserId);
+    const nextClaims = { ...(authRec.customClaims || {}) };
+    delete nextClaims.isBanned;
+    await authAdmin.updateUser(targetUserId, { disabled: false });
+    await authAdmin.setCustomUserClaims(targetUserId, nextClaims);
+  } catch (err: any) {
+    if (err?.code !== "auth/user-not-found") {
+      throw new HttpsError(
+        "internal",
+        `Impossible de réactiver le compte Firebase Auth : ${err?.message || "Erreur inconnue"}`
+      );
+    }
+  }
+
+  await db.runTransaction(async (tx) => {
+    tx.set(
+      userRef,
+      {
+        isBanned: false,
+        unbannedAt: nowIso,
+        unbanReason: cleanReason,
+        unbannedBy: admin.uid,
+        banReason: FieldValue.delete(),
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    );
+
+    const logRef = db.collection("moderation_logs").doc();
+    tx.set(logRef, {
+      action: "UNBAN_USER",
+      targetId: targetUserId,
+      adminId: admin.uid,
+      adminEmail: admin.email || null,
+      reason: cleanReason,
+      timestamp: FieldValue.serverTimestamp(),
+    });
+
+    txWriteActivityLog(tx, db, {
+      action: "UNBAN_USER",
+      category: "ACCOUNTS",
+      source: "ADMIN_PANEL",
+      severity: "WARNING",
+      sensitive: true,
+      summary: `Compte réactivé (débanni) par Super Admin : ${userData.name || targetUserId}`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "USER",
+      targetId: targetUserId,
+      targetLabel: (userData.name as string) || targetUserId,
+      reason: cleanReason,
+    });
+  });
+
+  // Retirer les entrées blocklist associées
+  try {
+    const blockSnap = await db.collection("blocklist").where("userId", "==", targetUserId).get();
+    if (!blockSnap.empty) {
+      await commitDeletesInChunks(db, blockSnap.docs.map((d) => d.ref));
+    }
+  } catch (err) {
+    console.warn("[unbanUser] Suppression blocklist partielle:", err);
+  }
+
+  // Restaurer la vitrine entreprise si elle était vérifiée
+  if (userData.businessVerificationStatus === "VERIFIED" && userData.isVerifiedEmployer === true) {
+    await db.collection("companies").doc(targetUserId).set(
+      {
+        isVerifiedEmployer: true,
+        isBadgePaused: false,
+        badgePausedReason: null,
+        isPublic: true,
+        updatedAt: nowIso,
+      },
+      { merge: true }
+    ).catch(() => {});
+  }
+
+  return { success: true, targetUserId };
+});
+
+/**
+ * 11c. Actions complémentaires Modération (Q-08) : Demander modification, Masquer, Restaurer
+ */
+export const requestAdChanges = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { adId, reason } = (request.data || {}) as { adId?: unknown; reason?: unknown };
+  if (!adId || typeof adId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
+  }
+  const cleanReason = cleanText(
+    typeof reason === "string" ? reason : "",
+    500
+  );
+  if (cleanReason.length < 5) {
+    throw new HttpsError("invalid-argument", "Veuillez préciser les modifications demandées (min. 5 caractères).");
+  }
+  const db = getFirestore();
+  const adRef = db.collection("ads").doc(adId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(adRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Annonce introuvable.");
+    const ad = snap.data() || {};
+    const updates: Record<string, unknown> = {
+      status: "REJECTED",
+      changesRequested: true,
+      moderationReason: cleanReason,
+      moderatedAt: nowIso,
+      moderatedBy: admin.uid,
+      updatedAt: nowIso,
+    };
+    if (ad.isFeatured && ad.featuredUntil && new Date(String(ad.featuredUntil)).getTime() > nowMs) {
+      updates.featuredPausedAt = nowIso;
+      updates.isFeatured = false;
+    }
+    tx.update(adRef, updates);
+    tx.set(db.collection("moderation_logs").doc(), {
+      action: "REQUEST_CHANGES",
+      targetId: adId,
+      adminId: admin.uid,
+      adminEmail: admin.email || null,
+      reason: cleanReason,
+      adTitle: ad.title || "Sans titre",
+      timestamp: FieldValue.serverTimestamp(),
+    });
+    txWriteActivityLog(tx, db, {
+      action: "REQUEST_AD_CHANGES",
+      category: "MODERATION",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: false,
+      summary: `Modifications demandées sur « ${ad.title || adId} »`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "AD",
+      targetId: adId,
+      targetLabel: ad.title || adId,
+      reason: cleanReason,
+    });
+    if (ad.userId) {
+      txWriteUserNotification(tx, db, {
+        userId: String(ad.userId),
+        notifId: `chg_${adId}_${nowMs}`,
+        type: "AD_CHANGES_REQUESTED",
+        severity: "WARNING",
+        title: "Modifications demandées sur votre annonce",
+        message: `Merci d'ajuster « ${ad.title || "votre annonce"} » : ${cleanReason}`,
+        targetType: "AD",
+        targetId: adId,
+        adId,
+        timestampMs: nowMs,
+      });
+    }
+  });
+  return { success: true, adId };
+});
+
+export const hideAd = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { adId, reason } = (request.data || {}) as { adId?: unknown; reason?: unknown };
+  if (!adId || typeof adId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
+  }
+  const cleanReason = cleanText(
+    typeof reason === "string" && reason.trim() ? reason : "Annonce masquée temporairement par la modération.",
+    500
+  );
+  const db = getFirestore();
+  const adRef = db.collection("ads").doc(adId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(adRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Annonce introuvable.");
+    const ad = snap.data() || {};
+    const updates: Record<string, unknown> = {
+      status: "SUSPENDED",
+      hiddenByAdmin: true,
+      suspensionReason: cleanReason,
+      suspendedAt: nowIso,
+      moderatedAt: nowIso,
+      moderatedBy: admin.uid,
+      updatedAt: nowIso,
+    };
+    if (ad.isFeatured && ad.featuredUntil && new Date(String(ad.featuredUntil)).getTime() > nowMs) {
+      updates.featuredPausedAt = nowIso;
+      updates.isFeatured = false;
+    }
+    tx.update(adRef, updates);
+    tx.set(db.collection("moderation_logs").doc(), {
+      action: "HIDE_AD",
+      targetId: adId,
+      adminId: admin.uid,
+      adminEmail: admin.email || null,
+      reason: cleanReason,
+      adTitle: ad.title || "Sans titre",
+      timestamp: FieldValue.serverTimestamp(),
+    });
+    txWriteActivityLog(tx, db, {
+      action: "HIDE_AD",
+      category: "MODERATION",
+      source: "ADMIN_PANEL",
+      severity: "WARNING",
+      sensitive: false,
+      summary: `Annonce « ${ad.title || adId} » masquée du catalogue public`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "AD",
+      targetId: adId,
+      targetLabel: ad.title || adId,
+      reason: cleanReason,
+    });
+  });
+  return { success: true, adId };
+});
+
+export const restoreAd = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { adId, targetStatus } = (request.data || {}) as { adId?: unknown; targetStatus?: unknown };
+  if (!adId || typeof adId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
+  }
+  const db = getFirestore();
+  const adRef = db.collection("ads").doc(adId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(adRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Annonce introuvable.");
+    const ad = snap.data() || {};
+    const prevStatus = String(ad.status || "");
+    if (!["SUSPENDED", "REJECTED"].includes(prevStatus)) {
+      throw new HttpsError("failed-precondition", `Statut ${prevStatus} non restaurable.`);
+    }
+    const wantActive = targetStatus === "ACTIVE" && ad.paymentVerified === true;
+    const nextStatus = wantActive ? "ACTIVE" : "PENDING_REVIEW";
+    const updates: Record<string, unknown> = {
+      status: nextStatus,
+      suspensionReason: FieldValue.delete(),
+      suspendedAt: FieldValue.delete(),
+      moderationReason: FieldValue.delete(),
+      hiddenByAdmin: FieldValue.delete(),
+      changesRequested: FieldValue.delete(),
+      moderatedAt: nowIso,
+      moderatedBy: admin.uid,
+      updatedAt: nowIso,
+    };
+    if (wantActive && ad.featuredPausedAt && ad.featuredUntil) {
+      const pausedMs = Math.max(0, nowMs - new Date(String(ad.featuredPausedAt)).getTime());
+      updates.isFeatured = true;
+      updates.featuredUntil = new Date(new Date(String(ad.featuredUntil)).getTime() + pausedMs).toISOString();
+      updates.featuredPausedAt = FieldValue.delete();
+    }
+    tx.update(adRef, updates);
+    tx.set(db.collection("moderation_logs").doc(), {
+      action: "RESTORE_AD",
+      targetId: adId,
+      adminId: admin.uid,
+      adminEmail: admin.email || null,
+      adTitle: ad.title || "Sans titre",
+      nextStatus,
+      timestamp: FieldValue.serverTimestamp(),
+    });
+    txWriteActivityLog(tx, db, {
+      action: "RESTORE_AD",
+      category: "MODERATION",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: false,
+      summary: `Annonce « ${ad.title || adId} » restaurée (${prevStatus} → ${nextStatus})`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "AD",
+      targetId: adId,
+      targetLabel: ad.title || adId,
+    });
+    if (ad.userId) {
+      txWriteUserNotification(tx, db, {
+        userId: String(ad.userId),
+        notifId: `rest_${adId}_${nowMs}`,
+        type: nextStatus === "ACTIVE" ? "AD_VALIDATED" : "AD_RESTORED_REVIEW",
+        severity: "SUCCESS",
+        title: nextStatus === "ACTIVE" ? "Annonce remise en ligne" : "Annonce remise en examen",
+        message: nextStatus === "ACTIVE"
+          ? `Votre annonce « ${ad.title || ""} » est de nouveau visible.`
+          : `Votre annonce « ${ad.title || ""} » a été renvoyée en modération pour réexamen.`,
+        targetType: "AD",
+        targetId: adId,
+        adId,
+        timestampMs: nowMs,
+      });
+    }
+  });
+  return { success: true, adId };
+});
+
+/**
+ * 11d. Actions complémentaires Signalements (Q-08) : Assigner, Escalader, Réouvrir
+ */
+export const assignReport = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { reportId, assigneeUid, assigneeName } = (request.data || {}) as {
+    reportId?: unknown;
+    assigneeUid?: unknown;
+    assigneeName?: unknown;
+  };
+  if (!reportId || typeof reportId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant de signalement requis.");
+  }
+  const db = getFirestore();
+  const reportRef = db.collection("reports").doc(reportId);
+  const targetUid = typeof assigneeUid === "string" && assigneeUid.trim() ? assigneeUid.trim() : admin.uid;
+  const targetName = cleanText(typeof assigneeName === "string" && assigneeName.trim() ? assigneeName : (admin.email || "Modérateur"), 100);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(reportRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Signalement introuvable.");
+    tx.update(reportRef, {
+      assignedToUid: targetUid,
+      assignedToName: targetName,
+      assignedAt: new Date().toISOString(),
+    });
+    txWriteActivityLog(tx, db, {
+      action: "ASSIGN_REPORT",
+      category: "REPORTS",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: false,
+      summary: `Signalement ${reportId} assigné à ${targetName}`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "REPORT",
+      targetId: reportId,
+    });
+  });
+  return { success: true, reportId, assignedToUid: targetUid, assignedToName: targetName };
+});
+
+export const escalateReport = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { reportId, note } = (request.data || {}) as { reportId?: unknown; note?: unknown };
+  if (!reportId || typeof reportId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant de signalement requis.");
+  }
+  const cleanNote = cleanText(typeof note === "string" ? note : "Escaladé au Super Admin.", 500);
+  const db = getFirestore();
+  const reportRef = db.collection("reports").doc(reportId);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(reportRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Signalement introuvable.");
+    const rep = snap.data() || {};
+    tx.update(reportRef, {
+      status: "ESCALATED",
+      priority: "HIGH",
+      escalationNote: cleanNote,
+      escalatedAt: nowIso,
+      escalatedBy: admin.uid,
+    });
+    tx.set(db.collection("admin_notifications").doc(`esc_${reportId}`), {
+      id: `esc_${reportId}`,
+      audience: "SUPER_ADMIN",
+      type: "NEW_REPORT",
+      severity: "CRITICAL",
+      title: `Signalement escaladé : ${String(rep.adTitle || reportId).slice(0, 50)}`,
+      message: cleanNote,
+      targetType: "REPORT",
+      targetId: reportId,
+      isRead: false,
+      readBy: null,
+      readAt: null,
+      dispatchedAt: nowIso,
+      createdAt: FieldValue.serverTimestamp(),
+      timestamp: nowMs,
+      expireAt: new Date(nowMs + 90 * 86400000),
+    });
+    txWriteActivityLog(tx, db, {
+      action: "ESCALATE_REPORT",
+      category: "REPORTS",
+      source: "ADMIN_PANEL",
+      severity: "WARNING",
+      sensitive: false,
+      summary: `Signalement ${reportId} escaladé au Super Admin`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "REPORT",
+      targetId: reportId,
+      reason: cleanNote,
+    });
+  });
+  return { success: true, reportId };
+});
+
+export const reopenReport = onCall(CALLABLE_OPTIONS, async (request) => {
+  const admin = await assertAdmin(request.auth);
+  const { reportId } = (request.data || {}) as { reportId?: unknown };
+  if (!reportId || typeof reportId !== "string") {
+    throw new HttpsError("invalid-argument", "Identifiant de signalement requis.");
+  }
+  const db = getFirestore();
+  const reportRef = db.collection("reports").doc(reportId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(reportRef);
+    if (!snap.exists) throw new HttpsError("not-found", "Signalement introuvable.");
+    const rep = snap.data() || {};
+    const prevStatus = String(rep.status || "");
+    if (!["RESOLVED", "DISMISSED"].includes(prevStatus)) {
+      throw new HttpsError("failed-precondition", "Seul un signalement clos peut être réouvert.");
+    }
+    tx.update(reportRef, {
+      status: "PENDING",
+      reopenedAt: new Date().toISOString(),
+      reopenedBy: admin.uid,
+    });
+    if (rep.adId) {
+      const adRef = db.collection("ads").doc(String(rep.adId));
+      const adSnap = await tx.get(adRef);
+      if (adSnap.exists) {
+        tx.update(adRef, { reportsCount: FieldValue.increment(1) });
+      }
+    }
+    txWriteActivityLog(tx, db, {
+      action: "REOPEN_REPORT",
+      category: "REPORTS",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: false,
+      summary: `Signalement ${reportId} réouvert (${prevStatus} → PENDING)`,
+      actorId: admin.uid,
+      actorEmail: admin.email || null,
+      actorRole: admin.isSuperAdmin ? "SUPER_ADMIN" : "ADMIN",
+      targetType: "REPORT",
+      targetId: reportId,
+    });
+  });
+  return { success: true, reportId };
 });
 
 /**
@@ -1415,6 +2006,37 @@ export const getSignedDocumentUrl = onCall(CALLABLE_OPTIONS, async (request) => 
     throw new HttpsError("not-found", "Document introuvable dans Storage.");
   }
 
+  const [metadata] = await file.getMetadata().catch(() => [null]);
+  const realSizeBytes = Number(metadata?.size || 0);
+
+  // ANOM-CRIT-05 : Comptabilisation serveur exacte des téléchargements avec reset quotidien Libreville (UTC+1)
+  try {
+    const todayLib = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Libreville",
+    }).format(new Date());
+    const metricRef = db.doc("system_counters/scalability_metrics");
+    await db.runTransaction(async (tx) => {
+      const mSnap = await tx.get(metricRef);
+      const mData = mSnap.data() || {};
+      const isNewDay = mData.downloadTodayDate !== todayLib;
+      const safeBytes = Number.isFinite(realSizeBytes) && realSizeBytes > 0 ? realSizeBytes : 0;
+      tx.set(
+        metricRef,
+        {
+          downloadTodayDate: todayLib,
+          downloadRequestsToday: isNewDay ? 1 : FieldValue.increment(1),
+          downloadBandwidthBytesToday: isNewDay ? safeBytes : FieldValue.increment(safeBytes),
+          totalDownloadRequests: FieldValue.increment(1),
+          totalDownloadBandwidthBytes: FieldValue.increment(safeBytes),
+          lastDownloadAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (metricErr) {
+    console.warn("[getSignedDocumentUrl] Compteur téléchargement non mis à jour:", metricErr);
+  }
+
   const [signedUrl] = await (async () => {
     try {
       return await file.getSignedUrl({
@@ -1428,11 +2050,10 @@ export const getSignedDocumentUrl = onCall(CALLABLE_OPTIONS, async (request) => 
   })();
 
   if (signedUrl) {
-    return { signedUrl, objectPath, expiresInSeconds: 900 };
+    return { signedUrl, objectPath, expiresInSeconds: 900, sizeBytes: realSizeBytes };
   }
 
   // Repli serveur sécurisé si le compte de service n'a pas le droit IAM signBlob
-  const [metadata] = await file.getMetadata();
   const contentType =
     (typeof metadata?.contentType === "string" && metadata.contentType) ||
     (objectPath.toLowerCase().endsWith(".pdf")
@@ -1442,7 +2063,7 @@ export const getSignedDocumentUrl = onCall(CALLABLE_OPTIONS, async (request) => 
         : objectPath.toLowerCase().endsWith(".png")
           ? "image/png"
           : "image/jpeg");
-  const sizeBytes = Number(metadata?.size || 0);
+  const sizeBytes = realSizeBytes;
   if (sizeBytes > 15 * 1024 * 1024) {
     throw new HttpsError(
       "resource-exhausted",
@@ -1610,6 +2231,18 @@ export const approveEmployerVerification = onCall(CALLABLE_OPTIONS, async (reque
     await db.collection("users").doc(uid).set({ companySlug: slug }, { merge: true });
   }
 
+  // ANOM-MOY-14 : Synchroniser également la vitrine companies/{uid} lors d'un rejet Employeur
+  await db.collection("companies").doc(uid).set(
+    {
+      isVerifiedEmployer: false,
+      isBadgePaused: true,
+      badgePausedReason: "EMPLOYER_REJECTED",
+      isPublic: false,
+      updatedAt: nowIso,
+    },
+    { merge: true }
+  ).catch(() => {});
+
   return { success: true, uid };
 });
 
@@ -1687,6 +2320,18 @@ export const rejectEmployerVerification = onCall(CALLABLE_OPTIONS, async (reques
     });
   });
 
+  // ANOM-MOY-14 : Synchroniser également la vitrine companies/{uid} lors d'un rejet Employeur
+  await db.collection("companies").doc(uid).set(
+    {
+      isVerifiedEmployer: false,
+      isBadgePaused: true,
+      badgePausedReason: "EMPLOYER_REJECTED",
+      isPublic: false,
+      updatedAt: nowIso,
+    },
+    { merge: true }
+  ).catch(() => {});
+
   return { success: true, uid };
 });
 
@@ -1723,6 +2368,283 @@ function maskPhoneValue(val?: unknown): string | null {
  * - Préserve et anonymise : paiements (comptabilité) et signalements.
  * - Journalise de manière immuable dans moderation_logs et activity_logs.
  */
+async function executeAccountDeletion(params: {
+  targetUserId: string;
+  actorId: string;
+  actorEmail: string | null;
+  actorRole: "SUPER_ADMIN" | "USER";
+  source: "ADMIN_PANEL" | "SITE";
+  action: "DELETE_USER_ACCOUNT" | "USER_SELF_DELETED";
+  reason: string;
+  allowAdminTarget: boolean;
+}) {
+  const { targetUserId, actorId, actorEmail, actorRole, source, action, reason, allowAdminTarget } = params;
+  const db = getFirestore();
+  const authAdmin = getAuth();
+  const userRef = db.collection("users").doc(targetUserId);
+  const userSnap = await userRef.get();
+  const userData = userSnap.exists ? userSnap.data() || {} : {};
+
+  let authUserRecord: Awaited<ReturnType<typeof authAdmin.getUser>> | null = null;
+  try {
+    authUserRecord = await authAdmin.getUser(targetUserId);
+  } catch (err: any) {
+    if (err?.code !== "auth/user-not-found") {
+      console.warn(`[${action}] Lecture Auth (${targetUserId}):`, err?.message);
+    }
+  }
+
+  if (!userSnap.exists && !authUserRecord) {
+    throw new HttpsError("not-found", "Compte utilisateur introuvable.");
+  }
+
+  const dbRole = normalizeRoleValue(userData.role);
+  const claimRole = authUserRecord?.customClaims?.role !== undefined
+    ? normalizeRoleValue(authUserRecord.customClaims.role)
+    : "USER";
+
+  if (
+    dbRole === "SUPER_ADMIN" ||
+    claimRole === "SUPER_ADMIN" ||
+    userData.isSuperAdmin === true
+  ) {
+    throw new HttpsError(
+      "permission-denied",
+      "Impossible de supprimer un compte Super Administrateur depuis l'application."
+    );
+  }
+
+  if (!allowAdminTarget && (dbRole === "ADMIN" || claimRole === "ADMIN" || userData.isAdmin === true)) {
+    throw new HttpsError(
+      "permission-denied",
+      "Les comptes administrateurs doivent être supprimés par un Super Administrateur."
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const targetName = String(userData.name || authUserRecord?.displayName || "Utilisateur").trim();
+  const targetPhoneMasked = maskPhoneValue(
+    userData.contactPhone || userData.phoneNumber || authUserRecord?.phoneNumber
+  );
+  const targetRole = dbRole === "ADMIN" || claimRole === "ADMIN" ? "ADMIN" : "USER";
+
+  // 1. Collecter et supprimer toutes les annonces + compteurs + vues + médias Storage
+  const adsSnap = await db.collection("ads").where("userId", "==", targetUserId).get();
+  const adRefs: FirebaseFirestore.DocumentReference[] = [];
+  const counterRefs: FirebaseFirestore.DocumentReference[] = [];
+  const adViewRefs: FirebaseFirestore.DocumentReference[] = [];
+  const storageFilesToDelete: unknown[] = [];
+
+  for (const adDoc of adsSnap.docs) {
+    const ad = adDoc.data() || {};
+    adRefs.push(adDoc.ref);
+    counterRefs.push(db.collection("ad_counters").doc(adDoc.id));
+
+    if (Array.isArray(ad.images)) storageFilesToDelete.push(...ad.images);
+    if (ad.videoUrl) storageFilesToDelete.push(ad.videoUrl);
+    if (ad.cvUrl) storageFilesToDelete.push(ad.cvUrl);
+    if (ad.jobDocUrl) storageFilesToDelete.push(ad.jobDocUrl);
+    const autres = ad.autresEmploisData as Record<string, unknown> | undefined;
+    if (autres?.cvUrl) storageFilesToDelete.push(autres.cvUrl);
+    if (autres?.jobDocUrl) storageFilesToDelete.push(autres.jobDocUrl);
+
+    try {
+      const viewsForAdSnap = await db.collection("ad_views").where("adId", "==", adDoc.id).get();
+      viewsForAdSnap.docs.forEach((v) => adViewRefs.push(v.ref));
+    } catch {
+      // Ignorer si absent
+    }
+  }
+
+  if (userData.idDocumentUrl) {
+    storageFilesToDelete.push(userData.idDocumentUrl);
+  }
+  if (userData.businessProofUrl) {
+    storageFilesToDelete.push(userData.businessProofUrl);
+  }
+
+  try {
+    const viewerViewsSnap = await db.collection("ad_views").where("viewerId", "==", targetUserId).get();
+    viewerViewsSnap.docs.forEach((v) => adViewRefs.push(v.ref));
+  } catch {
+    // Ignorer
+  }
+
+  const deleteQueryPaginated = async (col: string, field: string, val: string): Promise<number> => {
+    let total = 0;
+    for (let page = 0; page < 25; page++) {
+      const snap = await db.collection(col).where(field, "==", val).limit(400).get();
+      if (snap.empty) break;
+      total += await commitDeletesInChunks(db, snap.docs.map((d) => d.ref));
+      if (snap.size < 400) break;
+    }
+    return total;
+  };
+
+  const deletedAdsCount = await commitDeletesInChunks(db, adRefs);
+  await commitDeletesInChunks(db, counterRefs);
+  await commitDeletesInChunks(db, adViewRefs);
+  const deletedNotifsCount = await deleteQueryPaginated("user_notifications", "userId", targetUserId);
+  await deleteQueryPaginated("alert_subscriptions", "userId", targetUserId);
+  await deleteQueryPaginated("push_tokens", "userId", targetUserId);
+  // Conserver les entrées blocklist si l'utilisateur s'auto-supprime afin d'empêcher tout contournement de ban
+  if (allowAdminTarget) {
+    await deleteQueryPaginated("blocklist", "userId", targetUserId);
+  }
+  await deleteQueryPaginated("company_invites", "inviteeUid", targetUserId);
+  await db.collection("companies").doc(targetUserId).delete().catch(() => {});
+
+  // 2. Nettoyer Storage (fichiers référencés + préfixes du compte)
+  try {
+    await deleteOwnedStorageFiles(storageFilesToDelete, targetUserId, [
+      "ads",
+      "cvs",
+      "videos",
+      "kyc",
+      "business_verifications",
+      "company_logos",
+    ]);
+    const bucket = getStorage().bucket();
+    for (const folder of ["ads", "cvs", "videos", "kyc", "business_verifications", "company_logos"]) {
+      await bucket.deleteFiles({ prefix: `${folder}/${targetUserId}/` }).catch(() => {});
+    }
+  } catch (storageErr) {
+    console.warn(`[${action}] Nettoyage Storage partiel (${targetUserId}):`, storageErr);
+  }
+
+  // 3. Préserver et anonymiser les paiements et signalements (intégrité comptable & anti-fraude)
+  let anonymizedPaymentsCount = 0;
+  try {
+    const [payByUserId, payByUid] = await Promise.all([
+      db.collection("payments").where("userId", "==", targetUserId).get(),
+      db.collection("payments").where("uid", "==", targetUserId).get(),
+    ]);
+    const seenPay = new Set<string>();
+    const payDocs = [...payByUserId.docs, ...payByUid.docs].filter((d) => {
+      if (seenPay.has(d.id)) return false;
+      seenPay.add(d.id);
+      return true;
+    });
+    for (let i = 0; i < payDocs.length; i += 400) {
+      const chunk = payDocs.slice(i, i + 400);
+      const batch = db.batch();
+      chunk.forEach((docSnap) => {
+        batch.update(docSnap.ref, {
+          userId: "DELETED_USER",
+          uid: "DELETED_USER",
+          anonymizedFromUid: targetUserId,
+          userName: "Compte supprimé",
+          customerPhone: targetPhoneMasked || "Compte supprimé",
+          phoneNumber: targetPhoneMasked || "Compte supprimé",
+          payerPhone: targetPhoneMasked || "Compte supprimé",
+          accountDeleted: true,
+          accountDeletedAt: nowIso,
+        });
+      });
+      await batch.commit();
+      anonymizedPaymentsCount += chunk.length;
+    }
+  } catch (payErr) {
+    console.warn(`[${action}] Anonymisation paiements (${targetUserId}):`, payErr);
+  }
+
+  try {
+    const reportsByUserSnap = await db.collection("reports").where("reporterId", "==", targetUserId).get();
+    for (let i = 0; i < reportsByUserSnap.docs.length; i += 400) {
+      const chunk = reportsByUserSnap.docs.slice(i, i + 400);
+      const batch = db.batch();
+      chunk.forEach((repDoc) => {
+        batch.update(repDoc.ref, {
+          reporterId: "DELETED_USER",
+          reporterPhone: "Compte supprimé",
+          anonymizedAt: nowIso,
+        });
+      });
+      await batch.commit();
+    }
+  } catch (repErr) {
+    console.warn(`[${action}] Anonymisation signalements (${targetUserId}):`, repErr);
+  }
+
+  // 4. Supprimer le document users/{uid}
+  if (userSnap.exists) {
+    await userRef.delete();
+  }
+
+  // 5. Révoquer et supprimer le compte Firebase Auth
+  let authDeleted = false;
+  if (authUserRecord) {
+    try {
+      await authAdmin.revokeRefreshTokens(targetUserId);
+    } catch {
+      // Ignorer
+    }
+    try {
+      await authAdmin.deleteUser(targetUserId);
+      authDeleted = true;
+    } catch (err: any) {
+      if (err?.code !== "auth/user-not-found") {
+        throw new HttpsError(
+          "internal",
+          `Profil nettoyé mais échec suppression Firebase Auth : ${err?.message || "Erreur inconnue"}`
+        );
+      }
+    }
+  }
+
+  // 6. Journaliser de façon immuable dans moderation_logs et activity_logs
+  await db.collection("moderation_logs").add({
+    action,
+    targetId: targetUserId,
+    targetName,
+    targetRole,
+    adminId: actorId,
+    adminEmail: actorEmail,
+    reason,
+    deletedAdsCount,
+    deletedNotifsCount,
+    anonymizedPaymentsCount,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+
+  await safeWriteActivityLog(db, {
+    action,
+    category: "ACCOUNTS",
+    source,
+    severity: "CRITICAL",
+    sensitive: true,
+    summary:
+      action === "USER_SELF_DELETED"
+        ? `Compte supprimé par l'utilisateur lui-même : ${targetName}`
+        : `Compte supprimé définitivement par Super Admin : ${targetName} (${targetRole})`,
+    actorId,
+    actorEmail,
+    actorRole,
+    targetType: "USER",
+    targetId: targetUserId,
+    targetLabel: targetName,
+    reason,
+    metadata: {
+      targetRole,
+      targetPhoneMasked,
+      deletedAdsCount,
+      deletedNotifsCount,
+      anonymizedPaymentsCount,
+      authDeleted,
+      favoritesDeleted: Array.isArray(userData.favoriteAdIds) ? userData.favoriteAdIds.length : 0,
+    },
+  });
+
+  return {
+    success: true,
+    targetUserId,
+    deletedAdsCount,
+    deletedNotifsCount,
+    anonymizedPaymentsCount,
+    authDeleted,
+  };
+}
+
 export const deleteUserAccount = onCall(
   {
     ...CALLABLE_OPTIONS,
@@ -1753,258 +2675,70 @@ export const deleteUserAccount = onCall(
     }
 
     const cleanReason = String(reason || "Suppression administrative par Super Admin").trim().slice(0, 500);
-    const db = getFirestore();
-    const authAdmin = getAuth();
-    const userRef = db.collection("users").doc(targetUserId);
-    const userSnap = await userRef.get();
-    const userData = userSnap.exists ? userSnap.data() || {} : {};
-
-    // Vérifier aussi les claims Auth au cas où le rôle serait uniquement dans Auth
-    let authUserRecord: Awaited<ReturnType<typeof authAdmin.getUser>> | null = null;
-    try {
-      authUserRecord = await authAdmin.getUser(targetUserId);
-    } catch (err: any) {
-      if (err?.code !== "auth/user-not-found") {
-        console.warn(`[deleteUserAccount] Lecture Auth (${targetUserId}):`, err?.message);
-      }
-    }
-
-    if (!userSnap.exists && !authUserRecord) {
-      throw new HttpsError("not-found", "Compte utilisateur introuvable.");
-    }
-
-    const dbRoleNorm = String(userData.role || "").toUpperCase().replace(/[\s_-]+/g, "");
-    const claimRoleNorm = String(authUserRecord?.customClaims?.role || "")
-      .toUpperCase()
-      .replace(/[\s_-]+/g, "");
-    if (
-      dbRoleNorm === "SUPERADMIN" ||
-      claimRoleNorm === "SUPERADMIN" ||
-      userData.isSuperAdmin === true
-    ) {
-      throw new HttpsError(
-        "permission-denied",
-        "Impossible de supprimer un autre compte Super Administrateur."
-      );
-    }
-
-    const nowIso = new Date().toISOString();
-    const targetName = String(userData.name || authUserRecord?.displayName || "Utilisateur").trim();
-    const targetPhoneMasked = maskPhoneValue(
-      userData.contactPhone || userData.phoneNumber || authUserRecord?.phoneNumber
-    );
-    const targetRole = dbRoleNorm === "ADMIN" || claimRoleNorm === "ADMIN" ? "ADMIN" : "USER";
-
-    // 1. Collecter et supprimer toutes les annonces (passées et en cours) + compteurs + vues + fichiers Storage
-    const adsSnap = await db.collection("ads").where("userId", "==", targetUserId).get();
-    const adRefs: FirebaseFirestore.DocumentReference[] = [];
-    const counterRefs: FirebaseFirestore.DocumentReference[] = [];
-    const adViewRefs: FirebaseFirestore.DocumentReference[] = [];
-    const storageFilesToDelete: unknown[] = [];
-
-    for (const adDoc of adsSnap.docs) {
-      const ad = adDoc.data() || {};
-      adRefs.push(adDoc.ref);
-      counterRefs.push(db.collection("ad_counters").doc(adDoc.id));
-
-      if (Array.isArray(ad.images)) storageFilesToDelete.push(...ad.images);
-      if (ad.videoUrl) storageFilesToDelete.push(ad.videoUrl);
-      if (ad.cvUrl) storageFilesToDelete.push(ad.cvUrl);
-      if (ad.jobDocUrl) storageFilesToDelete.push(ad.jobDocUrl);
-      const autres = ad.autresEmploisData as Record<string, unknown> | undefined;
-      if (autres?.cvUrl) storageFilesToDelete.push(autres.cvUrl);
-      if (autres?.jobDocUrl) storageFilesToDelete.push(autres.jobDocUrl);
-
-      try {
-        const viewsForAdSnap = await db.collection("ad_views").where("adId", "==", adDoc.id).get();
-        viewsForAdSnap.docs.forEach((v) => adViewRefs.push(v.ref));
-      } catch {
-        // Ignorer si absent
-      }
-    }
-
-    if (userData.idDocumentUrl) {
-      storageFilesToDelete.push(userData.idDocumentUrl);
-    }
-    if (userData.businessProofUrl) {
-      storageFilesToDelete.push(userData.businessProofUrl);
-    }
-
-    // Vues enregistrées par l'utilisateur
-    try {
-      const viewerViewsSnap = await db.collection("ad_views").where("viewerId", "==", targetUserId).get();
-      viewerViewsSnap.docs.forEach((v) => adViewRefs.push(v.ref));
-    } catch {
-      // Ignorer
-    }
-
-    // Notifications, alertes, jetons push, entreprise et blocklist (paginés par lots de 400)
-    const deleteQueryPaginated = async (col: string, field: string, val: string): Promise<number> => {
-      let total = 0;
-      for (let page = 0; page < 25; page++) {
-        const snap = await db.collection(col).where(field, "==", val).limit(400).get();
-        if (snap.empty) break;
-        total += await commitDeletesInChunks(db, snap.docs.map((d) => d.ref));
-        if (snap.size < 400) break;
-      }
-      return total;
-    };
-
-    const deletedAdsCount = await commitDeletesInChunks(db, adRefs);
-    await commitDeletesInChunks(db, counterRefs);
-    await commitDeletesInChunks(db, adViewRefs);
-    const deletedNotifsCount = await deleteQueryPaginated("user_notifications", "userId", targetUserId);
-    await deleteQueryPaginated("alert_subscriptions", "userId", targetUserId);
-    await deleteQueryPaginated("push_tokens", "userId", targetUserId);
-    await deleteQueryPaginated("blocklist", "userId", targetUserId);
-    await deleteQueryPaginated("company_invites", "inviteeUid", targetUserId);
-    await db.collection("companies").doc(targetUserId).delete().catch(() => {});
-
-    // 2. Nettoyer Storage (fichiers référencés + préfixes du compte)
-    try {
-      await deleteOwnedStorageFiles(storageFilesToDelete, targetUserId, [
-        "ads",
-        "cvs",
-        "videos",
-        "kyc",
-        "business_verifications",
-      ]);
-      const bucket = getStorage().bucket();
-      for (const folder of ["ads", "cvs", "videos", "kyc", "business_verifications"]) {
-        await bucket.deleteFiles({prefix: `${folder}/${targetUserId}/`}).catch(() => {});
-      }
-    } catch (storageErr) {
-      console.warn(`[deleteUserAccount] Nettoyage Storage partiel (${targetUserId}):`, storageErr);
-    }
-
-    // 3. Préserver et anonymiser les paiements et signalements (intégrité comptable & anti-fraude)
-    let anonymizedPaymentsCount = 0;
-    try {
-      const [payByUserId, payByUid] = await Promise.all([
-        db.collection("payments").where("userId", "==", targetUserId).get(),
-        db.collection("payments").where("uid", "==", targetUserId).get(),
-      ]);
-      const seenPay = new Set<string>();
-      const payDocs = [...payByUserId.docs, ...payByUid.docs].filter((d) => {
-        if (seenPay.has(d.id)) return false;
-        seenPay.add(d.id);
-        return true;
-      });
-      for (let i = 0; i < payDocs.length; i += 400) {
-        const chunk = payDocs.slice(i, i + 400);
-        const batch = db.batch();
-        chunk.forEach((docSnap) => {
-          batch.update(docSnap.ref, {
-            userId: "DELETED_USER",
-            uid: "DELETED_USER",
-            anonymizedFromUid: targetUserId,
-            userName: "Compte supprimé",
-            customerPhone: targetPhoneMasked || "Compte supprimé",
-            phoneNumber: targetPhoneMasked || "Compte supprimé",
-            payerPhone: targetPhoneMasked || "Compte supprimé",
-            accountDeleted: true,
-            accountDeletedAt: nowIso,
-          });
-        });
-        await batch.commit();
-        anonymizedPaymentsCount += chunk.length;
-      }
-    } catch (payErr) {
-      console.warn(`[deleteUserAccount] Anonymisation paiements (${targetUserId}):`, payErr);
-    }
-
-    try {
-      const reportsByUserSnap = await db.collection("reports").where("reporterId", "==", targetUserId).get();
-      for (let i = 0; i < reportsByUserSnap.docs.length; i += 400) {
-        const chunk = reportsByUserSnap.docs.slice(i, i + 400);
-        const batch = db.batch();
-        chunk.forEach((repDoc) => {
-          batch.update(repDoc.ref, {
-            reporterId: "DELETED_USER",
-            reporterPhone: "Compte supprimé",
-            anonymizedAt: nowIso,
-          });
-        });
-        await batch.commit();
-      }
-    } catch (repErr) {
-      console.warn(`[deleteUserAccount] Anonymisation signalements (${targetUserId}):`, repErr);
-    }
-
-    // 4. Supprimer le document users/{uid} (favoris, historique perso, préférences, brouillons, profil)
-    if (userSnap.exists) {
-      await userRef.delete();
-    }
-
-    // 5. Révoquer et supprimer le compte Firebase Auth
-    let authDeleted = false;
-    if (authUserRecord) {
-      try {
-        await authAdmin.revokeRefreshTokens(targetUserId);
-      } catch {
-        // Ignorer
-      }
-      try {
-        await authAdmin.deleteUser(targetUserId);
-        authDeleted = true;
-      } catch (err: any) {
-        if (err?.code !== "auth/user-not-found") {
-          throw new HttpsError(
-            "internal",
-            `Profil nettoyé mais échec suppression Firebase Auth : ${err?.message || "Erreur inconnue"}`
-          );
-        }
-      }
-    }
-
-    // 6. Journaliser de façon immuable dans moderation_logs et activity_logs
-    await db.collection("moderation_logs").add({
-      action: "DELETE_USER_ACCOUNT",
-      targetId: targetUserId,
-      targetName,
-      targetRole,
-      adminId: admin.uid,
-      adminEmail: admin.email || null,
-      reason: cleanReason,
-      deletedAdsCount,
-      deletedNotifsCount,
-      anonymizedPaymentsCount,
-      timestamp: FieldValue.serverTimestamp(),
-    });
-
-    await safeWriteActivityLog(db, {
-      action: "DELETE_USER_ACCOUNT",
-      category: "ACCOUNTS",
-      source: "ADMIN_PANEL",
-      severity: "CRITICAL",
-      sensitive: true,
-      summary: `Compte supprimé définitivement par Super Admin : ${targetName} (${targetRole})`,
+    return executeAccountDeletion({
+      targetUserId,
       actorId: admin.uid,
       actorEmail: admin.email || null,
       actorRole: "SUPER_ADMIN",
-      targetType: "USER",
-      targetId: targetUserId,
-      targetLabel: targetName,
+      source: "ADMIN_PANEL",
+      action: "DELETE_USER_ACCOUNT",
       reason: cleanReason,
-      metadata: {
-        targetRole,
-        targetPhoneMasked,
-        deletedAdsCount,
-        deletedNotifsCount,
-        anonymizedPaymentsCount,
-        authDeleted,
-        favoritesDeleted: Array.isArray(userData.favoriteAdIds) ? userData.favoriteAdIds.length : 0,
-      },
+      allowAdminTarget: true,
     });
+  }
+);
 
-    return {
-      success: true,
-      targetUserId,
-      deletedAdsCount,
-      deletedNotifsCount,
-      anonymizedPaymentsCount,
-      authDeleted,
-    };
+/**
+ * 15b. deleteMyAccount : Auto-suppression sécurisée du compte par son titulaire.
+ * - Exige une ré-authentification récente (<= 5 min).
+ * - Interdit pour les comptes bannis (afin de ne pas effacer une sanction) et les comptes ADMIN/SUPER_ADMIN.
+ * - Supprime profil, annonces, médias Storage, notifications, alertes, jetons push et compte Auth.
+ * - Anonymise et préserve les paiements (intégrité comptable) et signalements.
+ */
+export const deleteMyAccount = onCall(
+  {
+    ...CALLABLE_OPTIONS,
+    timeoutSeconds: 60,
+  },
+  async (request) => {
+    if (!request.auth || !request.auth.uid) {
+      throw new HttpsError("unauthenticated", "Authentification requise.");
+    }
+    const authTime = Number(request.auth.token?.auth_time || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (authTime <= 0 || nowSec - authTime > 300) {
+      throw new HttpsError("failed-precondition", "reauth-required");
+    }
+
+    const uid = request.auth.uid;
+    const db = getFirestore();
+    const userSnap = await db.collection("users").doc(uid).get();
+    if (userSnap.exists && userSnap.data()?.isBanned === true) {
+      throw new HttpsError(
+        "permission-denied",
+        "Un compte suspendu ne peut pas être supprimé librement. Contactez le support."
+      );
+    }
+    if (request.auth.token?.isBanned === true) {
+      throw new HttpsError(
+        "permission-denied",
+        "Un compte suspendu ne peut pas être supprimé librement. Contactez le support."
+      );
+    }
+
+    const rawReason = typeof request.data?.reason === "string" ? request.data.reason.trim() : "";
+    const cleanReason = (rawReason || "Demande d'auto-suppression par l'utilisateur").slice(0, 500);
+
+    return executeAccountDeletion({
+      targetUserId: uid,
+      actorId: uid,
+      actorEmail: typeof request.auth.token?.email === "string" ? request.auth.token.email : null,
+      actorRole: "USER",
+      source: "SITE",
+      action: "USER_SELF_DELETED",
+      reason: cleanReason,
+      allowAdminTarget: false,
+    });
   }
 );
 
@@ -2020,6 +2754,28 @@ export const getBucketStorageMetrics = onCall(
   },
   async (request) => {
     await assertSuperAdmin(request.auth);
+    const forceRefresh = request.data?.forceRefresh === true;
+    const db = getFirestore();
+    const cacheRef = db.doc("system_counters/storage_metrics");
+    const CACHE_TTL_MS = 60 * 60 * 1000; // 1h cache (ANOM-ELE-07)
+
+    if (!forceRefresh) {
+      const cached = await cacheRef.get();
+      if (cached.exists) {
+        const cData = cached.data() || {};
+        const measuredMs = typeof cData.measuredAt === "string" ? Date.parse(cData.measuredAt) : 0;
+        if (measuredMs > 0 && Date.now() - measuredMs < CACHE_TTL_MS) {
+          return {
+            totalBytes: Number(cData.totalBytes || 0),
+            totalFiles: Number(cData.totalFiles || 0),
+            byFolder: cData.byFolder || {},
+            measuredAt: String(cData.measuredAt),
+            cached: true,
+          };
+        }
+      }
+    }
+
     const bucket = getStorage().bucket();
     const [files] = await bucket.getFiles({ autoPaginate: true });
 
@@ -2030,6 +2786,7 @@ export const getBucketStorageMetrics = onCall(
       kyc: { bytes: 0, count: 0 },
       business_verifications: { bytes: 0, count: 0 },
       company_logos: { bytes: 0, count: 0 },
+      archives: { bytes: 0, count: 0 },
       other: { bytes: 0, count: 0 },
     };
 
@@ -2053,11 +2810,15 @@ export const getBucketStorageMetrics = onCall(
       }
     }
 
+    const measuredAt = new Date().toISOString();
+    await cacheRef.set({ totalBytes, totalFiles, byFolder, measuredAt });
+
     return {
       totalBytes,
       totalFiles,
       byFolder,
-      measuredAt: new Date().toISOString(),
+      measuredAt,
+      cached: false,
     };
   }
 );

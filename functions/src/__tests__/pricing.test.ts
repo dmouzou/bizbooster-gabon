@@ -156,7 +156,7 @@ describe("Tarification serveur durcie (pricing.ts)", () => {
     };
     expect(() =>
       quoteOrder("SUB_PRO", {}, ctxBusiness)
-    ).toThrowError("Ce forfait est identique ou inférieur à votre forfait actif.");
+    ).toThrowError("Ce forfait est inférieur à votre forfait actif. Utilisez la rétrogradation en fin de période.");
   });
 
   // 10. Pack 10 boosters avec 18 déjà en solde : Rejeté (plafond de 20)
@@ -177,7 +177,7 @@ describe("Tarification serveur durcie (pricing.ts)", () => {
     ).toThrowError("Annonce requise pour un boost unitaire.");
   });
 
-  // 12. Utilisateur exempté : 0
+  // 12. Utilisateur exempté : 0 (plafond unifié à 5 photos)
   it("accorde la gratuité totale (0 FCFA) à un utilisateur exempté", () => {
     const ctxExempt: PriceContext = {
       ...baseStandardCtx,
@@ -188,13 +188,27 @@ describe("Tarification serveur durcie (pricing.ts)", () => {
       {
         adId: "ad_123",
         durationDays: 30,
-        photoCount: 8,
+        photoCount: 5,
         hasVideo: true,
         withBoost: true,
       },
       ctxExempt
     );
     expect(q.amount).toBe(0);
+  });
+
+  it("rejette plus de 5 photos pour une publication", () => {
+    expect(() =>
+      quoteOrder(
+        "AD_PUBLISH",
+        {
+          adId: "ad_123",
+          durationDays: 30,
+          photoCount: 6,
+        },
+        baseStandardCtx
+      )
+    ).toThrowError(/Entre 0 et 5 photos autorisées/);
   });
 
   // 13. Produit inconnu : Rejeté

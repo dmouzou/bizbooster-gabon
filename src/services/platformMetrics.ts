@@ -1,6 +1,5 @@
-import { doc, setDoc, increment } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { db, functions } from './firebase';
+import { functions } from './firebase';
 import { Ad, UserProfile } from '../types';
 
 export interface ExactStorageFolderMetric {
@@ -158,77 +157,47 @@ export async function trackSmsSent(phoneNumber?: string): Promise<{ today: numbe
 }
 
 /**
- * Enregistre une requête de téléchargement (CV, fiche de poste, justificatif, export)
- * avec compteur quotidien (Africa/Libreville) et cumul global.
+ * ANOM-CRIT-05 : Le comptage des téléchargements et de la bande passante réelle est désormais
+ * effectué côté serveur dans la Cloud Function `getSignedDocumentUrl` (avec reset quotidien
+ * Africa/Libreville). Cette fonction conserve uniquement le signalement local UI sans écriture
+ * Firestore directe (qui échouait silencieusement pour les non-Super Admins).
  */
 export async function trackDownloadRequest(estimatedBytes = 0): Promise<number> {
   const safeBytes = Number.isFinite(estimatedBytes) && estimatedBytes > 0 ? Math.round(estimatedBytes) : 0;
-  const today = getTodayString();
   const currentRequests = Number(localStorage.getItem(DOWNLOAD_REQUESTS_KEY) || '0');
   const nextRequests = currentRequests + 1;
   localStorage.setItem(DOWNLOAD_REQUESTS_KEY, String(nextRequests));
 
   const currentBytes = Number(localStorage.getItem(DOWNLOAD_BANDWIDTH_BYTES_KEY) || '0');
-  const nextBytes = currentBytes + safeBytes;
-  localStorage.setItem(DOWNLOAD_BANDWIDTH_BYTES_KEY, String(nextBytes));
-
-  try {
-    const metricsRef = doc(db, 'system_counters', 'scalability_metrics');
-    await setDoc(
-      metricsRef,
-      {
-        downloadTodayDate: today,
-        totalDownloadRequests: increment(1),
-        totalDownloadBandwidthBytes: increment(safeBytes),
-        lastDownloadAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('Could not sync download metric to Firestore:', err);
-  }
-
-  window.dispatchEvent(new Event('bizbooster_metric_updated'));
+  localStorage.setItem(DOWNLOAD_BANDWIDTH_BYTES_KEY, String(currentBytes + safeBytes));
   return nextRequests;
 }
 
 /**
- * Réinitialise le compteur de téléchargements et de bande passante à 0.
+ * Réinitialise les compteurs de téléchargements via Cloud Function Super Admin tracée.
+ * Préserve l'historique cumulé (AllTime) par défaut.
  */
-export async function resetDownloadCounters(): Promise<{ requests: number; bytes: number }> {
-  const today = getTodayString();
+export async function resetDownloadCounters(includeAllTime = false): Promise<{ requests: number; bytes: number }> {
+  const fn = httpsCallable<{ target: 'SMS' | 'DOWNLOADS'; includeAllTime: boolean }, { success: boolean }>(
+    functions,
+    'resetScalabilityCounters'
+  );
+  await fn({ target: 'DOWNLOADS', includeAllTime });
   localStorage.setItem(DOWNLOAD_REQUESTS_KEY, '0');
   localStorage.setItem(DOWNLOAD_BANDWIDTH_BYTES_KEY, '0');
-
-  try {
-    const metricsRef = doc(db, 'system_counters', 'scalability_metrics');
-    await setDoc(
-      metricsRef,
-      {
-        downloadTodayDate: today,
-        totalDownloadRequests: 0,
-        totalDownloadBandwidthBytes: 0,
-        lastDownloadResetAt: new Date().toISOString(),
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('Could not reset download metrics in Firestore:', err);
-  }
-
   window.dispatchEvent(new Event('bizbooster_metric_updated'));
   return { requests: 0, bytes: 0 };
 }
 
 /**
- * Mesure exacte côté serveur (Super Admin) du volume réel occupé dans Firebase Storage.
+ * Mesure exacte côté serveur (Super Admin, mise en cache 1h sauf forceRefresh) du volume réel Firebase Storage.
  */
-export async function fetchExactStorageMetrics(): Promise<ExactStorageMetrics> {
-  const fn = httpsCallable<Record<string, never>, ExactStorageMetrics>(
+export async function fetchExactStorageMetrics(forceRefresh = false): Promise<ExactStorageMetrics> {
+  const fn = httpsCallable<{ forceRefresh?: boolean }, ExactStorageMetrics>(
     functions,
     'getBucketStorageMetrics'
   );
-  const res = await fn({});
+  const res = await fn({ forceRefresh });
   return res.data;
 }
 
@@ -240,32 +209,24 @@ export function calculateTotalStorageBytes(_ads: Ad[], _users: UserProfile[] = [
 }
 
 /**
- * Réinitialise le compteur de SMS à 0.
+ * Réinitialise le compteur de SMS via Cloud Function Super Admin tracée.
+ * Préserve l'historique cumulé (AllTime) par défaut.
  */
-export async function resetSmsCounters(): Promise<{ today: number; allTime: number }> {
+export async function resetSmsCounters(includeAllTime = false): Promise<{ today: number; allTime: number }> {
+  const fn = httpsCallable<{ target: 'SMS' | 'DOWNLOADS'; includeAllTime: boolean }, { success: boolean }>(
+    functions,
+    'resetScalabilityCounters'
+  );
+  await fn({ target: 'SMS', includeAllTime });
+
   const today = getTodayString();
   localStorage.setItem(SMS_SENT_DATE_KEY, today);
   localStorage.setItem(SMS_SENT_TODAY_KEY, '0');
-  localStorage.setItem(SMS_SENT_ALL_TIME_KEY, '0');
-
-  try {
-    const metricsRef = doc(db, 'system_counters', 'scalability_metrics');
-    await setDoc(
-      metricsRef,
-      {
-        lastSmsResetAt: new Date().toISOString(),
-        todayDate: today,
-        smsSentToday: 0,
-        smsSentAllTime: 0,
-      },
-      { merge: true }
-    );
-  } catch {
-    // ignore
+  if (includeAllTime) {
+    localStorage.setItem(SMS_SENT_ALL_TIME_KEY, '0');
   }
-
   window.dispatchEvent(new Event('bizbooster_metric_updated'));
-  return { today: 0, allTime: 0 };
+  return { today: 0, allTime: includeAllTime ? 0 : Number(localStorage.getItem(SMS_SENT_ALL_TIME_KEY) || '0') };
 }
 
 /**
@@ -330,8 +291,8 @@ export function getFirebaseQuotaComparison(
   const downloadAccruedCostFCFA = Math.round(downloadAccruedCostUSD * FCFA_EXCHANGE_RATE);
   const isDownloadQuotaExceeded = downloadExcessGB > 0 || totalDownloadRequests > downloadFreeTierOpsPerDay;
 
-  // Total Firebase estimé (hors facturation externe Infobip SMS)
-  const totalAccruedCostUSD = Number((storageAccruedCostUSD + downloadAccruedCostUSD).toFixed(2));
+  // Total Firebase estimé (arrondi homogène à 3 décimales)
+  const totalAccruedCostUSD = Number((storageAccruedCostUSD + downloadAccruedCostUSD).toFixed(3));
   const totalAccruedCostFCFA = Math.round(totalAccruedCostUSD * FCFA_EXCHANGE_RATE);
   const isAnyQuotaExceeded = isStorageQuotaExceeded || isDownloadQuotaExceeded;
 

@@ -359,8 +359,8 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (images.length >= 10) {
-      setErrorMsg('Plafond atteint : 10 photos maximum autorisées.');
+    if (images.length >= 5) {
+      setErrorMsg('Plafond atteint : 5 photos maximum autorisées.');
       return;
     }
 
@@ -1698,7 +1698,7 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                maxLength={90}
+                maxLength={120}
                 placeholder="Ex: Villa 4 pièces avec piscine à Angondjé"
                 className="w-full text-xs font-semibold bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 text-slate-900 focus:outline-emerald-500"
                 required
@@ -1831,23 +1831,23 @@ const EditAdModalContent: React.FC<EditAdModalContentProps> = ({
 
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1">
-                Description détaillée (Max 1000 car.) :
+                Description détaillée (Max 4000 car.) :
               </label>
               <textarea
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 rows={6}
-                maxLength={1000}
+                maxLength={4000}
                 placeholder={
                   mainCategory === 'NECROLOGIE'
-                    ? "Rédigez l'avis d'obsèques, l'hommage de la famille et le parcours du défunt (jusqu'à 1000 caractères)..."
-                    : "Décrivez l'état, les caractéristiques et les conditions de la transaction (jusqu'à 1000 caractères)..."
+                    ? "Rédigez l'avis d'obsèques, l'hommage de la famille et le parcours du défunt (jusqu'à 4000 caractères)..."
+                    : "Décrivez l'état, les caractéristiques et les conditions de la transaction (jusqu'à 4000 caractères)..."
                 }
                 className="w-full text-xs bg-white border border-slate-200 rounded-xl p-3 text-slate-800 focus:outline-emerald-500 leading-relaxed"
                 required
               />
               <span className="text-[10px] text-slate-400 block text-right mt-1">
-                {description.length}/1000 caractères
+                {description.length}/4000 caractères
               </span>
             </div>
           </div>

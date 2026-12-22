@@ -11,7 +11,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { Ad, MainCategory, PriceUnit, TransactionType } from '../../../types';
-import { formatFCFA, formatPriceUnit, isBuildingSectorJobAd } from '../../../utils/formatters';
+import { formatFCFA, formatPriceUnit, getAdTransactionBadge, isBuildingSectorJobAd } from '../../../utils/formatters';
 
 interface Step5PreviewProps {
   title: string;
@@ -92,9 +92,18 @@ export const Step5Preview: React.FC<Step5PreviewProps> = ({
 
           {/* Badges sur la photo */}
           <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 flex-wrap">
-            <span className="bg-white text-slate-900 text-[11px] font-black uppercase px-2.5 py-0.5 rounded-full shadow-xs">
-              {transactionType === 'VENTE' ? 'Vente' : 'Location'}
-            </span>
+            {(() => {
+              const badge = getAdTransactionBadge({
+                mainCategory,
+                transactionType,
+                jobKind: isJobSeeker ? 'DEMANDE_EMPLOI' : undefined,
+              });
+              return (
+                <span className="bg-white text-slate-900 text-[11px] font-black uppercase px-2.5 py-0.5 rounded-full shadow-xs">
+                  {badge.label}
+                </span>
+              );
+            })()}
             {isBoostFeatured && (
               <span className="bg-amber-400 text-slate-950 text-[11px] font-black uppercase px-2 py-0.5 rounded-full shadow-xs flex items-center gap-1">
                 <Sparkles className="w-3 h-3" />

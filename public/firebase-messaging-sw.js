@@ -21,19 +21,20 @@ try {
 
     const messaging = firebase.messaging();
     messaging.onBackgroundMessage((payload) => {
-      const title = payload?.notification?.title || 'BIZBOOSTER Gabon';
-      const body = payload?.notification?.body || 'Vous avez une nouvelle notification.';
-      const tag = payload?.data?.subscriptionId
-        ? `alert_${payload.data.subscriptionId}`
-        : payload?.data?.type || 'bizbooster';
+      const data = payload?.data || {};
+      const title = data.title || payload?.notification?.title || 'BIZBOOSTER Gabon';
+      const body = data.body || payload?.notification?.body || 'Vous avez une nouvelle notification.';
+      const tag =
+        data.tag ||
+        (data.subscriptionId ? `alert_${data.subscriptionId}` : data.type || 'bizbooster');
 
-      self.registration.showNotification(title, {
+      return self.registration.showNotification(title, {
         body,
         icon: '/pwa-192x192.png',
         badge: '/pwa-192x192.png',
         tag,
         renotify: true,
-        data: payload?.data || {},
+        data,
       });
     });
   }
@@ -41,16 +42,37 @@ try {
   // Ignore SW init errors when push config is not yet set
 }
 
+function resolveNotificationTargetUrl(rawData) {
+  const data = rawData?.FCM_MSG?.data || rawData || {};
+  if (typeof data.url === 'string' && data.url.startsWith('/')) {
+    return data.url;
+  }
+  if (data.adId) {
+    return `/?ad=${encodeURIComponent(data.adId)}`;
+  }
+  if (data.companyId && data.type === 'EMPLOYER_VERIFIED') {
+    return `/entreprise/${encodeURIComponent(data.companyId)}`;
+  }
+  if (
+    data.targetType === 'SUBSCRIPTION' ||
+    (typeof data.type === 'string' && data.type.startsWith('SUBSCRIPTION_')) ||
+    data.type === 'QUOTA_EXHAUSTED'
+  ) {
+    return '/?tab=subscriptions';
+  }
+  return '/?tab=notifications';
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const data = event.notification?.data || {};
-  const targetUrl = data.adId ? `/?ad=${encodeURIComponent(data.adId)}` : '/';
+  const targetUrl = resolveNotificationTargetUrl(event.notification?.data);
+  const shouldNavigate = targetUrl !== '/';
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ('focus' in client) {
           return client.focus().then((focused) => {
-            if (data.adId && focused && 'navigate' in focused) {
+            if (shouldNavigate && focused && 'navigate' in focused) {
               return focused.navigate(targetUrl).catch(() => focused);
             }
             return focused;

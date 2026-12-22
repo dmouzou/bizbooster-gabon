@@ -106,10 +106,8 @@ export const InAppNotificationModal: React.FC<InAppNotificationModalProps> = ({
     if (currentUser?.id) {
       markNotificationAsSeenLocally(currentUser.id, next.id);
     }
-    // Marquer immédiatement comme lue dès son affichage unique afin qu'elle ne réapparaisse plus au rechargement
-    if (!next.isRead) {
-      markUserNotificationRead(next.id).catch(() => {});
-    }
+    // Q2 & ANOM-04 : Ne JAMAIS marquer automatiquement comme lue au simple affichage pop-in.
+    // La notification reste non lue jusqu'au clic explicite de l'utilisateur (« Voir le détail », « Marquer lu » ou « Tout lire »).
     remainingRef.current = NOTIFICATION_DURATION_MS;
     startedAtRef.current = Date.now();
     setActiveNotification(next);
@@ -159,7 +157,7 @@ export const InAppNotificationModal: React.FC<InAppNotificationModalProps> = ({
     [activeNotification, advanceAfterDelay]
   );
 
-  // Minuteur 15s avec pause au survol / focus
+  // Minuteur 6s (MAX_DURATION_MS) avec pause au survol / focus
   useEffect(() => {
     if (!activeNotification) return;
     if (isPaused) {

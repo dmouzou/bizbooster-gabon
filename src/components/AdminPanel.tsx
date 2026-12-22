@@ -58,8 +58,9 @@ import { Ad, AdReport, ActivityJournalEntry, AdminNotificationItem, MainCategory
 import { formatFCFA, formatAdPrice, formatRemainingTime, getAdTransactionBadge, isBuildingSectorJobAd } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { isTestAd, MODERATION_PRESET_REASONS, KYC_PRESET_REASONS, TIER_WEIGHTS, isPriorityTier, adBelongsToUser, isValidStorageUrl } from '../utils/ads';
-import { isValidPrivateDocumentRef, resolveSignedDocumentUrl } from '../utils/privateDocs';
+import { isValidPrivateDocumentRef, resolveSignedDocumentUrl, sanitizeHttpsUrl } from '../utils/privateDocs';
 import { resolveComingSoonFlag } from '../utils/comingSoon';
+import { detectCountryFromPhone, toSyntheticEmail } from '../utils/phone';
 import {
   getFirebaseQuotaComparison,
   DEFAULT_QUOTA_COMPARISON,
@@ -92,6 +93,9 @@ interface AdminPanelProps {
   onApproveAd: (adId: string) => Promise<void> | void;
   onRejectAd: (adId: string, reason: string) => Promise<void> | void;
   onSuspendAd?: (adId: string, reason: string) => Promise<void> | void;
+  onRequestAdChanges?: (adId: string, reason: string) => Promise<void> | void;
+  onHideAd?: (adId: string, reason: string) => Promise<void> | void;
+  onRestoreAd?: (adId: string, targetStatus?: 'PENDING_REVIEW' | 'ACTIVE') => Promise<void> | void;
   onRejectExtension?: (adId: string, reason: string) => Promise<void> | void;
   onDeleteAd: (adId: string) => Promise<void> | void;
   onSelectAdDetail: (ad: Ad) => void;
@@ -109,8 +113,14 @@ interface AdminPanelProps {
   onUpdateUserRole?: (userId: string, role: 'USER' | 'ADMIN' | 'SUPER_ADMIN') => Promise<void> | void;
   onResolveReport?: (reportId: string, notes?: string) => Promise<void> | void;
   onDismissReport?: (reportId: string, notes?: string) => Promise<void> | void;
+  onAssignReport?: (reportId: string, assigneeName?: string) => Promise<void> | void;
+  onEscalateReport?: (reportId: string, note?: string) => Promise<void> | void;
+  onReopenReport?: (reportId: string) => Promise<void> | void;
   onDeleteReportedAd?: (adId: string, reportId: string) => Promise<void> | void;
   onBanUser?: (userId: string, reason?: string) => Promise<void> | void;
+  onUnbanUser?: (userId: string, reason?: string) => Promise<void> | void;
+  onRefundPayment?: (paymentId: string, reason: string, restoreCoupon: boolean) => Promise<void> | void;
+  onResolveNeedsReviewPayment?: (paymentId: string, resolution: 'SUCCESS' | 'FAILED', note: string) => Promise<void> | void;
   onDeleteUserAccount?: (userId: string, reason?: string) => Promise<void> | void;
 }
 
@@ -127,6 +137,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onApproveAd,
   onRejectAd,
   onSuspendAd,
+  onRequestAdChanges,
+  onHideAd,
+  onRestoreAd,
   onRejectExtension,
   onDeleteAd,
   onSelectAdDetail,
@@ -144,8 +157,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onUpdateUserRole,
   onResolveReport,
   onDismissReport,
+  onAssignReport,
+  onEscalateReport,
+  onReopenReport,
   onDeleteReportedAd,
   onBanUser,
+  onUnbanUser,
+  onRefundPayment,
+  onResolveNeedsReviewPayment,
   onDeleteUserAccount,
 }) => {
   const isSuper = isUserSuperAdmin(currentUser);
@@ -251,7 +270,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleToggleComingSoon = async () => {
+  const [comingSoonPasswordModal, setComingSoonPasswordModal] = useState<{
+    isOpen: boolean;
+    targetVal: boolean;
+    password: string;
+    loading: boolean;
+    error: string | null;
+  }>({ isOpen: false, targetVal: false, password: '', loading: false, error: null });
+
+  const handleToggleComingSoon = () => {
     if (!isSuper) {
       setAlertModalConfig({
         isOpen: true,
@@ -261,10 +288,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       });
       return;
     }
-    if (isTogglingComingSoon) return;
-    const nextVal = !comingSoonMode;
+    if (isTogglingComingSoon || comingSoonPasswordModal.loading) return;
+    setComingSoonPasswordModal({
+      isOpen: true,
+      targetVal: !comingSoonMode,
+      password: '',
+      loading: false,
+      error: null,
+    });
+  };
+
+  const handleConfirmToggleComingSoon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuper || !auth.currentUser || comingSoonPasswordModal.loading) return;
+    if (!comingSoonPasswordModal.password) {
+      setComingSoonPasswordModal((prev) => ({
+        ...prev,
+        error: 'Veuillez saisir votre mot de passe Super Administrateur.',
+      }));
+      return;
+    }
+
+    const nextVal = comingSoonPasswordModal.targetVal;
+    setComingSoonPasswordModal((prev) => ({ ...prev, loading: true, error: null }));
     setIsTogglingComingSoon(true);
     try {
+      const rawPhone = currentUser?.phoneNumber || currentUser?.contactPhone || '';
+      const email =
+        auth.currentUser.email ||
+        (rawPhone ? toSyntheticEmail(rawPhone, detectCountryFromPhone(rawPhone) || 'GA') : '');
+      if (!email) {
+        setComingSoonPasswordModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: 'Identifiant email introuvable pour vérifier le mot de passe.',
+        }));
+        return;
+      }
+
+      const cred = EmailAuthProvider.credential(email, comingSoonPasswordModal.password);
+      await reauthenticateWithCredential(auth.currentUser, cred);
+      await auth.currentUser.getIdToken(true);
+
       await setDoc(
         doc(db, 'settings', 'public_config'),
         { comingSoon: nextVal, updatedAt: new Date().toISOString() },
@@ -285,6 +350,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       } catch {
         // ignore storage errors
       }
+      setComingSoonPasswordModal({
+        isOpen: false,
+        targetVal: nextVal,
+        password: '',
+        loading: false,
+        error: null,
+      });
       showAlert(
         nextVal
           ? 'Le mode « Bientôt en ligne » est maintenant ACTIVÉ. Le site public affiche la page d’attente à tous les visiteurs.'
@@ -292,14 +364,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         'success',
         nextVal ? 'Site public fermé au public' : 'Site public en ligne'
       );
-    } catch (e: any) {
-      console.error('Could not persist comingSoon toggle to Firestore:', e);
-      setAlertModalConfig({
-        isOpen: true,
-        type: 'error',
-        title: 'Erreur de configuration',
-        message: e?.message || "Impossible d'enregistrer le statut « Bientôt en ligne ».",
-      });
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setComingSoonPasswordModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: 'Mot de passe Super Administrateur incorrect.',
+        }));
+      } else if (code === 'auth/too-many-requests') {
+        setComingSoonPasswordModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: 'Trop de tentatives. Patientez quelques minutes avant de réessayer.',
+        }));
+      } else {
+        console.error('Could not persist comingSoon toggle to Firestore:', err);
+        setComingSoonPasswordModal((prev) => ({
+          ...prev,
+          loading: false,
+          error: err?.message || "Impossible d'enregistrer le statut « Bientôt en ligne ».",
+        }));
+      }
     } finally {
       setIsTogglingComingSoon(false);
     }
@@ -333,8 +419,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     setDeleteAccountModal((prev) => ({ ...prev, loading: true, error: null }));
     try {
-      const phoneDigits = (currentUser.phoneNumber || currentUser.contactPhone || '').replace(/\D/g, '');
-      const email = auth.currentUser.email || (phoneDigits ? `${phoneDigits}@bizbooster.ga` : '');
+      const rawPhone = currentUser.phoneNumber || currentUser.contactPhone || '';
+      const email =
+        auth.currentUser.email ||
+        (rawPhone ? toSyntheticEmail(rawPhone, detectCountryFromPhone(rawPhone) || 'GA') : '');
       if (!email) {
         setDeleteAccountModal((prev) => ({
           ...prev,
@@ -532,10 +620,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleRunSandboxTest = async (scenario: 'SUCCESS' | 'FAILED') => {
     if (!isSuper || sandboxRunning) return;
+    if (mypvitConfig.isLive) {
+      setSandboxError("Test Sandbox désactivé : la passerelle myPvit est en mode Production (isLive=ON).");
+      return;
+    }
     setSandboxError(null);
     const digits = sandboxPhone.replace(/\D/g, '');
     if (sandboxOperator !== 'VISA_MASTERCARD' && digits.length < 8) {
-      setSandboxError('Saisissez un numéro de téléphone gabonais valide à 8 chiffres (ex: 074000000 ou 062000000).');
+      setSandboxError('Saisissez un numéro de téléphone gabonais valide à 8 chiffres (ex: 74000000 ou 62000000).');
       return;
     }
 
@@ -550,9 +642,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         amount,
       });
       const data = res.data || {};
-      if (data.checkoutUrl) {
+      const safeCheckoutUrl = sanitizeHttpsUrl(data.checkoutUrl);
+      if (safeCheckoutUrl) {
         try {
-          window.open(String(data.checkoutUrl), '_blank', 'noopener,noreferrer');
+          window.open(safeCheckoutUrl, '_blank', 'noopener,noreferrer');
         } catch {
           // Ignore popup blocker
         }
@@ -1024,8 +1117,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     if (!auth.currentUser || !currentUser) return;
     setReauthModal((prev) => ({ ...prev, loading: true, error: null }));
     try {
-      const phoneDigits = (currentUser.phoneNumber || currentUser.contactPhone || '').replace(/\D/g, '');
-      const email = auth.currentUser.email || (phoneDigits ? `${phoneDigits}@bizbooster.ga` : '');
+      const rawPhone = currentUser.phoneNumber || currentUser.contactPhone || '';
+      const email =
+        auth.currentUser.email ||
+        (rawPhone ? toSyntheticEmail(rawPhone, detectCountryFromPhone(rawPhone) || 'GA') : '');
       if (!email) {
         setReauthModal((prev) => ({
           ...prev,
@@ -1036,6 +1131,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
       const cred = EmailAuthProvider.credential(email, reauthModal.password);
       await reauthenticateWithCredential(auth.currentUser, cred);
+      await auth.currentUser.getIdToken(true);
       const pending = reauthModal.pendingPayload;
       setReauthModal({ isOpen: false, password: '', error: null, loading: false, pendingPayload: null });
       if (pending?.rotateWebhookSecret) {
@@ -1069,7 +1165,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       }
       await loadGatewayConfig();
     } catch (err: any) {
-      if (err?.message?.includes('reauthentification') || err?.code === 'unauthenticated' || err?.code === 'failed-precondition') {
+      const errMsg = String(err?.message || '');
+      const errCode = String(err?.code || '');
+      if (
+        errMsg.includes('reauth') ||
+        errCode.includes('unauthenticated') ||
+        errCode.includes('failed-precondition')
+      ) {
         setReauthModal({
           isOpen: true,
           password: '',
@@ -1113,12 +1215,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [activeTab]);
 
   useEffect(() => {
-    const handleMetricUpdate = () => setMetricsTick((prev) => prev + 1);
-    window.addEventListener('bizbooster_metric_updated', handleMetricUpdate);
-    return () => window.removeEventListener('bizbooster_metric_updated', handleMetricUpdate);
-  }, []);
-
-  useEffect(() => {
     // S-07 : Ne souscrire aux métriques de scalabilité que si SUPER ADMIN et sur l'onglet SCALABILITY
     if (!isSuper || activeTab !== 'SCALABILITY') return;
 
@@ -1131,11 +1227,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           const isSmsToday = data.todayDate === today;
           const todayCount = isSmsToday ? Number(data.smsSentToday) || 0 : 0;
           const allTimeCount = Number(data.smsSentAllTime) || 0;
-          const isDownloadToday = !data.downloadTodayDate || data.downloadTodayDate === today;
+          const isDownloadToday = data.downloadTodayDate === today;
           const downloadReqAllTime = Number(data.totalDownloadRequests) || 0;
           const downloadBytesAllTime = Number(data.totalDownloadBandwidthBytes) || 0;
-          const downloadReqToday = isDownloadToday ? downloadReqAllTime : 0;
-          const downloadBytesToday = isDownloadToday ? downloadBytesAllTime : 0;
+          const downloadReqToday = isDownloadToday
+            ? Number(data.downloadRequestsToday ?? downloadReqAllTime) || 0
+            : 0;
+          const downloadBytesToday = isDownloadToday
+            ? Number(data.downloadBandwidthBytesToday ?? downloadBytesAllTime) || 0
+            : 0;
 
           setLiveScalabilityMetrics({
             smsSentToday: todayCount,
@@ -1164,7 +1264,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     let active = true;
     setExactStorageLoading(true);
     setExactStorageError(null);
-    fetchExactStorageMetrics()
+    // ANOM-ELE-07 : utilise le cache serveur (1h) par défaut ; forceRefresh uniquement sur clic manuel (metricsTick > 0)
+    fetchExactStorageMetrics(metricsTick > 0)
       .then((metrics) => {
         if (active) setExactStorageMetrics(metrics);
       })
@@ -1205,7 +1306,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [advKycFilter, setAdvKycFilter] = useState<'ALL' | 'EXEMPT' | 'VERIFIED' | 'PENDING' | 'EMPLOYER_PENDING' | 'NOT_SUBMITTED' | 'REJECTED'>('ALL');
 
   // Reports filters (Point 4: Trier par)
-  const [reportStatusFilter, setReportStatusFilter] = useState<'ALL' | 'PENDING' | 'RESOLVED' | 'DISMISSED'>('PENDING');
+  const [reportStatusFilter, setReportStatusFilter] = useState<'ALL' | 'PENDING' | 'ESCALATED' | 'RESOLVED' | 'DISMISSED'>('PENDING');
   const [reportSearchQuery, setReportSearchQuery] = useState('');
   const [reportSortBy, setReportSortBy] = useState<'DATE_DESC' | 'DATE_ASC' | 'REPORTS_COUNT' | 'REASON'>('DATE_DESC');
 
@@ -1226,7 +1327,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Modal states
   const [rejectingAd, setRejectingAd] = useState<Ad | null>(null);
-  const [adActionMode, setAdActionMode] = useState<'REJECT' | 'SUSPEND'>('REJECT');
+  const [adActionMode, setAdActionMode] = useState<'REJECT' | 'SUSPEND' | 'CHANGES' | 'HIDE'>('REJECT');
   const [rejectReason, setRejectReason] = useState('');
   const [customRejectText, setCustomRejectText] = useState('');
 
@@ -1488,11 +1589,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const testAdIds = new Set(ads.filter((a) => isTestAd(a)).map((a) => a.id));
     const isTestOrSandboxPayment = (p: any) => {
       if (!p) return true;
-      if (p.isTest === true || p.isSandbox === true) return true;
+      if (p.isTest === true || p.isSandbox === true || p.isSandboxTest === true) return true;
+      if (p.productId === 'SANDBOX_TEST') return true;
       const env = String(p.environment || p.mode || '').toUpperCase();
       if (env === 'SANDBOX' || env === 'TEST') return true;
       const ref = String(p.reference || p.id || '').toUpperCase();
-      if (ref.startsWith('TEST-') || ref.startsWith('SBX-') || ref.startsWith('DEMO-')) return true;
+      if (ref.startsWith('TEST-') || ref.startsWith('SBX') || ref.startsWith('DEMO-')) return true;
       if (p.adId && testAdIds.has(String(p.adId))) return true;
       if (p.metadata?.adId && testAdIds.has(String(p.metadata.adId))) return true;
       return false;
@@ -1633,8 +1735,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         return (a.name || '').localeCompare(b.name || '', 'fr-FR');
       }
       if (advSortBy === 'TIER_DESC') {
-        const tierRank = (t?: string) => (t === 'BUSINESS' ? 4 : t === 'ELITE' ? 3 : t === 'PRO' ? 2 : 1);
-        return tierRank(b.subscriptionTier) - tierRank(a.subscriptionTier);
+        const tierRank = (u: UserProfile) => {
+          if (u.isExempt || u.exemptFromPaymentAndKyc) return 4;
+          const t = u.subscriptionTier;
+          return t === 'BUSINESS' ? 4 : t === 'ELITE' ? 3 : t === 'PRO' ? 2 : 1;
+        };
+        return tierRank(b) - tierRank(a);
       }
       if (advSortBy === 'ADS_DESC') {
         const countA = userStatsMap.get(a.id)?.activeAds || 0;
@@ -1675,8 +1781,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       if (reportSortBy === 'REPORTS_COUNT') {
         const adA = ads.find((ad) => ad.id === a.adId);
         const adB = ads.find((ad) => ad.id === b.adId);
-        const countA = adA?.reportsCount || 1;
-        const countB = adB?.reportsCount || 1;
+        const countA = Number(adA?.reportsCount || 0);
+        const countB = Number(adB?.reportsCount || 0);
         return countB - countA;
       }
       if (reportSortBy === 'REASON') {
@@ -1734,6 +1840,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     try {
       if (adActionMode === 'SUSPEND' && onSuspendAd) {
         await onSuspendAd(adId, finalReason);
+      } else if (adActionMode === 'HIDE' && onHideAd) {
+        await onHideAd(adId, finalReason);
+      } else if (adActionMode === 'CHANGES' && onRequestAdChanges) {
+        await onRequestAdChanges(adId, finalReason);
       } else {
         await onRejectAd(adId, finalReason);
       }
@@ -1977,8 +2087,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-8 space-y-6 animate-in fade-in duration-200">
-      {/* Admin Executive Header / Top Bar */}
-      <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white rounded-3xl p-6 sm:p-7 border border-slate-800 shadow-xl relative overflow-hidden">
+      {/* Admin Executive Header / Top Bar (ANOM-MOY-01 : sans overflow-hidden pour ne pas rogner le menu notifications) */}
+      <div className="bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white rounded-3xl p-6 sm:p-7 border border-slate-800 shadow-xl relative">
         <div className="relative z-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
           <div>
             <div className="flex flex-wrap items-center gap-2 mb-2">
@@ -2986,18 +3096,62 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <X className="w-3.5 h-3.5" />
                             <span>Rejeter</span>
                           </button>
+
+                          {onRequestAdChanges && (
+                            <button
+                              disabled={busyIds.has(ad.id)}
+                              onClick={() => {
+                                setAdActionMode('CHANGES');
+                                setRejectingAd(ad);
+                                setRejectReason('Merci de compléter ou corriger les informations de votre annonce.');
+                              }}
+                              className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              Demander modif.
+                            </button>
+                          )}
                         </>
                       ) : isActive ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            disabled={busyIds.has(ad.id)}
+                            onClick={() => {
+                              setAdActionMode(onSuspendAd ? 'SUSPEND' : 'REJECT');
+                              setRejectingAd(ad);
+                              setRejectReason(PRESET_REASONS[1]);
+                            }}
+                            className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                          >
+                            Suspendre
+                          </button>
+                          {onHideAd && (
+                            <button
+                              disabled={busyIds.has(ad.id)}
+                              onClick={() => {
+                                setAdActionMode('HIDE');
+                                setRejectingAd(ad);
+                                setRejectReason('Annonce masquée temporairement par la modération.');
+                              }}
+                              className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              Masquer
+                            </button>
+                          )}
+                        </div>
+                      ) : (ad.status === 'SUSPENDED' || ad.status === 'REJECTED') && onRestoreAd ? (
                         <button
                           disabled={busyIds.has(ad.id)}
-                          onClick={() => {
-                            setAdActionMode(onSuspendAd ? 'SUSPEND' : 'REJECT');
-                            setRejectingAd(ad);
-                            setRejectReason(PRESET_REASONS[1]);
+                          onClick={async () => {
+                            setBusy(ad.id, true);
+                            try {
+                              await onRestoreAd(ad.id, ad.paymentVerified ? 'ACTIVE' : 'PENDING_REVIEW');
+                            } finally {
+                              setBusy(ad.id, false);
+                            }
                           }}
-                          className="px-3 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                          className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                         >
-                          Suspendre
+                          Restaurer
                         </button>
                       ) : null}
 
@@ -3064,7 +3218,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       {log.reason && <span className="text-slate-500 italic"> — {log.reason}</span>}
                     </div>
                     <span className="text-[11px] text-slate-400 shrink-0 font-mono">
-                      {log.timestamp ? new Date(log.timestamp).toLocaleString('fr-FR') : ''}
+                      {log.timestamp
+                        ? new Date(
+                            typeof (log.timestamp as any)?.toMillis === 'function'
+                              ? (log.timestamp as any).toMillis()
+                              : typeof (log.timestamp as any)?.seconds === 'number'
+                                ? (log.timestamp as any).seconds * 1000
+                                : log.timestamp
+                          ).toLocaleString('fr-FR')
+                        : ''}
                     </span>
                   </div>
                 ))}
@@ -3596,10 +3758,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   </button>
                                 )}
 
-                                {/* F9 : Action de blocage permanent */}
-                                {onBanUser && (
+                                {/* F9 : Action de blocage permanent / Q-01 : Débannissement Super Admin */}
+                                {onBanUser && !u.isBanned && (
                                   <button
-                                    disabled={busyIds.has(u.id) || (u as any).isBanned}
+                                    disabled={busyIds.has(u.id)}
                                     onClick={() => {
                                       setAlertModalConfig({
                                         isOpen: true,
@@ -3609,18 +3771,46 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                         confirmLabel: 'Bloquer définitivement',
                                         cancelLabel: 'Annuler',
                                         onConfirm: async () => {
-                                          await onBanUser(u.id, "Non-respect des conditions d'utilisation");
+                                          setBusy(u.id, true);
+                                          try {
+                                            await onBanUser(u.id, "Non-respect des conditions d'utilisation");
+                                          } finally {
+                                            setBusy(u.id, false);
+                                          }
                                         },
                                       });
                                     }}
-                                    className={`p-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer ${
-                                      (u as any).isBanned
-                                        ? 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
-                                        : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                                    }`}
-                                    title={(u as any).isBanned ? 'Utilisateur déjà banni' : 'Bloquer définitivement cet utilisateur (F9)'}
+                                    className="p-1.5 text-xs font-bold rounded-lg border transition-all cursor-pointer bg-red-50 text-red-700 border-red-200 hover:bg-red-100 disabled:opacity-50"
+                                    title="Bloquer définitivement cet utilisateur (F9)"
                                   >
                                     <Ban className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {u.isBanned && isSuper && onUnbanUser && (
+                                  <button
+                                    disabled={busyIds.has(u.id)}
+                                    onClick={() => {
+                                      setAlertModalConfig({
+                                        isOpen: true,
+                                        type: 'confirm',
+                                        title: 'Réactiver ce compte banni ?',
+                                        message: `Voulez-vous débannir et réactiver "${u.name || u.contactPhone}" ?`,
+                                        confirmLabel: 'Réactiver',
+                                        cancelLabel: 'Annuler',
+                                        onConfirm: async () => {
+                                          setBusy(u.id, true);
+                                          try {
+                                            await onUnbanUser(u.id, 'Réactivation administrative par Super Admin');
+                                          } finally {
+                                            setBusy(u.id, false);
+                                          }
+                                        },
+                                      });
+                                    }}
+                                    className="px-2 py-1 text-[10px] font-black rounded-lg border bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
+                                    title="Réactiver / Débannir (Super Admin)"
+                                  >
+                                    Débannir
                                   </button>
                                 )}
                               </>
@@ -3823,9 +4013,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           {filteredReports.length > 0 ? (
             <div className="space-y-3">
               {filteredReports.map((report) => {
-                const isPending = report.status === 'PENDING';
+                const isPending = report.status === 'PENDING' || report.status === 'ESCALATED';
                 const isResolved = report.status === 'RESOLVED';
                 const relatedAd = ads.find((a) => a.id === report.adId);
+                const fraudScore = typeof report.fraudScore === 'number' ? report.fraudScore : null;
+                const fraudLevel = report.fraudLevel;
 
                 return (
                   <div
@@ -3841,13 +4033,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {report.reason}
                         </span>
 
+                        {fraudScore !== null && (
+                          <span
+                            className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${
+                              fraudLevel === 'HIGH'
+                                ? 'bg-red-600 text-white border-red-700'
+                                : fraudLevel === 'MEDIUM'
+                                  ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            Risque {fraudLevel || 'LOW'} · {fraudScore}/100
+                          </span>
+                        )}
+
+                        {report.assignedToName && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200">
+                            Assigné : {report.assignedToName}
+                          </span>
+                        )}
+
                         <span
                           className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
-                            isPending
-                              ? 'bg-amber-100 text-amber-900'
-                              : isResolved
-                              ? 'bg-emerald-100 text-emerald-900'
-                              : 'bg-slate-100 text-slate-700'
+                            report.status === 'ESCALATED'
+                              ? 'bg-purple-100 text-purple-900'
+                              : isPending
+                                ? 'bg-amber-100 text-amber-900'
+                                : isResolved
+                                  ? 'bg-emerald-100 text-emerald-900'
+                                  : 'bg-slate-100 text-slate-700'
                           }`}
                         >
                           {isPending ? 'À Traiter' : isResolved ? 'Traité / Résolu' : 'Classé Sans Suite'}
@@ -3940,7 +4154,57 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               Classer sans suite
                             </button>
                           )}
+
+                          {onAssignReport && (
+                            <button
+                              disabled={busyIds.has(report.id)}
+                              onClick={() => onAssignReport(report.id, currentUser?.name || 'Modérateur')}
+                              className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-xl text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              M&apos;assigner
+                            </button>
+                          )}
+
+                          {onEscalateReport && report.status !== 'ESCALATED' && (
+                            <button
+                              disabled={busyIds.has(report.id)}
+                              onClick={() => onEscalateReport(report.id, `Escaladé depuis signalement (${report.reason})`)}
+                              className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-800 border border-purple-200 rounded-xl text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Escalader
+                            </button>
+                          )}
+
+                          {onBanUser && relatedAd?.userId && (
+                            <button
+                              disabled={busyIds.has(report.id)}
+                              onClick={() =>
+                                setAlertModalConfig({
+                                  isOpen: true,
+                                  type: 'confirm',
+                                  title: 'Bannir l\'auteur de cette annonce ?',
+                                  message: `Bloquer définitivement l'auteur de "${report.adTitle || report.adId}" suite à ce signalement ?`,
+                                  confirmLabel: 'Bannir',
+                                  cancelLabel: 'Annuler',
+                                  onConfirm: () => onBanUser(relatedAd.userId!, `Suite au signalement : ${report.reason}`),
+                                })
+                              }
+                              className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 rounded-xl text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Bannir l&apos;auteur
+                            </button>
+                          )}
                         </>
+                      )}
+
+                      {!isPending && onReopenReport && (
+                        <button
+                          disabled={busyIds.has(report.id)}
+                          onClick={() => onReopenReport(report.id)}
+                          className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Réouvrir
+                        </button>
                       )}
                     </div>
                   </div>
@@ -3993,16 +4257,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <span className="text-[10px] text-slate-400 block">{testAdsCount} démo</span>
                   </div>
                   <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
-                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Utilisateurs</span>
-                    <span className="text-xl font-black text-slate-900 font-mono">{users.length}</span>
-                    <span className="text-[10px] text-slate-400 block">{users.filter((u) => u.isVerifiedEmployer).length} employeurs</span>
+                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Annonceurs</span>
+                    <span className="text-xl font-black text-slate-900 font-mono">
+                      {users.filter((u) => !isUserAdmin(u) && !u.isBanned).length}
+                    </span>
+                    <span className="text-[10px] text-slate-400 block">
+                      {users.filter((u) => !u.isBanned && !u.isEmployerBadgePaused && (u.isVerifiedEmployer === true || u.businessVerificationStatus === 'VERIFIED')).length} employeurs actifs
+                    </span>
                   </div>
                   <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
                     <span className="text-[10px] font-bold uppercase text-slate-500 block">Paiements réels</span>
                     <span className="text-xl font-black text-emerald-700 font-mono">
-                      {(payments || []).filter((p) => p?.status === 'SUCCESS' && !p?.isTest && !p?.isSandbox && String(p?.environment || '').toUpperCase() !== 'SANDBOX').length}
+                      {(payments || []).filter((p) => {
+                        if (p?.status !== 'SUCCESS') return false;
+                        if (p?.isTest === true || p?.isSandbox === true || p?.isSandboxTest === true) return false;
+                        if (p?.productId === 'SANDBOX_TEST') return false;
+                        const env = String(p?.environment || p?.mode || '').toUpperCase();
+                        if (env === 'SANDBOX' || env === 'TEST') return false;
+                        const ref = String(p?.reference || p?.id || '').toUpperCase();
+                        if (ref.startsWith('TEST-') || ref.startsWith('SBX') || ref.startsWith('DEMO-')) return false;
+                        return true;
+                      }).length}
                     </span>
-                    <span className="text-[10px] text-slate-400 block">confirmés</span>
+                    <span className="text-[10px] text-slate-400 block">confirmés (150 récents)</span>
                   </div>
                   <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3">
                     <span className="text-[10px] font-bold uppercase text-slate-500 block">Signalements</span>
@@ -4042,12 +4319,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   {/* Manual refresh action */}
                   <div className="flex flex-wrap items-center gap-2">
                     <button
+                      disabled={exactStorageLoading}
                       onClick={() => setMetricsTick((prev) => prev + 1)}
-                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer border border-slate-200"
-                      title="Rafraîchir les métriques"
+                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer border border-slate-200"
+                      title="Forcer le rafraîchissement complet des métriques (ignore le cache 1h)"
                     >
-                      <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
-                      <span>Actualiser</span>
+                      <RefreshCw className={`w-3.5 h-3.5 text-slate-600 ${exactStorageLoading ? 'animate-spin' : ''}`} />
+                      <span>{exactStorageLoading ? 'Mesure...' : 'Actualiser'}</span>
                     </button>
                   </div>
                 </div>
@@ -4110,8 +4388,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               confirmLabel: 'Réinitialiser',
                               cancelLabel: 'Annuler',
                               onConfirm: async () => {
-                                await resetSmsCounters();
-                                setAlertModalConfig(null);
+                                try {
+                                  await resetSmsCounters(false);
+                                  showAlert('Compteur SMS du jour réinitialisé (historique cumulé conservé).', 'success');
+                                } catch (err: any) {
+                                  showAlert(err?.message || 'Échec de la réinitialisation SMS.', 'error');
+                                }
                               },
                               onCancel: () => setAlertModalConfig(null),
                             });
@@ -4294,8 +4576,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                               confirmLabel: 'Réinitialiser',
                               cancelLabel: 'Annuler',
                               onConfirm: async () => {
-                                await resetDownloadCounters();
-                                setAlertModalConfig(null);
+                                try {
+                                  await resetDownloadCounters(false);
+                                  showAlert('Compteur téléchargements du jour réinitialisé (historique cumulé conservé).', 'success');
+                                } catch (err: any) {
+                                  showAlert(err?.message || 'Échec de la réinitialisation téléchargements.', 'error');
+                                }
                               },
                               onCancel: () => setAlertModalConfig(null),
                             });
@@ -5320,6 +5606,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
             </div>
 
+            {mypvitConfig.isLive && (
+              <div className="bg-red-50 border border-red-300 rounded-2xl p-3 text-xs text-red-900 flex items-center gap-2 font-bold">
+                <ShieldAlert className="w-4 h-4 text-red-600 shrink-0" />
+                <span>Mode Production (isLive=ON) actif : les tests Sandbox sont automatiquement bloqués pour éviter tout débit réel.</span>
+              </div>
+            )}
+
             {!mypvitConfig.isConfigured && (
               <div className="bg-amber-50 border border-amber-200 rounded-2xl p-3 text-xs text-amber-900 flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -5337,8 +5630,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   onChange={(e) => setSandboxOperator(e.target.value as 'AIRTEL_MONEY' | 'MOOV_MONEY' | 'VISA_MASTERCARD')}
                   className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                 >
-                  <option value="AIRTEL_MONEY">Airtel Money (074 / 076 / 077)</option>
-                  <option value="MOOV_MONEY">Moov Money (060 / 062 / 065 / 066)</option>
+                  <option value="AIRTEL_MONEY">Airtel Money (74 / 76 / 77)</option>
+                  <option value="MOOV_MONEY">Moov Money (60 / 62 / 65 / 66)</option>
                   <option value="VISA_MASTERCARD">Visa / Mastercard (/link)</option>
                 </select>
               </div>
@@ -5356,10 +5649,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   }}
                   placeholder={
                     sandboxOperator === 'AIRTEL_MONEY'
-                      ? 'Ex: 074000000'
+                      ? 'Ex: 74000000'
                       : sandboxOperator === 'VISA_MASTERCARD'
                         ? 'Optionnel pour carte bancaire'
-                        : 'Ex: 062000000'
+                        : 'Ex: 62000000'
                   }
                   className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                 />
@@ -5368,7 +5661,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={!mypvitConfig.isConfigured || sandboxRunning !== null}
+                  disabled={!mypvitConfig.isConfigured || mypvitConfig.isLive || sandboxRunning !== null}
                   onClick={() => handleRunSandboxTest('SUCCESS')}
                   className="flex-1 px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -5381,7 +5674,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={!mypvitConfig.isConfigured || sandboxRunning !== null}
+                  disabled={!mypvitConfig.isConfigured || mypvitConfig.isLive || sandboxRunning !== null}
                   onClick={() => handleRunSandboxTest('FAILED')}
                   className="flex-1 px-3.5 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -5829,10 +6122,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 text-[10px] uppercase">
                       <th className="py-2 px-3">Date</th>
-                      <th className="py-2 px-3">Transaction ID</th>
+                      <th className="py-2 px-3">Transaction / Passerelle</th>
                       <th className="py-2 px-3">Montant</th>
-                      <th className="py-2 px-3">Téléphone</th>
-                      <th className="py-2 px-3">Objet</th>
+                      <th className="py-2 px-3">Téléphone masqué</th>
+                      <th className="py-2 px-3">Objet & Diagnostic</th>
+                      <th className="py-2 px-3 text-right">Actions Super Admin</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -5842,16 +6136,55 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {p.createdAt ? new Date(p.createdAt).toLocaleString('fr-FR') : '—'}
                         </td>
                         <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
-                          {p.transactionId || p.id}
+                          <div>{p.mypvitTransactionId || p.singpayTransactionId || p.id}</div>
+                          <div className="text-[10px] text-slate-500 font-normal">
+                            {p.gateway || '—'} · {p.operator || '—'} · {p.providerStatus || p.status}
+                          </div>
                         </td>
                         <td className="py-2.5 px-3 font-black text-amber-800">
                           {formatFCFA(Number(p.amount) || 0)}
                         </td>
                         <td className="py-2.5 px-3 font-mono text-slate-700">
-                          {p.phoneNumber || '—'}
+                          {p.clientPhoneMasked || p.phoneNumber || '—'}
                         </td>
                         <td className="py-2.5 px-3 text-slate-600">
-                          {p.purpose || (p.adId ? `Annonce ${p.adId}` : '—')}
+                          <div>{p.productId || p.purpose || '—'}</div>
+                          {p.errorReason && (
+                            <div className="text-[10px] text-rose-700 max-w-xs truncate" title={p.errorReason}>
+                              {p.errorReason}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right space-x-1.5 whitespace-nowrap">
+                          {onResolveNeedsReviewPayment && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const note = window.prompt(`Motif d'arbitrage pour passer ${p.id} en FAILED :`, 'Vérifié auprès de la passerelle');
+                                if (note && note.trim().length >= 5) {
+                                  Promise.resolve(onResolveNeedsReviewPayment(p.id, 'FAILED', note.trim())).catch(() => {});
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[10px] font-bold cursor-pointer"
+                            >
+                              Clore FAILED
+                            </button>
+                          )}
+                          {onRefundPayment && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const reason = window.prompt(`Motif de remboursement manuel pour ${p.id} :`, 'Remboursement manuel validé');
+                                if (reason && reason.trim().length >= 5) {
+                                  const restore = window.confirm('Restaurer également le coupon / promotion éventuel(le) associé(e) ?');
+                                  Promise.resolve(onRefundPayment(p.id, reason.trim(), restore)).catch(() => {});
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              Rembourser
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -6022,6 +6355,153 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
+      {/* MODAL 0: PASSWORD CONFIRMATION FOR CLOSING / OPENING PUBLIC SITE */}
+      {comingSoonPasswordModal.isOpen && (
+        <div
+          className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="coming-soon-password-title"
+        >
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 overflow-hidden">
+            <div
+              className={`${
+                comingSoonPasswordModal.targetVal ? 'bg-amber-500 text-slate-950' : 'bg-emerald-700 text-white'
+              } p-5 flex items-center justify-between`}
+            >
+              <div className="flex items-center gap-2">
+                {comingSoonPasswordModal.targetVal ? (
+                  <Lock className="w-5 h-5" />
+                ) : (
+                  <Globe className="w-5 h-5" />
+                )}
+                <h3 id="coming-soon-password-title" className="font-black text-base">
+                  {comingSoonPasswordModal.targetVal
+                    ? 'Fermer le site public'
+                    : 'Afficher le site public'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={comingSoonPasswordModal.loading}
+                onClick={() =>
+                  setComingSoonPasswordModal({
+                    isOpen: false,
+                    targetVal: false,
+                    password: '',
+                    loading: false,
+                    error: null,
+                  })
+                }
+                aria-label="Fermer"
+                className={`p-1.5 rounded-xl cursor-pointer ${
+                  comingSoonPasswordModal.targetVal
+                    ? 'hover:bg-amber-400 text-slate-900'
+                    : 'hover:bg-emerald-600 text-emerald-100'
+                }`}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmToggleComingSoon} className="p-5 space-y-4">
+              <div
+                className={`rounded-2xl p-3.5 text-xs leading-relaxed border ${
+                  comingSoonPasswordModal.targetVal
+                    ? 'bg-amber-50 border-amber-200 text-amber-950'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                }`}
+              >
+                {comingSoonPasswordModal.targetVal ? (
+                  <>
+                    Cette action va <strong>fermer l&apos;accès au site public</strong> et afficher la page « Bientôt en ligne » à tous les visiteurs.
+                  </>
+                ) : (
+                  <>
+                    Cette action va <strong>rouvrir le site public</strong> et le rendre accessible à tous les visiteurs immédiatement.
+                  </>
+                )}
+              </div>
+
+              {comingSoonPasswordModal.error && (
+                <div className="bg-red-100 border border-red-300 text-red-900 text-xs font-bold rounded-xl p-3">
+                  {comingSoonPasswordModal.error}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Mot de passe Super Administrateur *
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    required
+                    autoFocus
+                    value={comingSoonPasswordModal.password}
+                    onChange={(e) =>
+                      setComingSoonPasswordModal((prev) => ({
+                        ...prev,
+                        password: e.target.value,
+                        error: null,
+                      }))
+                    }
+                    placeholder="Saisissez votre mot de passe pour confirmer"
+                    className={`w-full pl-9 pr-3 py-2.5 border border-slate-300 rounded-xl text-xs font-semibold focus:ring-2 focus:outline-hidden ${
+                      comingSoonPasswordModal.targetVal
+                        ? 'focus:ring-amber-500'
+                        : 'focus:ring-emerald-500'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={comingSoonPasswordModal.loading}
+                  onClick={() =>
+                    setComingSoonPasswordModal({
+                      isOpen: false,
+                      targetVal: false,
+                      password: '',
+                      loading: false,
+                      error: null,
+                    })
+                  }
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={comingSoonPasswordModal.loading || !comingSoonPasswordModal.password}
+                  className={`px-4 py-2.5 rounded-xl disabled:opacity-50 text-xs font-black inline-flex items-center gap-1.5 cursor-pointer ${
+                    comingSoonPasswordModal.targetVal
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  {comingSoonPasswordModal.loading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : comingSoonPasswordModal.targetVal ? (
+                    <Lock className="w-3.5 h-3.5" />
+                  ) : (
+                    <Globe className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {comingSoonPasswordModal.targetVal
+                      ? 'Confirmer la fermeture'
+                      : 'Mettre le site en ligne'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 1: REJECTION / SUSPENSION REASON FOR AD */}
       {rejectingAd && (
         <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
@@ -6030,13 +6510,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5 text-amber-200" />
                 <h3 className="font-extrabold text-base">
-                  {adActionMode === 'SUSPEND' ? "Suspendre l'annonce (retrait catalogue)" : "Rejeter l'annonce"}
+                  {adActionMode === 'SUSPEND'
+                    ? "Suspendre l'annonce (retrait catalogue)"
+                    : adActionMode === 'HIDE'
+                      ? "Masquer l'annonce du catalogue"
+                      : adActionMode === 'CHANGES'
+                        ? 'Demander des modifications'
+                        : "Rejeter l'annonce"}
                 </h3>
               </div>
               <button
                 onClick={() => {
                   setRejectingAd(null);
                   setAdActionMode('REJECT');
+                  setCustomRejectText('');
+                  setRejectReason('');
                 }}
                 className="text-white/80 hover:text-white"
               >
@@ -6087,20 +6575,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
                 <button
                   type="button"
+                  disabled={busyIds.has(rejectingAd.id)}
                   onClick={() => {
                     setRejectingAd(null);
                     setAdActionMode('REJECT');
+                    setCustomRejectText('');
+                    setRejectReason('');
                   }}
-                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800"
+                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:text-slate-800 disabled:opacity-50"
                 >
                   Annuler
                 </button>
                 <button
                   type="button"
+                  disabled={busyIds.has(rejectingAd.id)}
                   onClick={handleConfirmRejectAd}
-                  className={`px-5 py-2.5 ${adActionMode === 'SUSPEND' ? 'bg-amber-600 hover:bg-amber-700' : 'bg-red-600 hover:bg-red-700'} text-white text-xs font-extrabold rounded-xl shadow-md transition-all`}
+                  className={`px-5 py-2.5 ${adActionMode === 'SUSPEND' ? 'bg-amber-600 hover:bg-amber-700' : adActionMode === 'CHANGES' ? 'bg-blue-600 hover:bg-blue-700' : adActionMode === 'HIDE' ? 'bg-slate-700 hover:bg-slate-800' : 'bg-red-600 hover:bg-red-700'} disabled:opacity-50 text-white text-xs font-extrabold rounded-xl shadow-md transition-all`}
                 >
-                  {adActionMode === 'SUSPEND' ? 'Confirmer la suspension' : 'Confirmer le rejet et notifier'}
+                  {busyIds.has(rejectingAd.id)
+                    ? 'Traitement...'
+                    : adActionMode === 'SUSPEND'
+                      ? 'Confirmer la suspension'
+                      : adActionMode === 'CHANGES'
+                        ? 'Envoyer la demande'
+                        : adActionMode === 'HIDE'
+                          ? 'Confirmer le masquage'
+                          : 'Confirmer le rejet et notifier'}
                 </button>
               </div>
             </div>
@@ -6615,10 +7115,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
               <button
                 type="button"
+                disabled={busyIds.has(rejectingKycUser.id)}
                 onClick={handleConfirmRejectKyc}
-                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-black rounded-xl shadow-sm"
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-black rounded-xl shadow-sm"
               >
-                Confirmer le refus
+                {busyIds.has(rejectingKycUser.id) ? 'Traitement...' : 'Confirmer le refus'}
               </button>
             </div>
           </div>
@@ -6629,7 +7130,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       <LogoutConfirmModal
         isOpen={isLogoutConfirmOpen}
         onClose={() => setIsLogoutConfirmOpen(false)}
-        onConfirm={() => signOut(auth)}
+        onConfirm={async () => {
+          let signOutFailed = false;
+          try {
+            if (auth.currentUser) {
+              try {
+                const { disableFcmWebPush } = await import('../utils/webPush');
+                await disableFcmWebPush(undefined, { disablePreference: false });
+              } catch {
+                // non bloquant
+              }
+            }
+            await signOut(auth);
+          } catch (err: any) {
+            signOutFailed = true;
+            showAlert(err?.message || 'Échec de la déconnexion. Veuillez réessayer.', 'error');
+          } finally {
+            if (!signOutFailed) {
+              try {
+                sessionStorage.clear();
+                localStorage.removeItem('bizbooster_active_panel');
+                localStorage.removeItem('bizbooster_publish_draft');
+                localStorage.removeItem('bizbooster_show_test_ads');
+                localStorage.removeItem('bizbooster_coming_soon');
+                localStorage.removeItem('bizbooster_sms_sent_date');
+                localStorage.removeItem('bizbooster_sms_sent_today');
+                localStorage.removeItem('bizbooster_sms_sent_all_time');
+                localStorage.removeItem('bizbooster_download_requests_count');
+                localStorage.removeItem('bizbooster_download_bandwidth_bytes');
+              } catch {}
+              window.location.reload();
+            }
+          }
+        }}
         title="Déconnexion de l'Administration"
         message="Êtes-vous certain de vouloir fermer votre session d'administration BizBooster ?"
         confirmText="Déconnexion"

@@ -31,9 +31,11 @@ import {
   Quote,
   PRICING_DURATIONS,
   SUBSCRIPTION_QUOTAS,
+  SUBSCRIPTION_BOOSTS,
+  MAX_BOOSTS,
   MAX_VALIDITY_DAYS,
 } from "./pricing";
-import {assertSuperAdmin, MOOV_PREFIXES, AIRTEL_PREFIXES} from "./adminAuth";
+import {assertSuperAdmin, assertAnyAdmin, assertNotBanned, MOOV_PREFIXES, AIRTEL_PREFIXES} from "./adminAuth";
 import {txWriteActivityLog, safeWriteActivityLog} from "./activityJournal";
 import {
   enrollNewUserInWelcomePromo,
@@ -48,11 +50,14 @@ import {
   sanitizeCvVisibility,
   SUPPORTED_AUTH_COUNTRY_CODES,
   sanitizeAllowedAuthCountries,
+  verifyDynamicAppCheckIfEnabled,
 } from "./securityHelpers";
 import {
   txWriteUserNotification,
   safeWriteUserNotification,
   safeWriteAdminNotification,
+  sendFcmPushToUser,
+  resolvePushCategory,
   runHourlyAlertDigests,
 } from "./notifications";
 import {
@@ -242,8 +247,21 @@ export async function resolveAuthUser(
     }
   }
   if (rawDigits) {
+    const countryPrefix = e164.startsWith("+237")
+      ? "237"
+      : e164.startsWith("+221")
+        ? "221"
+        : e164.startsWith("+223")
+          ? "223"
+          : e164.startsWith("+228")
+            ? "228"
+            : e164.startsWith("+233")
+              ? "233"
+              : e164.startsWith("+91")
+                ? "91"
+                : "";
     try {
-      return await authAdmin.getUserByEmail(`${rawDigits}@bizbooster.ga`);
+      return await authAdmin.getUserByEmail(`${countryPrefix}${rawDigits}@bizbooster.ga`);
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code;
       if (code !== "auth/user-not-found") {
@@ -326,12 +344,14 @@ export const expireAds = onSchedule("every 60 minutes", async () => {
       });
       await batch.commit();
     }
-    for (const docSnap of expiredDocs.slice(0, 100)) {
+    // ANOM-12 : Notification déterministe pour tous les propriétaires d'annonces expirées (sans troncature à 100)
+    for (const docSnap of expiredDocs) {
       const d = docSnap.data() || {};
+      const expKey = String(d.expiresAt || now).slice(0, 10);
       if (d.userId) {
         await safeWriteUserNotification(db, {
           userId: String(d.userId),
-          notifId: `exp_${docSnap.id}_${nowMs}`,
+          notifId: `exp_${docSnap.id}_${expKey}`,
           type: "AD_EXPIRED",
           severity: "WARNING",
           title: "Annonce expirée",
@@ -414,7 +434,7 @@ export const expireAds = onSchedule("every 60 minutes", async () => {
       });
       await boostBatch.commit();
     }
-    for (const bDoc of expiredBoostsSnap.docs.slice(0, 100)) {
+    for (const bDoc of expiredBoostsSnap.docs) {
       const d = bDoc.data() || {};
       if (d.userId) {
         await safeWriteUserNotification(db, {
@@ -486,6 +506,12 @@ export const expireAds = onSchedule("every 60 minutes", async () => {
 
       const userId = userDoc.id;
       const prevTier = String(userData.subscriptionTier || "STANDARD");
+      const scheduledTier =
+        typeof userData.scheduledDowngradeTier === "string" &&
+        ["PRO", "ELITE"].includes(userData.scheduledDowngradeTier)
+          ? userData.scheduledDowngradeTier
+          : null;
+      const subExpKey = String(userData.subscriptionExpiresAt || now).slice(0, 10);
 
       // Quota Standard partagé (0 annonce gratuite pour Standard)
       const standardQuota = SUBSCRIPTION_QUOTAS.STANDARD ?? 0;
@@ -495,11 +521,23 @@ export const expireAds = onSchedule("every 60 minutes", async () => {
         .where("status", "==", "ACTIVE")
         .get();
 
-      // B23: Ne suspendre QUE les annonces issues du quota/forfait (paidAmount === 0 ou absent)
+      // B23 & PUB-09: Ne suspendre QUE les annonces issues du quota gratuit
+      // (flag explicite usedFreeQuota, ou repli legacy paidAmount === 0 si absent)
       const quotaEligibleAds = activeAdsSnap.docs.filter((d) => {
-        const paid = Number(d.data().paidAmount || 0);
-        return paid === 0;
+        const data = d.data();
+        if (typeof data.usedFreeQuota === "boolean") {
+          return data.usedFreeQuota === true;
+        }
+        return Number(data.paidAmount || 0) === 0;
       });
+
+      let refundedBoosts = 0;
+      let frozenBoosts = 0;
+      const currentBoosts = Math.max(
+        0,
+        Number(userData.freeBoostsRemaining ?? userData.freeBoosts ?? 0)
+      );
+      let refundCapacity = Math.max(0, MAX_BOOSTS - currentBoosts);
 
       if (quotaEligibleAds.length > standardQuota) {
         const sortedDocs = [...quotaEligibleAds].sort((a, b) => {
@@ -524,42 +562,75 @@ export const expireAds = onSchedule("every 60 minutes", async () => {
               suspendedAt: now,
               updatedAt: now,
             };
+            // Q7 : Lorsque l'abonnement expire, les boosters actifs sur les annonces du quota gratuit
+            // sont redonnés à l'utilisateur (jusqu'au plafond de 20). En cas de plafond déjà atteint,
+            // le boost est gelé pour éviter toute perte silencieuse.
             if (ad.isFeatured && ad.featuredUntil && new Date(ad.featuredUntil).getTime() > nowMs) {
-              upd.featuredPausedAt = now;
-              upd.isFeatured = false;
+              if (refundCapacity > 0) {
+                refundCapacity--;
+                refundedBoosts++;
+                upd.isFeatured = false;
+                upd.featuredUntil = FieldValue.delete();
+                upd.featuredAt = FieldValue.delete();
+                upd.featuredPausedAt = FieldValue.delete();
+              } else {
+                frozenBoosts++;
+                upd.featuredPausedAt = now;
+                upd.isFeatured = false;
+              }
             }
             quotaBatch.update(doc.ref, upd);
           });
           await quotaBatch.commit();
         }
+        const boostSummary =
+          refundedBoosts > 0
+            ? ` ${refundedBoosts} booster${refundedBoosts > 1 ? "s" : ""} actif${refundedBoosts > 1 ? "s" : ""} vous ${refundedBoosts > 1 ? "ont été recrédités" : "a été recrédité"}.`
+            : "";
+        const frozenSummary =
+          frozenBoosts > 0
+            ? ` ${frozenBoosts} boost${frozenBoosts > 1 ? "s" : ""} ${frozenBoosts > 1 ? "ont été gelés" : "a été gelé"} (plafond de 20 boosters atteint).`
+            : "";
         await safeWriteUserNotification(db, {
           userId,
-          notifId: `quota_susp_${userId}_${nowMs}`,
+          notifId: `quota_susp_${userId}_${subExpKey}`,
           type: "AD_SUSPENDED",
           severity: "WARNING",
           title: `${excessDocs.length} annonce(s) mise(s) en pause`,
-          message: `Suite à l'expiration de votre forfait ${prevTier}, ${excessDocs.length} annonce(s) issue(s) du quota ont été suspendues (boosts gelés).`,
+          message: `Suite à l'expiration de votre forfait ${prevTier}, ${excessDocs.length} annonce(s) issue(s) du quota ont été suspendues.${boostSummary}${frozenSummary}`,
           targetType: "SUBSCRIPTION",
           targetId: userId,
           timestampMs: nowMs,
         });
       }
 
-      // B9: Rétrograder en STANDARD APRÈS la suspension des annonces en excès (et nettoyer scheduledDowngradeTier)
-      await userDoc.ref.update({
+      // B9 & Q4 (A) : Rétrograder en STANDARD APRÈS la suspension des annonces en excès,
+      // nettoyer scheduledDowngradeTier et recréditer les boosters restitués (Q7).
+      const userExpireUpdate: Record<string, unknown> = {
         subscriptionTier: "STANDARD",
         subscriptionExpiredAt: now,
         scheduledDowngradeTier: FieldValue.delete(),
         updatedAt: now,
-      });
+      };
+      if (refundedBoosts > 0) {
+        const nextBoosts = Math.min(MAX_BOOSTS, currentBoosts + refundedBoosts);
+        userExpireUpdate.freeBoostsRemaining = nextBoosts;
+        userExpireUpdate.freeBoosts = nextBoosts;
+      }
+      await userDoc.ref.update(userExpireUpdate);
+
+      // Q4 (A) : Inviter à souscrire au forfait souhaité si une rétrogradation avait été programmée
+      const expiredMessage = scheduledTier
+        ? `Votre abonnement ${prevTier} est arrivé à expiration. Votre compte est repassé au forfait Standard. Rendez-vous dans l'onglet Abonnements pour activer le forfait ${scheduledTier} que vous aviez sélectionné.`
+        : `Votre abonnement ${prevTier} est arrivé à expiration. Votre compte est repassé au forfait Standard.`;
 
       await safeWriteUserNotification(db, {
         userId,
-        notifId: `sub_exp_${userId}_${String(userData.subscriptionExpiresAt || now).slice(0, 10)}`,
+        notifId: `sub_exp_${userId}_${subExpKey}`,
         type: "SUBSCRIPTION_EXPIRED",
         severity: "WARNING",
         title: `Forfait ${prevTier} expiré`,
-        message: `Votre abonnement ${prevTier} est arrivé à expiration. Votre compte est repassé au forfait Standard.`,
+        message: expiredMessage,
         targetType: "SUBSCRIPTION",
         targetId: userId,
         timestampMs: nowMs,
@@ -687,20 +758,6 @@ const singpayDisbursementId = defineSecret("SINGPAY_DISBURSEMENT_ID");
 
 // Table des préfixes d'opérateurs stricte et authentification admin (Phase 6)
 export { MOOV_PREFIXES, AIRTEL_PREFIXES, assertSuperAdmin };
-
-// Catalogue des produits et tarification officielle côté serveur (Phase 6)
-export const SERVER_PRODUCTS: Record<string, number> = {
-  SUB_PRO: 29000,
-  PRO: 29000,
-  SUB_ELITE: 59000,
-  ELITE: 59000,
-  SUB_BUSINESS: 99000,
-  BUSINESS: 99000,
-  BOOST_SINGLE: 5000,
-  SINGLE: 5000,
-  BOOST_5: 15000,
-  BOOST_10: 25000,
-};
 
 export interface SingPayConfigData {
   clientId: string;
@@ -1007,10 +1064,10 @@ export const saveGatewayConfig = onCall(
   async (request) => {
     const uid = await assertSuperAdmin(request);
 
-    // Reconnexion récente exigée (max 10 minutes)
+    // Reconnexion récente exigée (max 10 minutes — fail-closed si auth_time absent)
     const authTime = Number(request.auth?.token?.auth_time || 0);
     const nowSec = Math.floor(Date.now() / 1000);
-    if (authTime > 0 && (nowSec - authTime > 600)) {
+    if (!authTime || (nowSec - authTime > 600)) {
       throw new HttpsError(
         "failed-precondition",
         "reauth-required"
@@ -1049,9 +1106,32 @@ export const saveGatewayConfig = onCall(
 
     const db = getFirestore();
 
-    // Limite de débit : 10 enregistrements par heure (P11 : toujours autoriser l'arrêt d'urgence isLive=false)
+    // Limite de débit : 10 enregistrements par heure (P11 : toujours autoriser l'arrêt d'urgence seul isLive=false)
     const isKillSwitchOnly =
-      data.isLive === false || data.mypvit?.isLive === false;
+      (data.isLive === false || data.mypvit?.isLive === false) &&
+      !data.clientId &&
+      !data.clientSecret &&
+      !data.walletId &&
+      !data.disbursementId &&
+      !data.rotateWebhookSecret &&
+      !data.mypvit?.operationAccountCode &&
+      !data.mypvit?.operationAccountCodeAirtel &&
+      !data.mypvit?.operationAccountCodeMoov &&
+      !data.mypvit?.operationAccountCodeVisa &&
+      !data.mypvit?.codeUrlPayment &&
+      !data.mypvit?.codeUrlStatus &&
+      !data.mypvit?.codeUrlSecret &&
+      !data.mypvit?.codeUrlLink &&
+      !data.mypvit?.callbackUrlCode &&
+      !data.mypvit?.successRedirectionUrlCode &&
+      !data.mypvit?.failedRedirectionUrlCode &&
+      !data.mypvit?.secretPassword &&
+      !data.mypvit?.secretPasswordAirtel &&
+      !data.mypvit?.secretPasswordMoov &&
+      !data.mypvit?.secretPasswordVisa &&
+      !data.mypvit?.secretKey &&
+      !data.mypvit?.rotateWebhookSecret &&
+      data.defaultGateway === undefined;
     if (!isKillSwitchOnly) {
       const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
       const recentAudits = await db
@@ -1434,18 +1514,28 @@ export async function settlePayment(
     const currentStatus = String(payment.status || "INITIATING").toUpperCase();
     const outcome = { ...rawOutcome };
 
-    // 4.3 Contrôle strict du montant reçu (Correction 3 : absent ou différent => NEEDS_REVIEW)
+    // 4.3 Contrôle strict du montant reçu :
+    // - myPvit (owner_charge = CUSTOMER) : amount peut inclure des frais opérateur en sus, donc >= payment.amount
+    // - Autres passerelles : égalité stricte
     if (outcome.status === "SUCCESS") {
-      if (
-        outcome.amountReceived === undefined ||
-        outcome.amountReceived === null ||
-        Number(outcome.amountReceived) !== Number(payment.amount)
-      ) {
+      const expectedAmount = Number(payment.amount);
+      const receivedRaw = outcome.amountReceived;
+      const receivedNum = Number(receivedRaw);
+      const isMyPvit = outcome.gateway === "mypvit" || payment.gateway === "mypvit";
+      const missingOrInvalid =
+        receivedRaw === undefined ||
+        receivedRaw === null ||
+        !Number.isFinite(receivedNum);
+      const mismatch = isMyPvit
+        ? receivedNum < expectedAmount
+        : receivedNum !== expectedAmount;
+
+      if (missingOrInvalid || mismatch) {
         console.warn(
           `settlePayment: Montant altéré ou absent pour ${paymentRefOrId}: attendu ${payment.amount}, reçu ${outcome.amountReceived}`
         );
         outcome.status = "NEEDS_REVIEW";
-        outcome.errorReason = outcome.amountReceived === undefined
+        outcome.errorReason = missingOrInvalid
           ? `Montant non retourné par la passerelle (attendu ${payment.amount} FCFA)`
           : `Incohérence montant: attendu ${payment.amount} FCFA, reçu ${outcome.amountReceived} FCFA`;
       }
@@ -1636,10 +1726,205 @@ export async function settlePayment(
       typeof metadata.appliedPromoId === "string" ? metadata.appliedPromoId.trim() : "";
     let promoRef: FirebaseFirestore.DocumentReference | null = null;
     let promoExists = false;
+    let promoData: Record<string, unknown> | null = null;
     if (appliedPromoId) {
       promoRef = db.collection("promotions").doc(appliedPromoId);
       const promoSnap = await tx.get(promoRef);
       promoExists = promoSnap.exists;
+      promoData = promoSnap.exists ? (promoSnap.data() || {}) : null;
+    }
+
+    // ANOM-01 & Q-05 (A) : Revérification atomique des plafonds promotion / coupon dans la transaction.
+    // On n'invalide pas isActive/startsAt/endsAt afin d'honorer la remise promise lors de l'initiation.
+    if (appliedPromoId && promoExists && promoData) {
+      const maxTotalUses = promoData.maxTotalUses !== undefined && promoData.maxTotalUses !== null
+        ? Number(promoData.maxTotalUses)
+        : null;
+      const curTotalUses = Number(promoData.currentUsesCount || 0);
+      const isWelcome = metadata.isWelcomeFirst100 === true || promoData.isWelcomeFirst100 === true;
+      const prevUsageMap = (userData.promoUsageCounts as Record<string, number>) || {};
+      const curUserUses = Number(prevUsageMap[appliedPromoId] || 0);
+      const maxUserUses = promoData.maxUsesPerUser !== undefined && promoData.maxUsesPerUser !== null
+        ? Number(promoData.maxUsesPerUser)
+        : null;
+      const welcomeRem = Math.max(0, Number(userData.welcomePromoRemainingAds ?? 0));
+
+      if (
+        (maxTotalUses !== null && curTotalUses >= maxTotalUses) ||
+        (isWelcome && welcomeRem <= 0) ||
+        (!isWelcome && maxUserUses !== null && curUserUses >= maxUserUses)
+      ) {
+        const promoErrReason = "Plafond de la promotion ou du code promo atteint au moment de la validation.";
+        tx.set(paymentDocRef, {
+          status: "NEEDS_REVIEW",
+          attributed: false,
+          errorReason: promoErrReason,
+          updatedAt: nowIso,
+        }, {merge: true});
+        txWriteActivityLog(tx, db, {
+          action: "PAYMENT_NEEDS_REVIEW",
+          category: "PAYMENTS",
+          source: "SITE",
+          severity: "CRITICAL",
+          sensitive: true,
+          summary: `Paiement en révision : plafond promo dépassé (${paymentRefOrId})`,
+          actorId: userId,
+          targetType: "PAYMENT",
+          targetId: paymentRefOrId,
+          targetLabel: paymentRefOrId,
+          reason: promoErrReason,
+          metadata: {appliedPromoId, productId, amount: payment.amount ?? 0},
+        });
+        tx.set(db.collection("admin_notifications").doc(`pay_rev_${paymentRefOrId}`), {
+          id: `pay_rev_${paymentRefOrId}`,
+          audience: "SUPER_ADMIN",
+          type: "PAYMENT_NEEDS_REVIEW",
+          severity: "CRITICAL",
+          title: `Paiement à vérifier (${paymentRefOrId})`,
+          message: promoErrReason,
+          targetType: "PAYMENT",
+          targetId: paymentRefOrId,
+          isRead: false,
+          readBy: null,
+          readAt: null,
+          dispatchedAt: nowIso,
+          createdAt: FieldValue.serverTimestamp(),
+          timestamp: now.getTime(),
+          expireAt: new Date(now.getTime() + 90 * 86400000),
+        });
+        txWriteUserNotification(tx, db, {
+          userId,
+          notifId: `pay_rev_${paymentRefOrId}`,
+          type: "PAYMENT_NEEDS_REVIEW",
+          severity: "WARNING",
+          title: "Paiement en cours de vérification",
+          message: "Le plafond de votre code promo a été atteint simultanément. Notre équipe vérifie votre transaction.",
+          targetType: "PAYMENT",
+          targetId: paymentRefOrId,
+          timestampMs: now.getTime(),
+        });
+        return {success: false, status: "NEEDS_REVIEW", attributed: false};
+      }
+    }
+
+    // ANOM-02 : Revérification atomique du quota gratuit et du solde de boosters dans la transaction
+    if (productId === "AD_PUBLISH" && !metadata.requiresSubscription) {
+      const effCheck = computeEffectiveOwnerTier(userData);
+      const isExemptUser = Boolean(userData.isExempt || userData.exemptFromPaymentAndKyc);
+      if (metadata.usesFreeQuota === true && !isExemptUser) {
+        const tierQuota = SUBSCRIPTION_QUOTAS[effCheck.ownerTier] ?? 0;
+        const consumed = Number(userData.consumedFreeAdsCount || 0);
+        if (consumed >= tierQuota) {
+          const quotaErr = "Quota d'annonces gratuites épuisé au moment de la validation.";
+          tx.set(paymentDocRef, {
+            status: "NEEDS_REVIEW",
+            attributed: false,
+            errorReason: quotaErr,
+            updatedAt: nowIso,
+          }, {merge: true});
+          txWriteActivityLog(tx, db, {
+            action: "PAYMENT_NEEDS_REVIEW",
+            category: "PAYMENTS",
+            source: "SITE",
+            severity: "CRITICAL",
+            sensitive: true,
+            summary: `Paiement en révision : quota gratuit épuisé (${paymentRefOrId})`,
+            actorId: userId,
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            targetLabel: paymentRefOrId,
+            reason: quotaErr,
+            metadata: {productId, amount: payment.amount ?? 0},
+          });
+          tx.set(db.collection("admin_notifications").doc(`pay_rev_${paymentRefOrId}`), {
+            id: `pay_rev_${paymentRefOrId}`,
+            audience: "SUPER_ADMIN",
+            type: "PAYMENT_NEEDS_REVIEW",
+            severity: "CRITICAL",
+            title: `Paiement à vérifier (${paymentRefOrId})`,
+            message: quotaErr,
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            isRead: false,
+            readBy: null,
+            readAt: null,
+            dispatchedAt: nowIso,
+            createdAt: FieldValue.serverTimestamp(),
+            timestamp: now.getTime(),
+            expireAt: new Date(now.getTime() + 90 * 86400000),
+          });
+          txWriteUserNotification(tx, db, {
+            userId,
+            notifId: `pay_rev_${paymentRefOrId}`,
+            type: "PAYMENT_NEEDS_REVIEW",
+            severity: "WARNING",
+            title: "Paiement en cours de vérification",
+            message: "Votre quota gratuit a été atteint simultanément. Notre équipe vérifie votre transaction.",
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            timestampMs: now.getTime(),
+          });
+          return {success: false, status: "NEEDS_REVIEW", attributed: false};
+        }
+      }
+      if (metadata.boostSource === "FREE_BALANCE" && !isExemptUser) {
+        const availableBoosts = Math.max(
+          0,
+          Number(userData.freeBoostsRemaining ?? userData.freeBoosts ?? 0)
+        );
+        if (availableBoosts < 1) {
+          const boostErr = "Solde de boosters insuffisant au moment de la validation.";
+          tx.set(paymentDocRef, {
+            status: "NEEDS_REVIEW",
+            attributed: false,
+            errorReason: boostErr,
+            updatedAt: nowIso,
+          }, {merge: true});
+          txWriteActivityLog(tx, db, {
+            action: "PAYMENT_NEEDS_REVIEW",
+            category: "PAYMENTS",
+            source: "SITE",
+            severity: "CRITICAL",
+            sensitive: true,
+            summary: `Paiement en révision : solde boosters insuffisant (${paymentRefOrId})`,
+            actorId: userId,
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            targetLabel: paymentRefOrId,
+            reason: boostErr,
+            metadata: {productId, amount: payment.amount ?? 0},
+          });
+          tx.set(db.collection("admin_notifications").doc(`pay_rev_${paymentRefOrId}`), {
+            id: `pay_rev_${paymentRefOrId}`,
+            audience: "SUPER_ADMIN",
+            type: "PAYMENT_NEEDS_REVIEW",
+            severity: "CRITICAL",
+            title: `Paiement à vérifier (${paymentRefOrId})`,
+            message: boostErr,
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            isRead: false,
+            readBy: null,
+            readAt: null,
+            dispatchedAt: nowIso,
+            createdAt: FieldValue.serverTimestamp(),
+            timestamp: now.getTime(),
+            expireAt: new Date(now.getTime() + 90 * 86400000),
+          });
+          txWriteUserNotification(tx, db, {
+            userId,
+            notifId: `pay_rev_${paymentRefOrId}`,
+            type: "PAYMENT_NEEDS_REVIEW",
+            severity: "WARNING",
+            title: "Paiement en cours de vérification",
+            message: "Votre solde de boosters est insuffisant. Notre équipe vérifie votre transaction.",
+            targetType: "PAYMENT",
+            targetId: paymentRefOrId,
+            timestampMs: now.getTime(),
+          });
+          return {success: false, status: "NEEDS_REVIEW", attributed: false};
+        }
+      }
     }
 
     // 2. CALCUL DES MODIFICATIONS SELON LES RÈGLES PAR PRODUIT (Tableau page 7)
@@ -1656,29 +1941,72 @@ export async function settlePayment(
     if (outcome.providerResult !== undefined) paymentUpdates.providerResult = outcome.providerResult;
     if (outcome.singpayStatus) paymentUpdates.singpayStatus = outcome.singpayStatus;
     if (outcome.singpayResult !== undefined) paymentUpdates.singpayResult = outcome.singpayResult;
-    if (outcome.amountReceived !== undefined) paymentUpdates.amountReceived = outcome.amountReceived;
+    if (outcome.amountReceived !== undefined) {
+      paymentUpdates.amountReceived = outcome.amountReceived;
+      const diff = Number(outcome.amountReceived) - Number(payment.amount);
+      if ((outcome.gateway === "mypvit" || payment.gateway === "mypvit") && Number.isFinite(diff) && diff > 0) {
+        paymentUpdates.operatorFeesReceived = diff;
+      }
+    }
 
     let hasUserUpdates = false;
     let hasAdUpdates = false;
+    let dedicatedSubNotif: {title: string; message: string; type: string} | null = null;
 
-    // Produit : SUB_PRO / SUB_ELITE / SUB_BUSINESS
+    // Produit : SUB_PRO / SUB_ELITE / SUB_BUSINESS (Q3 renouvellement, Q5 proratisation < 7j, Q6 plafond 20)
     if (
       productId === "SUB_PRO" || productId === "PRO" ||
       productId === "SUB_ELITE" || productId === "ELITE" ||
       productId === "SUB_BUSINESS" || productId === "BUSINESS"
     ) {
       const tier = productId.replace("SUB_", "");
-      const boostsToAdd = tier === "BUSINESS" ? 6 : tier === "ELITE" ? 3 : 1;
+      const subAction = String(metadata.subscriptionAction || "NEW");
+      const boostsToAdd =
+        typeof metadata.boostsToCredit === "number"
+          ? Math.max(0, metadata.boostsToCredit)
+          : (SUBSCRIPTION_BOOSTS[tier] ?? 1);
       const currentBoosts = Number(userData.freeBoostsRemaining ?? userData.freeBoosts ?? 0);
-      const newBoosts = Math.min(20, currentBoosts + boostsToAdd);
+      const newBoosts = Math.min(MAX_BOOSTS, currentBoosts + boostsToAdd);
+      const actuallyAdded = newBoosts - currentBoosts;
+      const existingExpMs = parseTimestampMs(userData.subscriptionExpiresAt);
 
       userUpdates.subscriptionTier = tier;
-      userUpdates.subscriptionStartedAt = nowIso;
-      userUpdates.subscriptionExpiresAt = new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString();
+      userUpdates.scheduledDowngradeTier = FieldValue.delete();
+
+      if (subAction === "UPGRADE_SURPLUS") {
+        // Q5 : Conserver la date de fin initiale et le quota déjà consommé, créditer seulement le différentiel de boosters
+        const preservedExpMs = existingExpMs > now.getTime()
+          ? existingExpMs
+          : now.getTime() + 30 * 24 * 3600 * 1000;
+        userUpdates.subscriptionExpiresAt = new Date(preservedExpMs).toISOString();
+      } else if (subAction === "RENEWAL") {
+        // Q3 (A) : Prolonger de +30 jours à partir de la date d'échéance active
+        const baseExpMs = Math.max(existingExpMs, now.getTime());
+        userUpdates.subscriptionExpiresAt = new Date(baseExpMs + 30 * 24 * 3600 * 1000).toISOString();
+        userUpdates.consumedFreeAdsCount = 0;
+      } else {
+        userUpdates.subscriptionStartedAt = nowIso;
+        userUpdates.subscriptionExpiresAt = new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString();
+        userUpdates.consumedFreeAdsCount = 0;
+      }
+
       userUpdates.freeBoostsRemaining = newBoosts;
       userUpdates.freeBoosts = newBoosts;
-      userUpdates.consumedFreeAdsCount = 0;
       hasUserUpdates = true;
+
+      const capNote = actuallyAdded < boostsToAdd
+        ? ` (plafond de ${MAX_BOOSTS} boosters atteint : +${actuallyAdded} crédité)`
+        : actuallyAdded > 0
+          ? ` (+${actuallyAdded} booster${actuallyAdded > 1 ? "s" : ""})`
+          : "";
+      const expLabel = new Date(String(userUpdates.subscriptionExpiresAt)).toLocaleDateString("fr-FR");
+      dedicatedSubNotif = {
+        type: "SUBSCRIPTION_ACTIVATED",
+        title: subAction === "RENEWAL"
+          ? `Forfait ${tier} renouvelé !`
+          : `Forfait ${tier} activé !`,
+        message: `Votre forfait ${tier} est actif jusqu'au ${expLabel}${capNote}.`,
+      };
       // Les annonces en pause restent en attente d'une réactivation manuelle gratuite
       // par l'utilisateur (via reactivateSuspendedAdFree) tant qu'elles entrent dans son quota.
     } else if (productId === "BOOST_SINGLE" || productId === "SINGLE") {
@@ -1744,10 +2072,16 @@ export async function settlePayment(
         hasUserUpdates = true;
       }
     } else if (productId === "AD_EXTEND") {
-      // AD_EXTEND : jours des métadonnées assainies, max 365 jours
+      // AD_EXTEND : jours des métadonnées assainies, max 365 jours (+ ANOM-16 propriété vérifiée)
       const days = Number(metadata.days || 0);
       const adStatus = String(adData?.status || "").toUpperCase();
-      if (adRef && adData && days > 0 && EXTENDABLE_AD_STATUSES.includes(adStatus as any)) {
+      if (
+        adRef &&
+        adData &&
+        (!adData.userId || adData.userId === userId) &&
+        days > 0 &&
+        EXTENDABLE_AD_STATUSES.includes(adStatus as any)
+      ) {
         const currentExp = adData.expiresAt ? new Date(adData.expiresAt as string).getTime() : now.getTime();
         const baseTime = Math.max(currentExp, now.getTime());
         const maxAllowed = now.getTime() + 365 * 24 * 3600 * 1000;
@@ -1783,12 +2117,13 @@ export async function settlePayment(
         paymentUpdates.errorReason = `Annonce non éligible à la prolongation (statut: ${adStatus || "inconnu"}).`;
       }
     } else if (productId === "AD_REACTIVATE") {
-      // AD_REACTIVATE : réactivation d'une annonce en pause suite à expiration d'abonnement
+      // AD_REACTIVATE : réactivation d'une annonce en pause suite à expiration d'abonnement (+ ANOM-16 propriété vérifiée)
       const adStatus = String(adData?.status || "").toUpperCase();
       const reason = String(adData?.suspensionReason || "");
       if (
         adRef &&
         adData &&
+        (!adData.userId || adData.userId === userId) &&
         adStatus === "SUSPENDED" &&
         (!reason || reason === "FORFAIT_EXPIRE_QUOTA")
       ) {
@@ -1817,7 +2152,7 @@ export async function settlePayment(
         adUpdates.suspensionReason = FieldValue.delete();
         adUpdates.suspendedAt = FieldValue.delete();
         adUpdates.reactivatedAt = nowIso;
-        adUpdates.paidAmount = prevPaid + Math.max(paymentAmount, 1);
+        adUpdates.paidAmount = prevPaid + Math.max(paymentAmount, 0);
         adUpdates.paymentMethod = payment.operator || "AIRTEL_MONEY";
         adUpdates.transactionRef = payment.reference || paymentRefOrId;
         adUpdates.maxPhotos = Math.max(Number(adData.maxPhotos || 3), currentImagesCount);
@@ -1843,19 +2178,36 @@ export async function settlePayment(
 
       if (metadata.requiresSubscription && metadata.selectedTierToBuy) {
         const tier = String(metadata.selectedTierToBuy);
-        const boostsToAdd = tier === "BUSINESS" ? 6 : tier === "ELITE" ? 3 : 1;
+        const subAction = String(metadata.subscriptionAction || "NEW");
+        const boostsToAdd =
+          typeof metadata.boostsToCredit === "number"
+            ? Math.max(0, metadata.boostsToCredit)
+            : (SUBSCRIPTION_BOOSTS[tier] ?? 1);
         const currentBoosts = Number(userData.freeBoostsRemaining ?? userData.freeBoosts ?? 0);
-        let finalBoosts = Math.min(20, currentBoosts + boostsToAdd);
+        let finalBoosts = Math.min(MAX_BOOSTS, currentBoosts + boostsToAdd);
         if (metadata.withBoost) {
           finalBoosts = Math.max(0, finalBoosts - 1);
         }
+        const existingExpMs = parseTimestampMs(userData.subscriptionExpiresAt);
 
         userUpdates.subscriptionTier = tier;
-        userUpdates.subscriptionStartedAt = nowIso;
-        userUpdates.subscriptionExpiresAt = new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString();
+        userUpdates.scheduledDowngradeTier = FieldValue.delete();
+        if (subAction === "UPGRADE_SURPLUS") {
+          const preservedExpMs = existingExpMs > now.getTime()
+            ? existingExpMs
+            : now.getTime() + 30 * 24 * 3600 * 1000;
+          userUpdates.subscriptionExpiresAt = new Date(preservedExpMs).toISOString();
+        } else if (subAction === "RENEWAL") {
+          const baseExpMs = Math.max(existingExpMs, now.getTime());
+          userUpdates.subscriptionExpiresAt = new Date(baseExpMs + 30 * 24 * 3600 * 1000).toISOString();
+          userUpdates.consumedFreeAdsCount = 0;
+        } else {
+          userUpdates.subscriptionStartedAt = nowIso;
+          userUpdates.subscriptionExpiresAt = new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString();
+          userUpdates.consumedFreeAdsCount = 0;
+        }
         userUpdates.freeBoostsRemaining = finalBoosts;
         userUpdates.freeBoosts = finalBoosts;
-        userUpdates.consumedFreeAdsCount = 0;
         hasUserUpdates = true;
       } else {
         if (metadata.usesFreeQuota) {
@@ -1870,10 +2222,71 @@ export async function settlePayment(
           hasUserUpdates = true;
         }
       }
+
+      // PUB-02 : Si le brouillon PENDING_PAYMENT existe déjà, le promouvoir atomiquement vers PENDING_REVIEW
+      if (
+        adRef &&
+        adData &&
+        String(adData.status || "").toUpperCase() === "PENDING_PAYMENT" &&
+        (adData.userId === userId || !adData.userId)
+      ) {
+        const durationDays = Number(metadata.durationDays) || Number(adData.durationDays) || 30;
+        const maxPhotos = Math.min(5, Math.max(3, Number(metadata.photoCount) || 3));
+        const withVideo = Boolean(metadata.withVideo ?? metadata.hasVideo);
+        const expiresAt = new Date(now.getTime() + durationDays * 86400000).toISOString();
+
+        adUpdates.status = "PENDING_REVIEW";
+        adUpdates.paymentReference = payment.reference || paymentRefOrId;
+        adUpdates.paymentVerified = true;
+        adUpdates.durationDays = durationDays;
+        adUpdates.expiresAt = expiresAt;
+        adUpdates.paidAmount = Number(payment.amount || 0);
+        adUpdates.usedFreeQuota = Boolean(metadata.usesFreeQuota && !metadata.requiresSubscription);
+        adUpdates.paymentMethod = payment.operator || null;
+        adUpdates.transactionRef = payment.mypvitTransactionId || payment.singpayTransactionId || paymentRefOrId;
+        adUpdates.maxPhotos = maxPhotos;
+        adUpdates.hasVideo = withVideo;
+        adUpdates.paidVideo = withVideo;
+        adUpdates.moderationReason = FieldValue.delete();
+        if (metadata.withBoost) {
+          adUpdates.boostRequested = true;
+        }
+        if (Array.isArray(adData.images) && adData.images.length > maxPhotos) {
+          adUpdates.images = adData.images.slice(0, maxPhotos);
+        }
+        if (!withVideo) {
+          if (adData.videoUrl) {
+            adUpdates.videoUrl = FieldValue.delete();
+          }
+          adUpdates.hasVideo = false;
+        }
+        hasAdUpdates = true;
+        if (!adData.isTest) {
+          const adAdmNotifRef = db.collection("admin_notifications").doc(`ad_pend_${adId}`);
+          tx.set(adAdmNotifRef, {
+            id: `ad_pend_${adId}`,
+            audience: "ADMIN",
+            type: "AD_PENDING_REVIEW",
+            severity: "INFO",
+            title: `Annonce à modérer : ${String(adData.title || "Sans titre").slice(0, 60)}`,
+            message: `Catégorie : ${String(adData.mainCategory || "Autre")}.`,
+            targetType: "AD",
+            targetId: adId,
+            isRead: false,
+            readBy: null,
+            readAt: null,
+            dispatchedAt: nowIso,
+            createdAt: FieldValue.serverTimestamp(),
+            timestamp: now.getTime(),
+            expireAt: new Date(now.getTime() + 90 * 86400000),
+          });
+        }
+      }
     }
 
-    // 2b. Décompte promotion / coupon consommé lors du succès du paiement
-    if (appliedPromoId) {
+    // 2b. Décompte promotion / coupon consommé UNIQUEMENT si l'attribution réussit (ANOM-CRIT-04)
+    const finalStatus = String(paymentUpdates.status || "SUCCESS");
+    if (appliedPromoId && finalStatus === "SUCCESS") {
       const prevUsageMap = (userData.promoUsageCounts as Record<string, number>) || {};
       const prevPromoUses = Number(prevUsageMap[appliedPromoId] || 0);
       userUpdates.promoUsageCounts = {
@@ -1894,7 +2307,7 @@ export async function settlePayment(
     if (hasAdUpdates && adRef) {
       tx.set(adRef, adUpdates, { merge: true });
     }
-    if (promoRef && promoExists) {
+    if (promoRef && promoExists && finalStatus === "SUCCESS") {
       tx.update(promoRef, {
         currentUsesCount: FieldValue.increment(1),
         updatedAt: nowIso,
@@ -1902,34 +2315,98 @@ export async function settlePayment(
     }
     tx.set(paymentDocRef, paymentUpdates, { merge: true });
 
-    txWriteActivityLog(tx, db, {
-      action: "PAYMENT_SUCCESS",
-      category: "PAYMENTS",
-      source: "SITE",
-      severity: "INFO",
-      sensitive: true,
-      summary: `Paiement validé (${productId}, ${Number(payment.amount || 0)} FCFA${
-        appliedPromoId ? `, promo ${metadata.appliedPromoCode || metadata.appliedPromoName || appliedPromoId}` : ""
-      })`,
-      actorId: userId,
-      actorName: (userData.name as string) || null,
-      actorRole: (userData.role as string) || "USER",
-      targetType: "PAYMENT",
-      targetId: paymentRefOrId,
-      targetLabel: paymentRefOrId,
-      metadata: {
-        productId,
-        adId: adId || null,
-        amount: Number(payment.amount || 0),
-        originalAmount: metadata.originalAmount ?? payment.amount ?? 0,
-        discountFcfa: metadata.discountFcfa ?? 0,
-        appliedPromoId: appliedPromoId || null,
-        appliedPromoCode: metadata.appliedPromoCode || null,
-        gateway: outcome.gateway || payment.gateway || null,
-      },
-    });
-
-    if (paymentUpdates.status !== "NEEDS_REVIEW") {
+    if (finalStatus === "NEEDS_REVIEW") {
+      const reviewReason = String(paymentUpdates.errorReason || "Attribution impossible lors de la confirmation.");
+      txWriteActivityLog(tx, db, {
+        action: "PAYMENT_NEEDS_REVIEW",
+        category: "PAYMENTS",
+        source: "SITE",
+        severity: "CRITICAL",
+        sensitive: true,
+        summary: `Paiement en révision manuelle (${productId}, ${paymentRefOrId})`,
+        actorId: userId,
+        actorName: (userData.name as string) || null,
+        actorRole: (userData.role as string) || "USER",
+        targetType: "PAYMENT",
+        targetId: paymentRefOrId,
+        targetLabel: paymentRefOrId,
+        reason: reviewReason,
+        metadata: {
+          productId,
+          adId: adId || null,
+          amount: Number(payment.amount || 0),
+          appliedPromoId: appliedPromoId || null,
+          gateway: outcome.gateway || payment.gateway || null,
+        },
+      });
+      tx.set(db.collection("admin_notifications").doc(`pay_rev_${paymentRefOrId}`), {
+        id: `pay_rev_${paymentRefOrId}`,
+        audience: "SUPER_ADMIN",
+        type: "PAYMENT_NEEDS_REVIEW",
+        severity: "CRITICAL",
+        title: `Paiement à vérifier (${paymentRefOrId})`,
+        message: reviewReason,
+        targetType: "PAYMENT",
+        targetId: paymentRefOrId,
+        isRead: false,
+        readBy: null,
+        readAt: null,
+        dispatchedAt: nowIso,
+        createdAt: FieldValue.serverTimestamp(),
+        timestamp: now.getTime(),
+        expireAt: new Date(now.getTime() + 90 * 86400000),
+      });
+      txWriteUserNotification(tx, db, {
+        userId,
+        notifId: `pay_rev_${paymentRefOrId}`,
+        type: "PAYMENT_NEEDS_REVIEW",
+        severity: "WARNING",
+        title: "Paiement en cours de vérification",
+        message: "Votre transaction a bien été reçue mais nécessite une vérification par notre équipe support.",
+        targetType: "PAYMENT",
+        targetId: paymentRefOrId,
+        timestampMs: now.getTime(),
+      });
+    } else {
+      txWriteActivityLog(tx, db, {
+        action: "PAYMENT_SUCCESS",
+        category: "PAYMENTS",
+        source: "SITE",
+        severity: "INFO",
+        sensitive: true,
+        summary: `Paiement validé (${productId}, ${Number(payment.amount || 0)} FCFA${
+          appliedPromoId ? `, promo ${metadata.appliedPromoCode || metadata.appliedPromoName || appliedPromoId}` : ""
+        })`,
+        actorId: userId,
+        actorName: (userData.name as string) || null,
+        actorRole: (userData.role as string) || "USER",
+        targetType: "PAYMENT",
+        targetId: paymentRefOrId,
+        targetLabel: paymentRefOrId,
+        metadata: {
+          productId,
+          adId: adId || null,
+          amount: Number(payment.amount || 0),
+          originalAmount: metadata.originalAmount ?? payment.amount ?? 0,
+          discountFcfa: metadata.discountFcfa ?? 0,
+          appliedPromoId: appliedPromoId || null,
+          appliedPromoCode: metadata.appliedPromoCode || null,
+          gateway: outcome.gateway || payment.gateway || null,
+        },
+      });
+      if (dedicatedSubNotif) {
+        txWriteUserNotification(tx, db, {
+          userId,
+          notifId: `sub_ok_${paymentRefOrId}`,
+          type: dedicatedSubNotif.type,
+          severity: "SUCCESS",
+          title: dedicatedSubNotif.title,
+          message: dedicatedSubNotif.message,
+          targetType: "SUBSCRIPTION",
+          targetId: userId,
+          timestampMs: now.getTime(),
+        });
+      }
       txWriteUserNotification(tx, db, {
         userId,
         notifId: `pay_ok_${paymentRefOrId}`,
@@ -1944,7 +2421,11 @@ export async function settlePayment(
       });
     }
 
-    return { success: true, status: "SUCCESS", attributed: true };
+    return {
+      success: finalStatus === "SUCCESS",
+      status: finalStatus,
+      attributed: Boolean(paymentUpdates.attributed),
+    };
   });
 }
 
@@ -2041,8 +2522,8 @@ export function buildPriceContext(
   );
 
   const rawTier = String(userData.subscriptionTier || "STANDARD").toUpperCase();
-  let effectiveTier = ["PRO", "ELITE", "BUSINESS"].includes(rawTier)
-    ? rawTier
+  let effectiveTier = ["PRO", "ELITE", "BUSINESS", "VIP"].includes(rawTier)
+    ? (rawTier === "VIP" ? "BUSINESS" : rawTier)
     : "STANDARD";
 
   const expTime = parseTimestampMs(userData.subscriptionExpiresAt);
@@ -2102,6 +2583,11 @@ export function buildPriceContext(
     adHasVideo,
     welcomePromoEligible: Boolean(userData.welcomePromoEligible),
     welcomePromoRemainingAds: Math.max(0, Number(userData.welcomePromoRemainingAds || 0)),
+    welcomePromoDiscountPercent:
+      typeof userData.welcomePromoDiscountPercent === "number" &&
+      userData.welcomePromoDiscountPercent > 0
+        ? userData.welcomePromoDiscountPercent
+        : undefined,
     promoUsageCounts: (userData.promoUsageCounts as Record<string, number>) || {},
     activePromotions: promoContext?.activePromotions,
     requestedCoupon: promoContext?.requestedCoupon,
@@ -2132,12 +2618,9 @@ function assertReactivatableAd(adData: Record<string, unknown> | null) {
 export const previewQuote = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth || !request.auth.uid) {
-      throw new HttpsError(
-        "unauthenticated",
-        "Authentification requise pour prévisualiser un devis."
-      );
-    }
+    const uid = await assertNotBanned(request.auth);
+    const db = getFirestore();
+    await verifyDynamicAppCheckIfEnabled(request, db);
 
     const {productId, metadata} = (request.data || {}) as {
       productId?: unknown;
@@ -2148,20 +2631,19 @@ export const previewQuote = onCall(
       throw new HttpsError("invalid-argument", "Produit requis.");
     }
 
-    const db = getFirestore();
-    const userDoc = await db.collection("users").doc(request.auth.uid).get();
+    const userDoc = await db.collection("users").doc(uid).get();
     const userData = userDoc.exists ? userDoc.data() || {} : {};
     const isSuperOrAdmin =
-      request.auth.token.role === "SUPER_ADMIN" ||
-      request.auth.token.role === "SUPER ADMIN" ||
-      request.auth.token.role === "ADMIN" ||
+      request.auth!.token.role === "SUPER_ADMIN" ||
+      request.auth!.token.role === "SUPER ADMIN" ||
+      request.auth!.token.role === "ADMIN" ||
       userData.role === "SUPER_ADMIN" ||
       userData.role === "SUPER ADMIN" ||
       userData.role === "ADMIN";
 
     // Limite anti-énumération des codes promo sur previewQuote (max 20 essais / 10 min par compte)
     if (metadata && typeof metadata.couponCode === "string" && metadata.couponCode.trim().length > 0 && !isSuperOrAdmin) {
-      const rateRef = db.collection("quote_rate_limits").doc(request.auth.uid);
+      const rateRef = db.collection("quote_rate_limits").doc(uid);
       const nowMs = Date.now();
       await db.runTransaction(async (tx) => {
         const snap = await tx.get(rateRef);
@@ -2190,7 +2672,7 @@ export const previewQuote = onCall(
       const adDoc = await db.collection("ads").doc(cleanAdId).get();
       if (adDoc.exists) {
         adData = adDoc.data() || null;
-        if (adData && adData.userId !== request.auth.uid && !isSuperOrAdmin) {
+        if (adData && adData.userId !== uid && !isSuperOrAdmin) {
           throw new HttpsError("permission-denied", "Cette annonce ne vous appartient pas.");
         }
       }
@@ -2291,16 +2773,14 @@ const PAYMENT_CALLABLE_SECRETS = [
 
 async function handleInitiatePayment(request: {
   auth?: { uid?: string; token?: Record<string, unknown> };
+  app?: unknown;
+  rawRequest?: { headers?: Record<string, string | string[] | undefined> };
   data?: unknown;
 }) {
-  // Exiger une session connectée (Phase 3)
-  if (!request.auth || !request.auth.uid) {
-    throw new HttpsError(
-      "unauthenticated",
-      "Authentification requise pour initier un paiement."
-    );
-  }
-  const callerUid = request.auth.uid;
+  // Exiger une session connectée et non bannie (ANOM-ELE-14)
+  const callerUid = await assertNotBanned(request.auth);
+  const dbPre = getFirestore();
+  await verifyDynamicAppCheckIfEnabled(request, dbPre);
 
   const {
     productId,
@@ -2420,9 +2900,9 @@ async function handleInitiatePayment(request: {
   if (cleanAdId) {
     const adDoc = await db.collection("ads").doc(cleanAdId).get();
     const isSuperOrAdmin =
-      request.auth.token?.role === "SUPER_ADMIN" ||
-      request.auth.token?.role === "SUPER ADMIN" ||
-      request.auth.token?.role === "ADMIN" ||
+      request.auth?.token?.role === "SUPER_ADMIN" ||
+      request.auth?.token?.role === "SUPER ADMIN" ||
+      request.auth?.token?.role === "ADMIN" ||
       userData.role === "SUPER_ADMIN" ||
       userData.role === "SUPER ADMIN" ||
       userData.role === "ADMIN";
@@ -2535,27 +3015,90 @@ async function handleInitiatePayment(request: {
   const nowIso = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
 
-  // P12 : Les commandes à 0 FCFA (exonéré, quota gratuit, prolongation Business) ne doivent pas appeler la passerelle
+  // P12 : Les commandes à 0 FCFA (exonéré, quota gratuit, prolongation Business, coupon 100%)
+  // respectent désormais l'idempotence et payment_locks (ANOM-ELE-09).
   if (quote.amount <= 0) {
     const zeroPayRef = db.collection("payments").doc(serverReference);
-    await zeroPayRef.set({
-      reference: serverReference,
-      gateway: activeGateway,
-      userId: callerUid,
-      productId: quote.productId,
-      metadata: quote.metadata,
-      amount: 0,
-      lines: quote.lines,
-      operator: requestedOperator,
-      clientPhoneMasked: maskedClientPhone,
-      status: "INITIATING",
-      attributed: false,
-      configVersion,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      expiresAt,
-    }, {merge: true});
-    await settlePayment(serverReference, {
+    const zeroLockHash = crypto
+      .createHash("sha256")
+      .update(`${callerUid}:${quote.productId}:${String(quote.metadata.adId || "GLOBAL")}`)
+      .digest("hex")
+      .slice(0, 32);
+    const zeroLockRef = db.collection("payment_locks").doc(zeroLockHash);
+    const zeroNowMs = Date.now();
+    const zeroState = await db.runTransaction(async (tx) => {
+      const [existingSnap, lockSnap] = await Promise.all([
+        tx.get(zeroPayRef),
+        tx.get(zeroLockRef),
+      ]);
+      if (existingSnap.exists) {
+        const d = existingSnap.data() || {};
+        if (d.userId !== callerUid) {
+          throw new HttpsError("already-exists", "Référence de paiement déjà utilisée.");
+        }
+        return {
+          alreadyExists: true,
+          status: String(d.status || "INITIATING"),
+          amount: Number(d.amount || 0),
+          lines: d.lines || quote.lines,
+          expiresAt: d.expiresAt || expiresAt,
+        };
+      }
+      if (lockSnap.exists) {
+        const lockData = lockSnap.data() || {};
+        const lockExpMs = Number(lockData.expiresAtMs || 0);
+        const lockedRef = String(lockData.reference || "");
+        if (lockExpMs > zeroNowMs && lockedRef && lockedRef !== serverReference) {
+          const lockedPaySnap = await tx.get(db.collection("payments").doc(lockedRef));
+          const lockedSt = lockedPaySnap.exists ? String(lockedPaySnap.data()?.status || "") : "";
+          if (lockedSt === "INITIATING" || lockedSt === "PENDING") {
+            throw new HttpsError(
+              "already-exists",
+              "Un paiement est déjà en cours pour cette demande. Veuillez patienter ou vérifier votre téléphone."
+            );
+          }
+        }
+      }
+      tx.set(zeroLockRef, {
+        userId: callerUid,
+        reference: serverReference,
+        productId: quote.productId,
+        adId: quote.metadata.adId || null,
+        expiresAtMs: zeroNowMs + 60 * 1000,
+        expireAt: new Date(zeroNowMs + 24 * 3600 * 1000),
+        updatedAt: nowIso,
+      });
+      tx.set(zeroPayRef, {
+        reference: serverReference,
+        gateway: activeGateway,
+        userId: callerUid,
+        productId: quote.productId,
+        metadata: quote.metadata,
+        amount: 0,
+        lines: quote.lines,
+        operator: requestedOperator,
+        clientPhoneMasked: maskedClientPhone,
+        status: "INITIATING",
+        attributed: false,
+        configVersion,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        expiresAt,
+      });
+      return {alreadyExists: false, status: "INITIATING", amount: 0, lines: quote.lines, expiresAt};
+    });
+    if (zeroState.alreadyExists && zeroState.status === "SUCCESS") {
+      return {
+        reference: serverReference,
+        amount: zeroState.amount,
+        expiresAt: zeroState.expiresAt,
+        lines: zeroState.lines,
+        operator: requestedOperator,
+        gateway: activeGateway,
+        status: "SUCCESS",
+      };
+    }
+    const settleZero = await settlePayment(serverReference, {
       status: "SUCCESS",
       gateway: activeGateway,
       providerStatus: "ZeroAmount",
@@ -2564,6 +3107,12 @@ async function handleInitiatePayment(request: {
       singpayResult: "SUCCESS",
       amountReceived: 0,
     });
+    if (settleZero.status !== "SUCCESS") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Votre commande gratuite n'a pas pu être validée (plafond atteint ou solde insuffisant). Veuillez recharger la page."
+      );
+    }
     return {
       reference: serverReference,
       amount: 0,
@@ -2598,14 +3147,25 @@ async function handleInitiatePayment(request: {
       windowStart: inWindow ? windowStart : nowMs,
       count: count + 1,
       updatedAt: nowIso,
+      expireAt: new Date(nowMs + 24 * 3600 * 1000),
     });
   });
 
   const paymentRef = db.collection("payments").doc(serverReference);
+  // ANOM-10 : Verrou atomique par (userId, productId, adId) pour éliminer la fenêtre TOCTOU
+  const lockHash = crypto
+    .createHash("sha256")
+    .update(`${callerUid}:${quote.productId}:${String(quote.metadata.adId || "GLOBAL")}`)
+    .digest("hex")
+    .slice(0, 32);
+  const lockRef = db.collection("payment_locks").doc(lockHash);
 
-  // Vérification d'idempotence et création INITIATING dans une transaction
+  // Vérification d'idempotence, verrou anti-doublon et création INITIATING dans une transaction unique
   const idempotencyCheck = await db.runTransaction(async (tx) => {
-    const snap = await tx.get(paymentRef);
+    const [snap, lockSnap] = await Promise.all([
+      tx.get(paymentRef),
+      tx.get(lockRef),
+    ]);
     if (snap.exists) {
       const d = snap.data() || {};
       if (d.userId === callerUid) {
@@ -2624,6 +3184,32 @@ async function handleInitiatePayment(request: {
         throw new HttpsError("already-exists", "Référence de paiement déjà utilisée.");
       }
     }
+
+    if (lockSnap.exists) {
+      const lockData = lockSnap.data() || {};
+      const lockExpMs = Number(lockData.expiresAtMs || 0);
+      const lockedRef = String(lockData.reference || "");
+      if (lockExpMs > nowMs && lockedRef && lockedRef !== serverReference) {
+        const lockedPaySnap = await tx.get(db.collection("payments").doc(lockedRef));
+        const lockedSt = lockedPaySnap.exists ? String(lockedPaySnap.data()?.status || "") : "";
+        if (lockedSt === "INITIATING" || lockedSt === "PENDING") {
+          throw new HttpsError(
+            "already-exists",
+            "Un paiement est déjà en cours pour cette demande. Veuillez patienter ou vérifier votre téléphone."
+          );
+        }
+      }
+    }
+
+    tx.set(lockRef, {
+      userId: callerUid,
+      reference: serverReference,
+      productId: quote.productId,
+      adId: quote.metadata.adId || null,
+      expiresAtMs: nowMs + 3 * 60 * 1000,
+      expireAt: new Date(nowMs + 24 * 3600 * 1000),
+      updatedAt: nowIso,
+    });
 
     // 3.5 Créer payments/{ref} en INITIATING avant l'appel passerelle
     tx.set(paymentRef, {
@@ -2683,33 +3269,6 @@ async function handleInitiatePayment(request: {
       status: idempotencyCheck.status,
       checkoutUrl: idempotencyCheck.checkoutUrl,
     };
-  }
-
-  // Vérifier s'il existe déjà un paiement INITIATING ou PENDING récent (< 3 min)
-  const recentPayments = await db
-    .collection("payments")
-    .where("userId", "==", callerUid)
-    .where("status", "in", ["INITIATING", "PENDING"])
-    .get();
-
-  const duplicate = recentPayments.docs.find((doc) => {
-    if (doc.id === serverReference) return false;
-    const d = doc.data();
-    const createdTime = new Date(d.createdAt).getTime();
-    if (Date.now() - createdTime > 3 * 60 * 1000) return false;
-    const sameProduct = d.productId === quote.productId;
-    const sameAd =
-      (!quote.metadata.adId && !d.metadata?.adId) ||
-      quote.metadata.adId === d.metadata?.adId;
-    return sameProduct && sameAd;
-  });
-
-  if (duplicate) {
-    await paymentRef.delete().catch(() => {});
-    throw new HttpsError(
-      "already-exists",
-      "Un paiement est déjà en cours pour cette demande. Veuillez patienter ou vérifier votre téléphone."
-    );
   }
 
   // -------------------------------------------------------------------------
@@ -3560,6 +4119,10 @@ export const mypvitWebhook = onRequest(
                   providerResult: verifiedMapped.result,
                   errorReason: verifiedMapped.failureReason || outcome.errorReason,
                 };
+              } else if (verifiedMapped.status === "PENDING") {
+                // ANOM-11 : Décalage temporaire côté myPvit -> conserver en PENDING pour réconciliation
+                res.status(200).json({transactionId: txId, responseCode: echoCode, pendingVerification: true});
+                return;
               } else {
                 verifyDiagnostic = `statut GET=${verifiedMapped.providerStatus}`;
               }
@@ -3679,6 +4242,13 @@ export const testMyPvitSandboxPayment = onCall(
     }
 
     const cfg = await getMyPvitConfig();
+    // ANOM-CRIT-01 : interdire tout test Sandbox lorsque la passerelle est en mode Production (isLive=true)
+    if (cfg.isLive === true) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Test Sandbox bloqué : la passerelle myPvit est actuellement en mode Production (isLive=ON). Désactivez d'abord le mode Production ou utilisez un compte Sandbox dédié."
+      );
+    }
     const opCreds = resolveMyPvitOperatorCredentials(cfg, requestedOperator);
     if (!isMyPvitConfigured(cfg) || !opCreds.operationAccountCode) {
       throw new HttpsError(
@@ -3692,6 +4262,21 @@ export const testMyPvitSandboxPayment = onCall(
     const customerNumber = formatMyPvitCustomerNumber(rawDigits);
 
     const db = getFirestore();
+    await safeWriteActivityLog(db, {
+      action: "MYPVIT_SANDBOX_TEST",
+      category: "PAYMENTS",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: true,
+      summary: `Test Sandbox myPvit lancé (${expectedScenario}, ${requestedOperator}, ${testAmount} FCFA)`,
+      actorId: uid,
+      actorEmail: request.auth?.token?.email ? String(request.auth.token.email) : null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "PAYMENT",
+      targetId: reference,
+      targetLabel: reference,
+      metadata: {scenario: expectedScenario, operator: requestedOperator, amount: testAmount},
+    });
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
     const paymentRef = db.collection("payments").doc(reference);
@@ -3949,8 +4534,8 @@ export const singpayWebhook = onRequest(
         amountReceived: tx.amount !== undefined ? Number(tx.amount) : undefined,
       };
 
-      // 5.3 Avant tout SUCCESS, confirmer par un GET de statut auprès de SingPay
-      if (mapped.status === "SUCCESS") {
+      // 5.3 & ANOM-15 : Avant tout SUCCESS ou FAILED, confirmer par un GET de statut auprès de SingPay
+      if (mapped.status === "SUCCESS" || mapped.status === "FAILED") {
         const txId = tx.id || tx._id || paySnap.data()?.singpayTransactionId;
         let confirmed = false;
         if (cfg.clientId && cfg.clientSecret) {
@@ -3974,9 +4559,17 @@ export const singpayWebhook = onRequest(
               const verifiedMapped = mapSingPayResult(verifyTx);
               if (verifiedMapped.status === "SUCCESS") {
                 confirmed = true;
-                if (verifyTx.amount !== undefined) {
-                  outcome.amountReceived = Number(verifyTx.amount);
-                }
+                outcome = {
+                  status: "SUCCESS",
+                  singpayStatus: verifiedMapped.singpayStatus,
+                  singpayResult: verifiedMapped.result,
+                  amountReceived: verifyTx.amount !== undefined ? Number(verifyTx.amount) : outcome.amountReceived,
+                };
+              } else if (mapped.status === "FAILED" && verifiedMapped.status === "FAILED") {
+                confirmed = true;
+              } else if (verifiedMapped.status === "PENDING") {
+                res.status(200).json({received: true, pendingVerification: true});
+                return;
               }
             }
           } catch (fetchErr) {
@@ -3985,6 +4578,8 @@ export const singpayWebhook = onRequest(
             res.status(500).json({error: "Verification unavailable, retry requested"});
             return;
           }
+        } else if (mapped.status === "FAILED") {
+          confirmed = true;
         }
 
         if (!confirmed) {
@@ -4110,6 +4705,7 @@ export const reconcilePayments = onSchedule(
       .collection("payments")
       .where("status", "==", "INITIATING")
       .where("createdAt", "<=", twoMinAgo)
+      .orderBy("createdAt", "desc")
       .limit(50)
       .get();
 
@@ -4125,6 +4721,7 @@ export const reconcilePayments = onSchedule(
       .collection("payments")
       .where("status", "==", "PENDING")
       .where("createdAt", "<=", sixtySecAgo)
+      .orderBy("createdAt", "desc")
       .limit(50)
       .get();
 
@@ -4164,26 +4761,30 @@ export const reconcilePayments = onSchedule(
       }
     }
 
-    // 3. Traiter également les paiements en NEEDS_REVIEW suite à incident réseau webhook (B7 & P8)
+    // 3. Traiter également les paiements en NEEDS_REVIEW suite à incident réseau webhook (B7, P8, ANOM-14)
+    // Tri desc pour éviter la starvation par d'anciens dossiers bloqués.
     const needsReviewSnap = await db
       .collection("payments")
       .where("status", "==", "NEEDS_REVIEW")
       .where("createdAt", "<=", sixtySecAgo)
-      .limit(30)
+      .orderBy("createdAt", "desc")
+      .limit(60)
       .get();
 
     for (const doc of needsReviewSnap.docs) {
       const data = doc.data() || {};
       const attempts = Number(data.reconcileAttempts || 0);
-      if (attempts >= 12) continue;
+      if (data.reconcileExhausted === true || attempts >= 12) continue;
       try {
         const outcome = await queryProviderForReconcile(doc.id, data, cfg, mypvitCfg);
         if (outcome && outcome.status === "SUCCESS") {
           await settlePayment(doc.id, outcome);
           continue;
         }
+        const nextAttempts = attempts + 1;
         await doc.ref.update({
-          reconcileAttempts: attempts + 1,
+          reconcileAttempts: nextAttempts,
+          ...(nextAttempts >= 12 ? {reconcileExhausted: true} : {}),
           lastReconciledAt: new Date().toISOString(),
         }).catch(() => {});
       } catch (e) {
@@ -4295,6 +4896,7 @@ export const recordSmsSent = onCall(
         windowStart: inWindow ? windowStart : nowMs,
         count: count + 1,
         updatedAt: new Date(nowMs).toISOString(),
+        expireAt: new Date(nowMs + 24 * 3600 * 1000),
       });
 
       const data = snap.data() || {};
@@ -4326,20 +4928,17 @@ async function checkIsAdmin(
   uid: string,
   authData?: {token?: Record<string, unknown>}
 ): Promise<boolean> {
-  const role = authData?.token?.role;
-  if (
-    role === "ADMIN" ||
-    role === "SUPER_ADMIN" ||
-    role === "SUPER ADMIN"
-  ) {
+  try {
+    await assertAnyAdmin({
+      auth: {
+        uid,
+        token: authData?.token || {},
+      },
+    });
     return true;
+  } catch {
+    return false;
   }
-  const db = getFirestore();
-  const userDoc = await db.collection("users").doc(uid).get();
-  if (!userDoc.exists) return false;
-  const data = userDoc.data() || {};
-  const docRole = String(data.role || "").toUpperCase().replace(/[\s_-]+/g, "");
-  return docRole === "ADMIN" || docRole === "SUPERADMIN";
 }
 
 /**
@@ -4675,7 +5274,17 @@ export const onAdCreated = onDocumentCreated(
         : 30;
 
     // B11: Si une référence de paiement est fournie, passer par resolveAdPayment
-    if (adData.paymentReference) {
+    const isPrePaymentDraft = adData.status === "PENDING_PAYMENT" && !adData.paymentReference;
+    if (isPrePaymentDraft) {
+      // PUB-02 : Brouillon créé avant le paiement ; ne pas consommer de quota ni notifier tant que le paiement n'est pas réglé
+      updates.status = "PENDING_PAYMENT";
+      updates.paymentVerified = false;
+      updates.moderationReason = "PAIEMENT_REQUIS";
+      updates.isFeatured = false;
+      updates.featuredAt = null;
+      updates.featuredUntil = null;
+      updates.hasVideo = false;
+    } else if (adData.paymentReference) {
       const resolved = await resolveAdPayment(
         adId,
         userId,
@@ -4696,10 +5305,12 @@ export const onAdCreated = onDocumentCreated(
         updates.durationDays = resolved.durationDays;
         updates.expiresAt = resolved.expiresAt;
         updates.paidAmount = resolved.paidAmount;
+        updates.usedFreeQuota = false;
         updates.paymentMethod = resolved.paymentMethod;
         updates.transactionRef = resolved.transactionRef;
         updates.maxPhotos = resolved.maxPhotos || 3;
         updates.hasVideo = Boolean(resolved.withVideo);
+        updates.paidVideo = Boolean(resolved.withVideo);
 
         // B18: Poser boostRequested, le décompte débutera à l'approbation
         if (resolved.boostRequested) {
@@ -4766,6 +5377,7 @@ export const onAdCreated = onDocumentCreated(
         // Inclus dans le quota d'abonnement actif (sans extras payants)
         updates.paymentVerified = true;
         updates.paidAmount = 0;
+        updates.usedFreeQuota = true;
         updates.durationDays = durationDays;
         updates.expiresAt = new Date(now + durationDays * 86400000).toISOString();
 
@@ -4829,7 +5441,7 @@ export const onAdCreated = onDocumentCreated(
         targetType: "AD",
         targetId: adId,
       });
-    } else if ((updates.status || adData.status) === "PENDING_PAYMENT") {
+    } else if ((updates.status || adData.status) === "PENDING_PAYMENT" && !isPrePaymentDraft) {
       await safeWriteUserNotification(db, {
         userId,
         notifId: `ad_payreq_${adId}`,
@@ -4916,20 +5528,28 @@ export const approveAd = onCall(
 
       const ad = adSnap.data() || {};
 
-      // B14: Garde de statut strict - seul PENDING_REVIEW est approuvable
-      if (ad.status !== "PENDING_REVIEW") {
-        throw new HttpsError(
-          "failed-precondition",
-          `Impossible d'approuver une annonce au statut ${ad.status}. Seul PENDING_REVIEW est autorisé.`
-        );
-      }
-
-      // B14: Exiger paymentVerified === true
-      if (ad.paymentVerified !== true) {
-        throw new HttpsError(
-          "failed-precondition",
-          "Impossible d'approuver une annonce dont le paiement n'est pas vérifié."
-        );
+      // B14 & ANOM-ELE-01: Autoriser la validation d'une pendingExtension sur annonce ACTIVE ou PENDING_REVIEW
+      const isPendingExtensionApproval = Boolean(ad.pendingExtension);
+      if (isPendingExtensionApproval) {
+        if (ad.status !== "PENDING_REVIEW" && ad.status !== "ACTIVE") {
+          throw new HttpsError(
+            "failed-precondition",
+            `Impossible de valider la prolongation d'une annonce au statut ${ad.status}.`
+          );
+        }
+      } else {
+        if (ad.status !== "PENDING_REVIEW") {
+          throw new HttpsError(
+            "failed-precondition",
+            `Impossible d'approuver une annonce au statut ${ad.status}. Seul PENDING_REVIEW est autorisé.`
+          );
+        }
+        if (ad.paymentVerified !== true) {
+          throw new HttpsError(
+            "failed-precondition",
+            "Impossible d'approuver une annonce dont le paiement n'est pas vérifié."
+          );
+        }
       }
 
       const now = Date.now();
@@ -5098,8 +5718,6 @@ export const approveAd = onCall(
 
       return {success: true, adId};
     });
-
-    return {success: true, adId};
   }
 );
 
@@ -5110,12 +5728,7 @@ export const approveAd = onCall(
 export const boostAd = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth) {
-      throw new HttpsError(
-        "unauthenticated",
-        "Authentification requise pour booster une annonce."
-      );
-    }
+    const uid = await assertNotBanned(request.auth);
     const {adId} = request.data || {};
     if (!adId) {
       throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
@@ -5123,7 +5736,7 @@ export const boostAd = onCall(
 
     const db = getFirestore();
     const adRef = db.collection("ads").doc(String(adId));
-    const userRef = db.collection("users").doc(request.auth.uid);
+    const userRef = db.collection("users").doc(uid);
 
     return await db.runTransaction(async (transaction) => {
       const adSnap = await transaction.get(adRef);
@@ -5289,16 +5902,14 @@ export const syncOwnerTierOnUserChange = onDocumentUpdated(
 export const extendAdVip = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth || !request.auth.uid) {
-      throw new HttpsError("unauthenticated", "Authentification requise.");
-    }
+    const uid = await assertNotBanned(request.auth);
     const {adId, days} = (request.data || {}) as { adId?: unknown; days?: unknown };
     if (!adId || typeof adId !== "string") {
       throw new HttpsError("invalid-argument", "Identifiant d'annonce requis.");
     }
 
     const db = getFirestore();
-    const userDoc = await db.collection("users").doc(request.auth.uid).get();
+    const userDoc = await db.collection("users").doc(uid).get();
     const userData = userDoc.exists ? userDoc.data() || {} : {};
     const isVipExempt = Boolean(
       userData.isExempt ||
@@ -5328,7 +5939,7 @@ export const extendAdVip = onCall(
       throw new HttpsError("not-found", "Annonce introuvable.");
     }
     const ad = adSnap.data() || {};
-    if (ad.userId !== request.auth.uid) {
+    if (ad.userId !== uid) {
       throw new HttpsError("permission-denied", "Accès non autorisé.");
     }
 
@@ -5382,9 +5993,7 @@ export const extendAdVip = onCall(
 export const requestExtension = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth || !request.auth.uid) {
-      throw new HttpsError("unauthenticated", "Authentification requise.");
-    }
+    const uid = await assertNotBanned(request.auth);
     const {
       adId,
       days,
@@ -5399,7 +6008,7 @@ export const requestExtension = onCall(
     }
 
     const db = getFirestore();
-    const userDoc = await db.collection("users").doc(request.auth.uid).get();
+    const userDoc = await db.collection("users").doc(uid).get();
     const userData = userDoc.exists ? userDoc.data() || {} : {};
 
     const isVipExempt = Boolean(
@@ -5421,7 +6030,7 @@ export const requestExtension = onCall(
       throw new HttpsError("not-found", "Annonce introuvable.");
     }
     const ad = adSnap.data() || {};
-    if (ad.userId !== request.auth.uid) {
+    if (ad.userId !== uid) {
       throw new HttpsError("permission-denied", "Accès non autorisé.");
     }
     const adStatus = String(ad.status || "").toUpperCase();
@@ -5556,11 +6165,9 @@ export const requestExtension = onCall(
 export const activateExemptSubscription = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth) {
-      throw new HttpsError("unauthenticated", "Authentification requise.");
-    }
+    const uid = await assertNotBanned(request.auth);
     const db = getFirestore();
-    const userRef = db.collection("users").doc(request.auth.uid);
+    const userRef = db.collection("users").doc(uid);
     const userSnap = await userRef.get();
     const userData = userSnap.exists ? userSnap.data() || {} : {};
 
@@ -5597,7 +6204,7 @@ export const activateExemptSubscription = onCall(
       // Mettre à jour les annonces actives de l'utilisateur par lots <= 450 (B26)
       const adsSnap = await db
         .collection("ads")
-        .where("userId", "==", request.auth.uid)
+        .where("userId", "==", uid)
         .where("status", "in", ["ACTIVE", "PENDING_REVIEW"])
         .get();
       const CHUNK_SIZE = 450;
@@ -5622,8 +6229,10 @@ export const activateExemptSubscription = onCall(
         throw new HttpsError("invalid-argument", "Nombre de packs de boost invalide (doit être supérieur à 0).");
       }
       const count = Math.min(Math.min(requestedCount, 10), Math.max(0, 20 - current));
+      const nextBoosts = Math.min(20, current + count);
       await userRef.update({
-        freeBoostsRemaining: Math.min(20, current + count),
+        freeBoostsRemaining: nextBoosts,
+        freeBoosts: nextBoosts,
         activeBoosterPack: "BOOST_EXEMPT",
         updatedAt: now.toISOString(),
       });
@@ -5690,9 +6299,12 @@ export const onUserCreated = onDocumentCreated("users/{uid}", async (event) => {
   try {
     const authUser = await getAuth().getUser(uid);
     const updates: Record<string, unknown> = {};
-    if (authUser.phoneNumber && data.phoneNumber !== authUser.phoneNumber) {
-      updates.phoneNumber = authUser.phoneNumber;
-      if (!data.contactPhone) {
+    // SEC-01 : Aligner systématiquement phoneNumber ET contactPhone sur la source autoritative Firebase Auth
+    if (authUser.phoneNumber) {
+      if (data.phoneNumber !== authUser.phoneNumber) {
+        updates.phoneNumber = authUser.phoneNumber;
+      }
+      if (data.contactPhone !== authUser.phoneNumber) {
         updates.contactPhone = authUser.phoneNumber;
       }
     }
@@ -5829,17 +6441,30 @@ export const onUserUpdated = onDocumentUpdated("users/{uid}", async (event) => {
  * (updatePassword depuis le tableau de bord ou mot de passe oublié).
  */
 export const logUserPasswordChanged = onCall({cors: ALLOWED_CORS_ORIGINS}, async (request) => {
-  if (!request.auth || !request.auth.uid) {
-    throw new HttpsError("unauthenticated", "Authentification requise.");
-  }
-  const authTime = Number(request.auth.token?.auth_time || 0);
+  const uid = await assertNotBanned(request.auth);
+  const authTime = Number(request.auth!.token?.auth_time || 0);
   const nowSec = Math.floor(Date.now() / 1000);
   if (!authTime || nowSec - authTime > 600) {
     throw new HttpsError("failed-precondition", "Session de ré-authentification expirée.");
   }
+  const returnCustomToken = request.data?.returnCustomToken === true;
   const db = getFirestore();
-  const uid = request.auth.uid;
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Anti-spam sur le journal PASSWORD_CHANGED et revokeRefreshTokens (1 appel max / 15 s)
+  const rateRef = db.collection("sms_rate_limits").doc(`pwdlog_${uid}`);
+  const allowed = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(rateRef);
+    const lastAt = Number(snap.data()?.lastAt || 0);
+    if (nowMs - lastAt < 15_000) return false;
+    tx.set(rateRef, {lastAt: nowMs, expireAt: new Date(nowMs + 3600_000)}, {merge: true});
+    return true;
+  });
+  if (!allowed) {
+    throw new HttpsError("resource-exhausted", "Veuillez patienter avant de renouveler cette opération.");
+  }
+
   await db.collection("users").doc(uid).set(
     {
       lastPasswordChangeDate: nowIso,
@@ -5847,7 +6472,29 @@ export const logUserPasswordChanged = onCall({cors: ALLOWED_CORS_ORIGINS}, async
     },
     {merge: true}
   );
-  return {success: true};
+  // Révoque toutes les anciennes sessions (refresh tokens) sur tous les appareils
+  const authAdmin = getAuth();
+  try {
+    await authAdmin.revokeRefreshTokens(uid);
+  } catch (revErr) {
+    console.warn("[logUserPasswordChanged] Erreur lors de revokeRefreshTokens:", revErr);
+    throw new HttpsError("internal", "Mot de passe modifié mais révocation des autres sessions incomplète.");
+  }
+
+  // REL-05 : Émettre optionnellement un customToken frais préservant les claims existantes
+  // pour éviter toute race condition lors d'un relogin silencieux après révocation.
+  let customToken: string | undefined;
+  if (returnCustomToken) {
+    try {
+      const userRecord = await authAdmin.getUser(uid);
+      if (!userRecord.disabled && userRecord.customClaims?.isBanned !== true) {
+        customToken = await authAdmin.createCustomToken(uid, userRecord.customClaims || undefined);
+      }
+    } catch (tokErr) {
+      console.warn("[logUserPasswordChanged] Émission customToken frais impossible:", tokErr);
+    }
+  }
+  return {success: true, sessionsRevoked: true, ...(customToken ? {customToken} : {})};
 });
 
 /**
@@ -5979,9 +6626,7 @@ export const saveSecurityAdminConfig = onCall({cors: ALLOWED_CORS_ORIGINS}, asyn
  * (régularisation ou reprise après coupure post-paiement).
  */
 export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (request) => {
-  if (!request.auth || !request.auth.uid) {
-    throw new HttpsError("unauthenticated", "Authentification requise.");
-  }
+  const uid = await assertNotBanned(request.auth);
   const {adId, paymentReference} = (request.data || {}) as {
     adId?: unknown;
     paymentReference?: unknown;
@@ -6006,14 +6651,14 @@ export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
     throw new HttpsError("not-found", "Annonce introuvable.");
   }
   const adData = adSnap.data() || {};
-  if (adData.userId !== request.auth.uid) {
+  if (adData.userId !== uid) {
     throw new HttpsError("permission-denied", "Vous n'êtes pas le propriétaire de cette annonce.");
   }
   if (adData.status !== "PENDING_PAYMENT") {
     throw new HttpsError("failed-precondition", "Seule une annonce en attente de paiement peut être régularisée.");
   }
 
-  const resolved = await resolveAdPayment(adId, request.auth.uid, paymentReference);
+  const resolved = await resolveAdPayment(adId, uid, paymentReference);
   if (!resolved.verified) {
     throw new HttpsError("failed-precondition", resolved.failureReason || "Paiement non vérifié.");
   }
@@ -6043,6 +6688,8 @@ export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
       transactionRef: resolved.transactionRef,
       maxPhotos: resolved.maxPhotos || 3,
       hasVideo: Boolean(resolved.withVideo),
+      paidVideo: Boolean(resolved.withVideo),
+      usedFreeQuota: false,
       moderationReason: FieldValue.delete(),
       updatedAt: nowIso,
     };
@@ -6059,6 +6706,27 @@ export const attachAdPayment = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
       updates.hasVideo = false;
     }
     tx.update(adRef, updates);
+
+    if (!freshData.isTest) {
+      const adAdmNotifRef = db.collection("admin_notifications").doc(`ad_pend_${adId}`);
+      tx.set(adAdmNotifRef, {
+        id: `ad_pend_${adId}`,
+        audience: "ADMIN",
+        type: "AD_PENDING_REVIEW",
+        severity: "INFO",
+        title: `Annonce à modérer : ${String(freshData.title || "Sans titre").slice(0, 60)}`,
+        message: `Catégorie : ${String(freshData.mainCategory || "Autre")}.`,
+        targetType: "AD",
+        targetId: adId,
+        isRead: false,
+        readBy: null,
+        readAt: null,
+        dispatchedAt: nowIso,
+        createdAt: FieldValue.serverTimestamp(),
+        timestamp: Date.now(),
+        expireAt: new Date(Date.now() + 90 * 86400000),
+      });
+    }
   });
   return {success: true, adId, status: "PENDING_REVIEW"};
 });
@@ -6078,12 +6746,27 @@ export {
   rejectExtension,
   logKycView,
   banUser,
+  unbanUser,
+  requestAdChanges,
+  hideAd,
+  restoreAd,
+  assignReport,
+  escalateReport,
+  reopenReport,
   deleteUserAccount,
+  deleteMyAccount,
   getSignedDocumentUrl,
   getBucketStorageMetrics,
   approveEmployerVerification,
   rejectEmployerVerification,
 } from "./moderation";
+export {
+  refundPayment,
+  resolveNeedsReviewPayment,
+  getAdminBiMetrics,
+  resetScalabilityCounters,
+  archiveOldActivityLogs,
+} from "./adminOps";
 export {
   ensureWelcomePromotion,
   savePromotion,
@@ -6091,6 +6774,7 @@ export {
   deletePromotion,
 } from "./promotions";
 export { registerView } from "./registerView";
+export { registerImpressions } from "./registerImpressions";
 export { isExplicitTestAd } from "./testAds";
 export { syncAdViewCounters } from "./syncViewCounters";
 export { reportAd } from "./reports";
@@ -6100,13 +6784,10 @@ export { resubmitAd } from "./resubmitAd";
  * Journalise une connexion utilisateur ou administrateur dans activity_logs.
  */
 export const logAuthActivity = onCall({cors: ALLOWED_CORS_ORIGINS}, async (request) => {
-  if (!request.auth || !request.auth.uid) {
-    throw new HttpsError("unauthenticated", "Authentification requise.");
-  }
+  const uid = await assertNotBanned(request.auth);
   const {eventType} = (request.data || {}) as {eventType?: unknown};
   const wantsAdminLogin = eventType === "ADMIN_LOGIN";
   const db = getFirestore();
-  const uid = request.auth.uid;
 
   if (wantsAdminLogin) {
     const isAdmin = await checkIsAdmin(uid, request.auth);
@@ -6140,8 +6821,8 @@ export const logAuthActivity = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reque
       ? "Connexion au panneau d'administration"
       : "Connexion utilisateur sur le site",
     actorId: uid,
-    actorEmail: (request.auth.token as any)?.email || null,
-    actorRole: String((request.auth.token as any)?.role || "USER"),
+    actorEmail: (request.auth!.token as any)?.email || null,
+    actorRole: String((request.auth!.token as any)?.role || "USER"),
     targetType: "USER",
     targetId: uid,
   });
@@ -6170,7 +6851,20 @@ export const logAdminAction = onCall({cors: ALLOWED_CORS_ORIGINS}, async (reques
     sensitive?: unknown;
   };
 
-  const cleanAction = String(action || "ADMIN_ACTION").trim().slice(0, 64);
+  const ALLOWED_LOG_ADMIN_ACTIONS = new Set([
+    "PUBLIC_CONFIG_UPDATED",
+    "SCALABILITY_SMS_RESET",
+    "SCALABILITY_DOWNLOADS_RESET",
+    "STORAGE_METRICS_REFRESHED",
+    "EXPORT_ACTIVITY_LOGS",
+  ]);
+  const cleanAction = String(action || "").trim().toUpperCase().slice(0, 64);
+  if (!ALLOWED_LOG_ADMIN_ACTIONS.has(cleanAction)) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Action non autorisée dans le journal d'audit client."
+    );
+  }
   const cleanSummary = String(summary || cleanAction).trim().slice(0, 300);
   const db = getFirestore();
 
@@ -6240,13 +6934,11 @@ export {
 export const scheduleDowngradeSubscription = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    if (!request.auth?.uid) {
-      throw new HttpsError("unauthenticated", "Authentification requise.");
-    }
+    const uid = await assertNotBanned(request.auth);
     const targetTier = request.data?.targetTier;
     const allowed = new Set(["STANDARD", "PRO", "ELITE"]);
     const db = getFirestore();
-    const userRef = db.collection("users").doc(request.auth.uid);
+    const userRef = db.collection("users").doc(uid);
 
     if (!targetTier || targetTier === "CANCEL") {
       await userRef.set({scheduledDowngradeTier: FieldValue.delete(), updatedAt: new Date().toISOString()}, {merge: true});
@@ -6267,10 +6959,7 @@ export const scheduleDowngradeSubscription = onCall(
 export const reactivateSuspendedAdFree = onCall(
   {cors: ALLOWED_CORS_ORIGINS},
   async (request) => {
-    const uid = request.auth?.uid;
-    if (!uid) {
-      throw new HttpsError("unauthenticated", "Authentification requise.");
-    }
+    const uid = await assertNotBanned(request.auth);
     const rawAdId = request.data?.adId;
     const adId = typeof rawAdId === "string" ? rawAdId.trim() : "";
     if (!adId) {
@@ -6407,6 +7096,52 @@ export const reactivateSuspendedAdFree = onCall(
         effectiveTier,
         remainingSlots: Math.max(0, quota - activeCount - 1),
       };
+    });
+  }
+);
+
+// Types déjà poussés directement par companies.ts / ALERT_DIGEST (éviter tout doublon push)
+const DIRECT_PUSH_TYPES = new Set([
+  "ALERT_DIGEST",
+  "COMPANY_INVITE",
+  "JOB_APPLICATION_RECEIVED",
+  "APPLICATION_STATUS_UPDATED",
+  "EMPLOYER_PROOF_EXPIRING",
+  "EMPLOYER_PROOF_GRACE",
+  "EMPLOYER_BADGE_PAUSED",
+]);
+
+/**
+ * ANOM-03 & Q1 (C) : Déclenche l'envoi Web Push FCM pour toutes les notifications in-app
+ * (paiements, annonces, abonnements, boosters, compte/KYC) selon les préférences granulaires
+ * de l'utilisateur (`notificationPreferences.categories`).
+ */
+export const onUserNotificationCreated = onDocumentCreated(
+  "user_notifications/{notifDocId}",
+  async (event) => {
+    const snap = event.data;
+    if (!snap) return;
+    const data = snap.data() || {};
+    const userId = typeof data.userId === "string" ? data.userId : "";
+    const type = typeof data.type === "string" ? data.type : "";
+    if (!userId || !type || DIRECT_PUSH_TYPES.has(type)) return;
+
+    const db = getFirestore();
+    await sendFcmPushToUser(db, userId, {
+      title: String(data.title || "BIZBOOSTER Gabon"),
+      body: String(data.message || "Vous avez une nouvelle notification."),
+      tag: String(data.notifId || event.params.notifDocId),
+      category: resolvePushCategory(type),
+      data: {
+        notifId: String(data.id || event.params.notifDocId),
+        type,
+        targetType: String(data.targetType || ""),
+        targetId: String(data.targetId || ""),
+        adId: String(data.adId || ""),
+        companyId: String(data.companyId || ""),
+        subscriptionId: String(data.subscriptionId || ""),
+        applicationId: String(data.applicationId || ""),
+      },
     });
   }
 );

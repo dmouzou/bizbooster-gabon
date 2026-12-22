@@ -3,7 +3,7 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {defineSecret} from "firebase-functions/params";
 import {getFirestore, FieldValue} from "firebase-admin/firestore";
 import {getAuth} from "firebase-admin/auth";
-import {assertSuperAdmin, AIRTEL_PREFIXES, MOOV_PREFIXES} from "./adminAuth";
+import {assertSuperAdmin, normalizeBlocklistPhoneDigits, AIRTEL_PREFIXES, MOOV_PREFIXES} from "./adminAuth";
 import {safeWriteActivityLog} from "./activityJournal";
 import {
   ALLOWED_CORS_ORIGINS,
@@ -55,7 +55,7 @@ export interface InfobipConfigData {
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const RESEND_COOLDOWN_MS = 30 * 1000; // 30 secondes
-const RATE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const RATE_WINDOW_MS = 5 * 60 * 60 * 1000; // 5 heures
 const MAX_SENDS_PER_WINDOW = 5;
 const MAX_SENDS_PER_DAY = 10;
 const MAX_VERIFY_ATTEMPTS = 5;
@@ -64,10 +64,160 @@ const INFOBIP_REQUEST_TIMEOUT_MS = 12000;
 
 let cachedInfobipConfig: InfobipConfigData | null = null;
 let cachedInfobipExpiry = 0;
+let cachedTemplatePinLength: { key: string; pinLength: number; expiresAt: number } | null = null;
+
+const TEMPLATE_PIN_LENGTH_TTL_MS = 60 * 1000; // 60 secondes (changements 4 <-> 6 chiffres pris en compte rapidement)
+const TEMPLATE_FETCH_TIMEOUT_MS = 3000;
+const MAX_GLOBAL_SMS_PER_WINDOW = 2000;
+const NEUTRAL_ACCOUNT_BLOCKED_MSG =
+  "Impossible de traiter cette demande pour ce numéro. Veuillez contacter le support.";
+
+export function normalizePinLength(raw: unknown, fallback = 6): number {
+  const num = Number(raw);
+  if (Number.isInteger(num) && num >= 4 && num <= 8) {
+    return num;
+  }
+  return fallback;
+}
 
 export function invalidateInfobipConfigCache(): void {
   cachedInfobipConfig = null;
   cachedInfobipExpiry = 0;
+  cachedTemplatePinLength = null;
+}
+
+/**
+ * Met à jour la longueur du PIN (`pinLength`) directement sur le modèle Infobip 2FA
+ * (`PUT /2fa/2/applications/{appId}/messages/{messageId}`) en préservant le texte et le sender.
+ */
+async function updateInfobipTemplatePinLength(
+  cfg: InfobipConfigData,
+  targetPinLength: number
+): Promise<{ updated: boolean; reason?: string }> {
+  if (!cfg.baseUrl || !cfg.apiKey || !cfg.applicationId || !cfg.messageId) {
+    return { updated: false, reason: "Identifiants Infobip 2FA incomplets." };
+  }
+  const url =
+    `${cfg.baseUrl}/2fa/2/applications/${encodeURIComponent(cfg.applicationId)}` +
+    `/messages/${encodeURIComponent(cfg.messageId)}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), INFOBIP_REQUEST_TIMEOUT_MS);
+  try {
+    let existing: Record<string, unknown> = {};
+    const getResp = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Authorization": `App ${cfg.apiKey}`,
+        "Accept": "application/json",
+      },
+      signal: controller.signal,
+    });
+    if (getResp.ok) {
+      existing = (await getResp.json()) as Record<string, unknown>;
+    }
+
+    if (Number(existing.pinLength) === targetPinLength) {
+      return { updated: true };
+    }
+
+    const body: Record<string, unknown> = {
+      pinType: typeof existing.pinType === "string" && existing.pinType ? existing.pinType : "NUMERIC",
+      pinLength: targetPinLength,
+      messageText:
+        typeof existing.messageText === "string" && existing.messageText.includes("{{pin}}")
+          ? existing.messageText
+          : "Votre code de verification BIZBOOSTER est {{pin}}. Valable 10 minutes.",
+    };
+    const resolvedSender =
+      (typeof existing.senderId === "string" && existing.senderId.trim()) ||
+      (cfg.senderId || "").trim();
+    if (resolvedSender) {
+      body.senderId = resolvedSender;
+    }
+
+    const putResp = await fetch(url, {
+      method: "PUT",
+      headers: {
+        "Authorization": `App ${cfg.apiKey}`,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    if (!putResp.ok) {
+      console.warn("updateInfobipTemplatePinLength HTTP error:", { status: putResp.status });
+      return { updated: false, reason: `HTTP ${putResp.status}` };
+    }
+    return { updated: true };
+  } catch (err) {
+    console.warn("updateInfobipTemplatePinLength error:", (err as Error)?.name || "error");
+    return { updated: false, reason: "Erreur réseau vers Infobip." };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Interroge le modèle Infobip 2FA (`GET /2fa/2/applications/{appId}/messages/{msgId}`)
+ * pour récupérer la vraie longueur de code PIN générée par Infobip et éviter tout
+ * décalage entre Firestore `private_config/infobip.pinLength` et le SMS réellement envoyé.
+ * En cas d'échec (timeout, droit API manquant), retombe silencieusement sur `cfg.pinLength`.
+ */
+export async function resolveInfobipTemplatePinLength(
+  cfg: InfobipConfigData
+): Promise<number> {
+  const fallback = normalizePinLength(cfg.pinLength, 6);
+  if (!cfg.baseUrl || !cfg.apiKey || !cfg.applicationId || !cfg.messageId) {
+    return fallback;
+  }
+
+  const cacheKey = `${cfg.baseUrl}|${cfg.applicationId}|${cfg.messageId}`;
+  const now = Date.now();
+  if (cachedTemplatePinLength && cachedTemplatePinLength.key === cacheKey && now < cachedTemplatePinLength.expiresAt) {
+    return cachedTemplatePinLength.pinLength;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TEMPLATE_FETCH_TIMEOUT_MS);
+  try {
+    const url =
+      `${cfg.baseUrl}/2fa/2/applications/${encodeURIComponent(cfg.applicationId)}` +
+      `/messages/${encodeURIComponent(cfg.messageId)}`;
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "Authorization": `App ${cfg.apiKey}`,
+        "Accept": "application/json",
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return fallback;
+    }
+    const data = (await response.json()) as { pinLength?: unknown };
+    const remoteNum = Number(data?.pinLength);
+    if (Number.isInteger(remoteNum) && remoteNum >= 4 && remoteNum <= 8) {
+      if (remoteNum !== fallback) {
+        console.warn("Infobip pinLength mismatch detected; using remote template length:", {
+          configuredPinLength: fallback,
+          remotePinLength: remoteNum,
+        });
+      }
+      cachedTemplatePinLength = {
+        key: cacheKey,
+        pinLength: remoteNum,
+        expiresAt: now + TEMPLATE_PIN_LENGTH_TTL_MS,
+      };
+      return remoteNum;
+    }
+    return fallback;
+  } catch (err) {
+    console.warn("resolveInfobipTemplatePinLength fallback:", (err as Error)?.name || "error");
+    return fallback;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /**
@@ -151,8 +301,7 @@ export async function getInfobipConfig(): Promise<InfobipConfigData> {
   const messageId = ((firestoreDoc?.messageId as string) || secMsgId).trim();
   const senderId = ((firestoreDoc?.senderId as string) || process.env.INFOBIP_SENDER_ID || "").trim();
   const ncNeeded = firestoreDoc?.ncNeeded !== undefined ? Boolean(firestoreDoc.ncNeeded) : false;
-  const pinLengthRaw = Number(firestoreDoc?.pinLength || process.env.INFOBIP_PIN_LENGTH || 6);
-  const pinLength = pinLengthRaw === 4 ? 4 : 6;
+  const pinLength = normalizePinLength(firestoreDoc?.pinLength ?? process.env.INFOBIP_PIN_LENGTH, 6);
   const isLive = firestoreDoc?.isLive !== undefined ? Boolean(firestoreDoc.isLive) : true;
   const updatedAt = (firestoreDoc?.updatedAt as string) || undefined;
   const updatedBy = (firestoreDoc?.updatedBy as string) || undefined;
@@ -496,19 +645,46 @@ export async function callInfobipApi<T = Record<string, unknown>>(
 }
 
 /**
+ * Vérifie si un numéro est présent dans `blocklist` au format canonique E.164 (ex: phone_24174432188)
+ * ou au format historique sans indicatif (ex: phone_74432188).
+ */
+async function isPhoneBlocklisted(
+  db: FirebaseFirestore.Firestore,
+  e164: string,
+  rawDigits: string
+): Promise<boolean> {
+  const canonicalDigits = normalizeBlocklistPhoneDigits(e164);
+  const e164Digits = (e164 || "").replace(/\D/g, "");
+  const cleanRaw = (rawDigits || "").replace(/\D/g, "");
+  const refs = new Set<string>();
+  if (canonicalDigits) refs.add(`phone_${canonicalDigits}`);
+  if (e164Digits) refs.add(`phone_${e164Digits}`);
+  if (cleanRaw) refs.add(`phone_${cleanRaw}`);
+  if (canonicalDigits.startsWith("241") && canonicalDigits.length === 11) {
+    refs.add(`phone_2410${canonicalDigits.slice(3)}`);
+  }
+  if (refs.size === 0) return false;
+  const snaps = await Promise.all(
+    Array.from(refs).map((docId) => db.collection("blocklist").doc(docId).get())
+  );
+  return snaps.some((s) => s.exists);
+}
+
+/**
  * Applique le contrôle de blocage administratif et la limitation de débit en base de données.
+ * Retourne le timestamp `reservedAt` afin de permettre un remboursement transactionnel sûr en cas d'échec fournisseur.
  */
 async function enforceRateLimitAndBlocklist(
   db: FirebaseFirestore.Firestore,
   country: SupportedCountry,
-  rawDigits: string
-): Promise<void> {
+  rawDigits: string,
+  e164: string
+): Promise<number> {
   const cleanDigits = rawDigits.replace(/\D/g, "");
-  const blockSnap = await db.collection("blocklist").doc(`phone_${cleanDigits}`).get();
-  if (blockSnap.exists) {
+  if (await isPhoneBlocklisted(db, e164, cleanDigits)) {
     throw new HttpsError(
       "permission-denied",
-      "Ce numéro de téléphone fait l'objet d'un blocage administratif."
+      NEUTRAL_ACCOUNT_BLOCKED_MSG
     );
   }
 
@@ -531,26 +707,23 @@ async function enforceRateLimitAndBlocklist(
     }
 
     if (now - lastSentAt < RESEND_COOLDOWN_MS) {
-      const waitSec = Math.ceil((RESEND_COOLDOWN_MS - (now - lastSentAt)) / 1000);
       throw new HttpsError(
         "resource-exhausted",
-        `Veuillez patienter ${waitSec} secondes avant de demander un nouveau code.`
+        "Veuillez réessayer plus tard."
       );
     }
 
     if (attemptsCount >= MAX_SENDS_PER_WINDOW) {
-      const remainingSec = Math.ceil((RATE_WINDOW_MS - (now - windowStart)) / 1000);
-      const remainingMin = Math.max(1, Math.ceil(remainingSec / 60));
       throw new HttpsError(
         "resource-exhausted",
-        `Trop de demandes de vérification pour ce numéro. Réessayez dans ${remainingMin} minute(s).`
+        "Veuillez réessayer plus tard."
       );
     }
 
     if (dailyCount >= MAX_SENDS_PER_DAY) {
       throw new HttpsError(
         "resource-exhausted",
-        "Plafond quotidien d'envoi de SMS atteint pour ce numéro. Réessayez demain."
+        "Veuillez réessayer plus tard."
       );
     }
 
@@ -569,6 +742,42 @@ async function enforceRateLimitAndBlocklist(
       {merge: true}
     );
   });
+
+  return now;
+}
+
+/**
+ * Rembourse transactionnellement un créneau OTP en cas d'échec fournisseur / MESSAGE_NOT_SENT.
+ * Ne passe jamais les compteurs sous zéro et ne réinitialise `lastSentAt` que s'il correspond au créneau remboursé.
+ */
+export async function refundOtpRateLimit(
+  db: FirebaseFirestore.Firestore,
+  country: SupportedCountry,
+  rawDigits: string,
+  reservedAtMs: number
+): Promise<void> {
+  const cleanDigits = rawDigits.replace(/\D/g, "");
+  if (!cleanDigits) return;
+  const rateLimitRef = db.collection("otp_rate_limits").doc(`${country}_${cleanDigits}`);
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(rateLimitRef);
+      if (!snap.exists) return;
+      const data = snap.data() || {};
+      const nextAttempts = Math.max(0, Number(data.attemptsCount || 0) - 1);
+      const nextDaily = Math.max(0, Number(data.dailyCount || 0) - 1);
+      const updatePayload: Record<string, unknown> = {
+        attemptsCount: nextAttempts,
+        dailyCount: nextDaily,
+      };
+      if (Number(data.lastSentAt || 0) === reservedAtMs) {
+        updatePayload.lastSentAt = 0;
+      }
+      tx.update(rateLimitRef, updatePayload);
+    });
+  } catch (err) {
+    console.warn("refundOtpRateLimit non bloquant:", err);
+  }
 }
 
 async function incrementScalabilitySmsCounter(db: FirebaseFirestore.Firestore): Promise<void> {
@@ -644,6 +853,7 @@ export const getInfobipAdminConfig = onCall(
   async (request) => {
     await assertSuperAdmin(request);
     const cfg = await getInfobipConfig();
+    const effectivePinLength = await resolveInfobipTemplatePinLength(cfg);
 
     const maskedApiKey = cfg.apiKey
       ? cfg.apiKey.length > 8
@@ -659,7 +869,7 @@ export const getInfobipAdminConfig = onCall(
       messageId: cfg.messageId,
       senderId: cfg.senderId || "",
       ncNeeded: cfg.ncNeeded,
-      pinLength: cfg.pinLength,
+      pinLength: effectivePinLength,
       isLive: cfg.isLive,
       updatedAt: cfg.updatedAt || null,
       updatedBy: cfg.updatedBy || null,
@@ -678,7 +888,7 @@ export const saveInfobipAdminConfig = onCall(
 
     const authTime = Number(request.auth?.token?.auth_time || 0);
     const nowSec = Math.floor(Date.now() / 1000);
-    if (authTime > 0 && nowSec - authTime > 600) {
+    if (!authTime || nowSec - authTime > 600) {
       throw new HttpsError("failed-precondition", "reauth-required");
     }
 
@@ -699,7 +909,7 @@ export const saveInfobipAdminConfig = onCall(
     const updates: Record<string, unknown> = {
       isLive: data.isLive !== undefined ? Boolean(data.isLive) : currentCfg.isLive,
       ncNeeded: data.ncNeeded !== undefined ? Boolean(data.ncNeeded) : currentCfg.ncNeeded,
-      pinLength: data.pinLength === 4 ? 4 : data.pinLength === 6 ? 6 : currentCfg.pinLength,
+      pinLength: data.pinLength !== undefined ? normalizePinLength(data.pinLength, currentCfg.pinLength) : currentCfg.pinLength,
       updatedAt: new Date().toISOString(),
       updatedBy: uid,
       version: (currentCfg.version || 1) + 1,
@@ -742,6 +952,25 @@ export const saveInfobipAdminConfig = onCall(
     await db.collection("private_config").doc("infobip").set(updates, {merge: true});
     invalidateInfobipConfigCache();
 
+    let remotePinSyncMessage = "";
+    if (data.pinLength !== undefined) {
+      const targetPinLen = normalizePinLength(data.pinLength, currentCfg.pinLength);
+      const effectiveCfg: InfobipConfigData = {
+        ...currentCfg,
+        baseUrl: (updates.baseUrl as string) || currentCfg.baseUrl,
+        apiKey: (updates.apiKey as string) || currentCfg.apiKey,
+        applicationId: (updates.applicationId as string) || currentCfg.applicationId,
+        messageId: (updates.messageId as string) || currentCfg.messageId,
+        senderId: (updates.senderId as string) || currentCfg.senderId,
+        pinLength: targetPinLen,
+      };
+      const syncRes = await updateInfobipTemplatePinLength(effectiveCfg, targetPinLen);
+      invalidateInfobipConfigCache();
+      remotePinSyncMessage = syncRes.updated
+        ? ` Modèle SMS Infobip synchronisé sur ${targetPinLen} chiffres.`
+        : ` (Attention : le modèle distant Infobip n'a pas pu être mis à jour${syncRes.reason ? ` — ${syncRes.reason}` : ""} ; la longueur réelle du modèle sera utilisée automatiquement.)`;
+    }
+
     await db.collection("gateway_audit").add({
       at: new Date().toISOString(),
       by: uid,
@@ -778,7 +1007,7 @@ export const saveInfobipAdminConfig = onCall(
 
     return {
       success: true,
-      message: "Configuration Infobip 2FA enregistrée avec succès.",
+      message: `Configuration Infobip 2FA enregistrée avec succès.${remotePinSyncMessage}`,
     };
   }
 );
@@ -795,12 +1024,18 @@ export const setupInfobip2faResources = onCall(
   async (request) => {
     const uid = await assertSuperAdmin(request);
 
+    const authTime = Number(request.auth?.token?.auth_time || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!authTime || nowSec - authTime > 600) {
+      throw new HttpsError("failed-precondition", "reauth-required");
+    }
+
     const {pinLength = 6, appName = "BizBooster Gabon 2FA"} = (request.data || {}) as {
       pinLength?: number;
       appName?: string;
     };
 
-    const resolvedPinLength = pinLength === 4 ? 4 : 6;
+    const resolvedPinLength = normalizePinLength(pinLength, 6);
     const cfg = await getInfobipConfig();
     if (!cfg.baseUrl || !cfg.apiKey) {
       throw new HttpsError(
@@ -818,7 +1053,7 @@ export const setupInfobip2faResources = onCall(
           pinAttempts: 5,
           allowMultiplePinVerifications: false,
           pinTimeToLive: "10m",
-          verifyPinLimit: "1/3s",
+          verifyPinLimit: "3/5s",
           sendPinPerPhoneNumberLimit: "10/1d",
         },
       },
@@ -912,7 +1147,7 @@ export const testInfobipOtpSend = onCall(
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
-    await assertSuperAdmin(request);
+    const adminUid = await assertSuperAdmin(request);
 
     const {testPhone, country = "GA"} = (request.data || {}) as {
       testPhone?: string;
@@ -922,6 +1157,29 @@ export const testInfobipOtpSend = onCall(
     if (!testPhone) {
       throw new HttpsError("invalid-argument", "Numéro de test requis.");
     }
+
+    const dbRate = getFirestore();
+    const rateRef = dbRate.collection("sms_rate_limits").doc(`admtest_${adminUid}`);
+    const nowRateMs = Date.now();
+    await dbRate.runTransaction(async (tx) => {
+      const snap = await tx.get(rateRef);
+      const rData = snap.data() || {};
+      const winStart = Number(rData.windowStart || 0);
+      const inWin = nowRateMs - winStart < 10 * 60 * 1000;
+      const count = inWin ? Number(rData.count || 0) : 0;
+      if (count >= 5) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Limite de 5 SMS de test par 10 minutes atteinte."
+        );
+      }
+      tx.set(rateRef, {
+        windowStart: inWin ? winStart : nowRateMs,
+        count: count + 1,
+        updatedAt: new Date(nowRateMs).toISOString(),
+        expireAt: new Date(nowRateMs + 24 * 3600 * 1000),
+      });
+    });
 
     const targetCountryCode = (country || "GA").toUpperCase() as SupportedCountry;
     if (!SUPPORTED_COUNTRIES[targetCountryCode]) {
@@ -962,6 +1220,28 @@ export const testInfobipOtpSend = onCall(
     const maskedTo = maskPhoneNumber(e164);
     const smsStatus = String(result?.smsStatus || "").trim() || "UNKNOWN";
     const ncStatus = result?.ncStatus ? String(result.ncStatus).trim() : null;
+
+    await safeWriteActivityLog(dbRate, {
+      action: "INFOBIP_TEST_SMS_SENT",
+      category: "SYSTEM",
+      source: "ADMIN_PANEL",
+      severity: "INFO",
+      sensitive: true,
+      summary: `Test SMS Infobip vers ${maskedTo} (${smsStatus})`,
+      actorId: adminUid,
+      actorEmail: request.auth?.token?.email ? String(request.auth.token.email) : null,
+      actorRole: "SUPER_ADMIN",
+      targetType: "CONFIG",
+      targetId: "infobip",
+      targetLabel: "Infobip SMS Test",
+      metadata: {
+        maskedTo,
+        country: resolvedCountry,
+        operator: operator || resolvedCountry,
+        smsStatus,
+        ncStatus,
+      },
+    });
 
     if (!result?.pinId || smsStatus === "MESSAGE_NOT_SENT") {
       console.warn("Infobip test OTP non envoyé:", {
@@ -1073,34 +1353,103 @@ export const sendInfobipOtp = onCall(
       );
     }
 
+    // Limite par IP en amont (le plafond global SMS n'est incrémenté qu'après validation métier)
     await enforceIpAndGlobalRateLimit({
       db,
       bucket: "infobip_send",
       rawIp: extractClientIp(request.rawRequest),
       windowMs: RATE_WINDOW_MS,
-      maxPerIp: 8,
-      maxGlobal: 120,
-      errorMessage: "Trop de demandes de code SMS depuis votre connexion. Patientez 15 minutes.",
+      maxPerIp: 15,
+      maxGlobal: MAX_GLOBAL_SMS_PER_WINDOW,
+      errorMessage: "Veuillez réessayer plus tard.",
+      skipGlobal: true,
     });
-    await enforceRateLimitAndBlocklist(db, resolvedCountry, rawDigits);
+
+    // Pré-contrôle du compte AVANT d'envoyer et facturer un SMS Infobip
+    const resolvedMode = mode === "FORGOT_PASSWORD" ? "FORGOT_PASSWORD" : "REGISTER";
+    const sendLookup = await lookupAccountForVerifiedPhone(
+      db,
+      getAuth(),
+      e164,
+      rawDigits,
+      resolvedCountry
+    );
+    if (sendLookup.isBanned) {
+      throw new HttpsError(
+        "permission-denied",
+        NEUTRAL_ACCOUNT_BLOCKED_MSG
+      );
+    }
+    if (resolvedMode === "REGISTER") {
+      if (sendLookup.hasFirestoreProfile || sendLookup.isPrivilegedAdmin) {
+        throw new HttpsError(
+          "already-exists",
+          "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
+        );
+      }
+    } else if (resolvedMode === "FORGOT_PASSWORD") {
+      if (!sendLookup.hasFirestoreProfile || !sendLookup.targetUid) {
+        throw new HttpsError(
+          "not-found",
+          "Aucun compte associé à ce numéro de téléphone. Veuillez créer un compte."
+        );
+      }
+      if (sendLookup.isPrivilegedAdmin) {
+        throw new HttpsError(
+          "permission-denied",
+          NEUTRAL_ACCOUNT_BLOCKED_MSG
+        );
+      }
+    }
+
+    // Blocklist + rate-limit par numéro + plafond global uniquement pour un vrai envoi SMS
+    const reservedAtMs = await enforceRateLimitAndBlocklist(db, resolvedCountry, rawDigits, e164);
+    try {
+      await enforceIpAndGlobalRateLimit({
+        db,
+        bucket: "infobip_send",
+        rawIp: extractClientIp(request.rawRequest),
+        windowMs: RATE_WINDOW_MS,
+        maxPerIp: 15,
+        maxGlobal: MAX_GLOBAL_SMS_PER_WINDOW,
+        errorMessage: "Veuillez réessayer plus tard.",
+        skipIp: true,
+      });
+    } catch (globalErr) {
+      await refundOtpRateLimit(db, resolvedCountry, rawDigits, reservedAtMs);
+      throw globalErr;
+    }
 
     const sendReq = buildInfobipSendPinRequest(cfg, e164);
-    const infobipRes = await callInfobipApi<{
+    let infobipRes: {
       pinId?: string;
       smsStatus?: string;
       ncStatus?: string;
-    }>(
-      sendReq.path,
-      sendReq.body,
-      cfg,
-      "2fa_send"
-    );
+    };
+    try {
+      infobipRes = await callInfobipApi<{
+        pinId?: string;
+        smsStatus?: string;
+        ncStatus?: string;
+      }>(
+        sendReq.path,
+        sendReq.body,
+        cfg,
+        "2fa_send"
+      );
+    } catch (sendErr: unknown) {
+      if ((sendErr as {code?: string})?.code === "unavailable") {
+        await refundOtpRateLimit(db, resolvedCountry, rawDigits, reservedAtMs);
+      }
+      throw sendErr;
+    }
 
     const providerPinId = String(infobipRes?.pinId || "").trim();
     const smsStatus = String(infobipRes?.smsStatus || "").trim();
     const ncStatus = infobipRes?.ncStatus ? String(infobipRes.ncStatus).trim() : null;
 
     if (!providerPinId || smsStatus === "MESSAGE_NOT_SENT") {
+      await refundOtpRateLimit(db, resolvedCountry, rawDigits, reservedAtMs);
       console.error("Infobip 2FA send aborted (MESSAGE_NOT_SENT):", {
         country: resolvedCountry,
         operator: operator || resolvedCountry,
@@ -1115,7 +1464,7 @@ export const sendInfobipOtp = onCall(
 
     const now = Date.now();
     const challengeId = randomBytes(24).toString("base64url");
-    const resolvedMode = mode === "FORGOT_PASSWORD" ? "FORGOT_PASSWORD" : "REGISTER";
+    const effectivePinLength = await resolveInfobipTemplatePinLength(cfg);
 
     await db.collection("phone_otp_challenges").doc(challengeId).set({
       id: challengeId,
@@ -1126,6 +1475,7 @@ export const sendInfobipOtp = onCall(
       operator: operator || resolvedCountry,
       provider: "infobip",
       providerPinId,
+      pinLength: effectivePinLength,
       status: "pending",
       createdAt: now,
       expiresAt: now + CHALLENGE_TTL_MS,
@@ -1146,7 +1496,7 @@ export const sendInfobipOtp = onCall(
       country: resolvedCountry,
       operator: operator || resolvedCountry,
       maskedPhone: maskPhoneNumber(e164),
-      pinLength: cfg.pinLength,
+      pinLength: effectivePinLength,
       cooldownSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000),
     };
   }
@@ -1176,66 +1526,137 @@ export const resendInfobipOtp = onCall(
     }
 
     const challengeRef = db.collection("phone_otp_challenges").doc(cleanChallengeId);
-    const snap = await challengeRef.get();
-
-    if (!snap.exists) {
-      throw new HttpsError(
-        "not-found",
-        "Session de vérification introuvable. Veuillez redemander un code."
-      );
-    }
-
-    const challenge = snap.data() || {};
     const now = Date.now();
 
-    if (challenge.status !== "pending") {
-      throw new HttpsError(
-        "failed-precondition",
-        "Ce défi de vérification n'est plus actif. Veuillez recommencer."
-      );
-    }
+    // Réservation atomique du renvoi (empêche le dépassement concurrent de MAX_RESENDS_PER_CHALLENGE)
+    const challenge = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(challengeRef);
+      if (!snap.exists) {
+        throw new HttpsError(
+          "not-found",
+          "Session de vérification introuvable. Veuillez redemander un code."
+        );
+      }
 
-    if (typeof challenge.expiresAt === "number" && now > challenge.expiresAt) {
-      await challengeRef.update({status: "expired"});
-      throw new HttpsError(
-        "deadline-exceeded",
-        "Ce code de vérification a expiré. Veuillez saisir à nouveau votre numéro."
-      );
-    }
+      const data = snap.data() || {};
+      if (data.status !== "pending") {
+        throw new HttpsError(
+          "failed-precondition",
+          "Ce défi de vérification n'est plus actif. Veuillez recommencer."
+        );
+      }
 
-    if (Number(challenge.resendCount || 0) >= MAX_RESENDS_PER_CHALLENGE) {
-      throw new HttpsError(
-        "resource-exhausted",
-        "Nombre maximal de renvois atteint pour cette session. Recommencez la vérification."
-      );
-    }
+      if (typeof data.expiresAt === "number" && now > data.expiresAt) {
+        tx.update(challengeRef, {status: "expired"});
+        throw new HttpsError(
+          "deadline-exceeded",
+          "Ce code de vérification a expiré. Veuillez saisir à nouveau votre numéro."
+        );
+      }
+
+      if (Number(data.resendCount || 0) >= MAX_RESENDS_PER_CHALLENGE) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Veuillez réessayer plus tard."
+        );
+      }
+
+      tx.update(challengeRef, {resendCount: FieldValue.increment(1)});
+      return data;
+    });
 
     const country = (challenge.country || "GA") as SupportedCountry;
     const rawDigits = String(challenge.rawDigits || "");
-    await enforceIpAndGlobalRateLimit({
-      db,
-      bucket: "infobip_resend",
-      rawIp: extractClientIp(request.rawRequest),
-      windowMs: RATE_WINDOW_MS,
-      maxPerIp: 12,
-      maxGlobal: 120,
-      errorMessage: "Trop de renvois SMS depuis votre connexion. Patientez quelques minutes.",
-    });
-    await enforceRateLimitAndBlocklist(db, country, rawDigits);
+    const challengeE164 = String(challenge.phoneE164 || "");
+    const challengeMode = challenge.mode === "FORGOT_PASSWORD" ? "FORGOT_PASSWORD" : "REGISTER";
+    let reservedAtMs = 0;
+    try {
+      const secCfg = await getPublicSecurityConfig(db);
+      const allowedCountries = sanitizeAllowedAuthCountries(secCfg.allowedAuthCountries);
+      if (!allowedCountries.includes(country)) {
+        const info = SUPPORTED_COUNTRIES[country] || SUPPORTED_COUNTRIES.GA;
+        throw new HttpsError(
+          "failed-precondition",
+          `L'authentification par SMS pour ${info.name} (${info.dialCode}) n'est pas activée actuellement.`
+        );
+      }
+
+      await enforceIpAndGlobalRateLimit({
+        db,
+        bucket: "infobip_resend",
+        rawIp: extractClientIp(request.rawRequest),
+        windowMs: RATE_WINDOW_MS,
+        maxPerIp: 20,
+        maxGlobal: MAX_GLOBAL_SMS_PER_WINDOW,
+        errorMessage: "Veuillez réessayer plus tard.",
+        skipGlobal: true,
+      });
+
+      const resendLookup = await lookupAccountForVerifiedPhone(
+        db,
+        getAuth(),
+        challengeE164,
+        rawDigits,
+        country
+      );
+      if (resendLookup.isBanned) {
+        throw new HttpsError("permission-denied", NEUTRAL_ACCOUNT_BLOCKED_MSG);
+      }
+      if (challengeMode === "REGISTER" && (resendLookup.hasFirestoreProfile || resendLookup.isPrivilegedAdmin)) {
+        throw new HttpsError(
+          "already-exists",
+          "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
+        );
+      }
+      if (challengeMode === "FORGOT_PASSWORD" && resendLookup.isPrivilegedAdmin) {
+        throw new HttpsError("permission-denied", NEUTRAL_ACCOUNT_BLOCKED_MSG);
+      }
+
+      reservedAtMs = await enforceRateLimitAndBlocklist(db, country, rawDigits, challengeE164);
+      await enforceIpAndGlobalRateLimit({
+        db,
+        bucket: "infobip_resend",
+        rawIp: extractClientIp(request.rawRequest),
+        windowMs: RATE_WINDOW_MS,
+        maxPerIp: 20,
+        maxGlobal: MAX_GLOBAL_SMS_PER_WINDOW,
+        errorMessage: "Veuillez réessayer plus tard.",
+        skipIp: true,
+      });
+    } catch (preErr) {
+      if (reservedAtMs > 0) {
+        await refundOtpRateLimit(db, country, rawDigits, reservedAtMs);
+      }
+      await challengeRef.update({resendCount: FieldValue.increment(-1)}).catch(() => undefined);
+      throw preErr;
+    }
 
     const providerPinId = String(challenge.providerPinId || "").trim();
     if (!providerPinId) {
+      await refundOtpRateLimit(db, country, rawDigits, reservedAtMs);
+      await challengeRef.update({resendCount: FieldValue.increment(-1)}).catch(() => undefined);
       throw new HttpsError("failed-precondition", "Référence fournisseur manquante.");
     }
 
-    const resendRes = await callInfobipApi<{pinId?: string; smsStatus?: string; ncStatus?: string}>(
-      `/2fa/2/pin/${encodeURIComponent(providerPinId)}/resend`,
-      {},
-      cfg,
-      "2fa_resend"
-    );
+    let resendRes: {pinId?: string; smsStatus?: string; ncStatus?: string};
+    try {
+      resendRes = await callInfobipApi<{pinId?: string; smsStatus?: string; ncStatus?: string}>(
+        `/2fa/2/pin/${encodeURIComponent(providerPinId)}/resend`,
+        {},
+        cfg,
+        "2fa_resend"
+      );
+    } catch (infobipErr) {
+      if ((infobipErr as {code?: string})?.code === "unavailable") {
+        await refundOtpRateLimit(db, country, rawDigits, reservedAtMs);
+      }
+      await challengeRef.update({resendCount: FieldValue.increment(-1)}).catch(() => undefined);
+      throw infobipErr;
+    }
 
     if (String(resendRes?.smsStatus || "").trim() === "MESSAGE_NOT_SENT") {
+      await refundOtpRateLimit(db, country, rawDigits, reservedAtMs);
+      await challengeRef.update({resendCount: FieldValue.increment(-1)}).catch(() => undefined);
       console.error("Infobip 2FA resend aborted (MESSAGE_NOT_SENT):", {
         country,
         smsStatus: resendRes?.smsStatus,
@@ -1248,9 +1669,11 @@ export const resendInfobipOtp = onCall(
     }
 
     const updatedPinId = String(resendRes?.pinId || providerPinId).trim();
+    const effectivePinLength = await resolveInfobipTemplatePinLength(cfg);
+    // REL-03 : Conserver le compteur cumulé `attempts` (critique lorsque pinLength === 4)
     await challengeRef.update({
       providerPinId: updatedPinId,
-      resendCount: FieldValue.increment(1),
+      pinLength: effectivePinLength,
       lastSentAt: now,
       expiresAt: now + CHALLENGE_TTL_MS,
     });
@@ -1262,10 +1685,99 @@ export const resendInfobipOtp = onCall(
       challengeId: cleanChallengeId,
       channel: "sms" as const,
       status: resendRes?.smsStatus || "sent",
+      pinLength: effectivePinLength,
       cooldownSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000),
     };
   }
 );
+
+async function lookupAccountForVerifiedPhone(
+  db: FirebaseFirestore.Firestore,
+  authAdmin: ReturnType<typeof getAuth>,
+  e164: string,
+  rawDigits: string,
+  resolvedCountry: SupportedCountry
+): Promise<{
+  syntheticEmail: string;
+  existingAuthUser: any;
+  existingDocSnap: FirebaseFirestore.DocumentSnapshot | null;
+  hasFirestoreProfile: boolean;
+  existingDocUid: string | null;
+  targetUid: string | null;
+  isPrivilegedAdmin: boolean;
+  isBanned: boolean;
+}> {
+  const syntheticEmail = toSyntheticEmailBackend(rawDigits, resolvedCountry);
+  let existingAuthUser: any = null;
+  try {
+    existingAuthUser = await authAdmin.getUserByEmail(syntheticEmail);
+  } catch (e: any) {
+    if (e.code !== "auth/user-not-found") {
+      console.warn("Erreur recherche getUserByEmail:", e);
+    }
+  }
+
+  const phoneCandidates = [e164, e164.replace(/^\+/, ""), rawDigits, `0${rawDigits}`];
+  if (resolvedCountry === "GA") {
+    phoneCandidates.push(`+2410${rawDigits}`, `2410${rawDigits}`);
+  }
+
+  // SEC-01 : Prioriser phoneNumber (champ autoritatif vérifié par règles) avant contactPhone
+  const [userDocByPhoneNumber, userDocByContactPhone] = await Promise.all([
+    db.collection("users").where("phoneNumber", "in", phoneCandidates).limit(1).get(),
+    db.collection("users").where("contactPhone", "in", phoneCandidates).limit(1).get(),
+  ]);
+
+  let existingDocSnap: FirebaseFirestore.DocumentSnapshot | null = !userDocByPhoneNumber.empty
+    ? userDocByPhoneNumber.docs[0]
+    : !userDocByContactPhone.empty
+      ? userDocByContactPhone.docs[0]
+      : null;
+
+  if (!existingDocSnap && existingAuthUser) {
+    const byAuthUid = await db.collection("users").doc(existingAuthUser.uid).get();
+    if (byAuthUid.exists) {
+      existingDocSnap = byAuthUid;
+    }
+  }
+
+  const hasFirestoreProfile = Boolean(existingDocSnap && existingDocSnap.exists);
+  const existingDocUid = existingDocSnap ? existingDocSnap.id : null;
+  const targetUid = existingDocUid || existingAuthUser?.uid || null;
+
+  let targetAuthUser = existingAuthUser;
+  if (!targetAuthUser && targetUid) {
+    try {
+      targetAuthUser = await authAdmin.getUser(targetUid);
+    } catch (err) {
+      console.warn("Recherche compte Auth secondaire non bloquante:", err);
+    }
+  }
+
+  const targetUserData = existingDocSnap?.exists ? existingDocSnap.data() || {} : {};
+  const roleInDoc = String(targetUserData.role || "").toUpperCase().replace(/[\s_-]+/g, "");
+  const roleInClaim = String(targetAuthUser?.customClaims?.role || "").toUpperCase().replace(/[\s_-]+/g, "");
+  const isPrivilegedAdmin =
+    roleInDoc === "ADMIN" ||
+    roleInDoc === "SUPERADMIN" ||
+    roleInClaim === "ADMIN" ||
+    roleInClaim === "SUPERADMIN" ||
+    targetUserData.isSuperAdmin === true ||
+    targetAuthUser?.customClaims?.isSuperAdmin === true;
+
+  const isBanned = targetUserData.isBanned === true || targetAuthUser?.disabled === true;
+
+  return {
+    syntheticEmail,
+    existingAuthUser: targetAuthUser || existingAuthUser,
+    existingDocSnap,
+    hasFirestoreProfile,
+    existingDocUid,
+    targetUid,
+    isPrivilegedAdmin,
+    isBanned,
+  };
+}
 
 export const verifyInfobipOtp = onCall(
   {
@@ -1273,6 +1785,9 @@ export const verifyInfobipOtp = onCall(
     secrets: [infobipBaseUrl, infobipApiKey, infobipApplicationId, infobipMessageId],
   },
   async (request) => {
+    const db = getFirestore();
+    await verifyDynamicAppCheckIfEnabled(request, db);
+
     const {challengeId, code, mode} = (request.data || {}) as {
       challengeId?: string;
       code?: string;
@@ -1297,11 +1812,22 @@ export const verifyInfobipOtp = onCall(
       );
     }
 
-    const db = getFirestore();
+    // SEC-03 : Protection par IP uniquement sur /verify (pas de plafond global bloquant toute la plateforme)
+    await enforceIpAndGlobalRateLimit({
+      db,
+      bucket: "infobip_verify",
+      rawIp: extractClientIp(request.rawRequest),
+      windowMs: RATE_WINDOW_MS,
+      maxPerIp: 25,
+      maxGlobal: MAX_GLOBAL_SMS_PER_WINDOW,
+      errorMessage: "Trop de tentatives de vérification depuis votre connexion. Patientez quelques minutes.",
+      skipGlobal: true,
+    });
+
     const challengeRef = db.collection("phone_otp_challenges").doc(cleanChallengeId);
     const now = Date.now();
 
-    // Contrôle atomique pré-vérification + incrément de tentatives locales
+    // Réservation atomique du statut ET d'une tentative (supprime la race condition TOCTOU sur MAX_VERIFY_ATTEMPTS)
     const challengeSnapshot = await db.runTransaction(async (tx) => {
       const snap = await tx.get(challengeRef);
       if (!snap.exists) {
@@ -1350,26 +1876,107 @@ export const verifyInfobipOtp = onCall(
         );
       }
 
-      tx.update(challengeRef, {attempts: attempts + 1});
+      tx.update(challengeRef, {attempts: FieldValue.increment(1)});
       return data;
     });
 
+    const rollbackReservedAttempt = async () => {
+      await challengeRef.update({attempts: FieldValue.increment(-1)}).catch(() => undefined);
+    };
+
+    const e164 = String(challengeSnapshot.phoneE164 || "");
+    const rawDigits = String(challengeSnapshot.rawDigits || "");
+    const resolvedCountry = (challengeSnapshot.country || "GA") as SupportedCountry;
+    const resolvedMode = (mode || challengeSnapshot.mode || "REGISTER") as
+      | "REGISTER"
+      | "FORGOT_PASSWORD";
+
+    let accountLookup: Awaited<ReturnType<typeof lookupAccountForVerifiedPhone>>;
+    try {
+      const cleanDigits = rawDigits.replace(/\D/g, "");
+      if (await isPhoneBlocklisted(db, e164, cleanDigits)) {
+        throw new HttpsError(
+          "permission-denied",
+          NEUTRAL_ACCOUNT_BLOCKED_MSG
+        );
+      }
+
+      const authAdmin = getAuth();
+      accountLookup = await lookupAccountForVerifiedPhone(
+        db,
+        authAdmin,
+        e164,
+        rawDigits,
+        resolvedCountry
+      );
+
+      // Contrôles métier AVANT d'appeler Infobip /verify et AVANT de consommer le code
+      if (accountLookup.isBanned) {
+        throw new HttpsError(
+          "permission-denied",
+          NEUTRAL_ACCOUNT_BLOCKED_MSG
+        );
+      }
+      if (resolvedMode === "REGISTER") {
+        if (accountLookup.hasFirestoreProfile || accountLookup.isPrivilegedAdmin) {
+          throw new HttpsError(
+            "already-exists",
+            "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
+          );
+        }
+      } else if (resolvedMode === "FORGOT_PASSWORD") {
+        if (!accountLookup.hasFirestoreProfile || !accountLookup.targetUid) {
+          throw new HttpsError(
+            "not-found",
+            "Aucun compte associé à ce numéro de téléphone. Veuillez créer un compte."
+          );
+        }
+        if (accountLookup.isPrivilegedAdmin) {
+          throw new HttpsError(
+            "permission-denied",
+            NEUTRAL_ACCOUNT_BLOCKED_MSG
+          );
+        }
+      } else {
+        throw new HttpsError("invalid-argument", `Mode inconnu: ${resolvedMode}`);
+      }
+    } catch (preVerifyErr) {
+      await rollbackReservedAttempt();
+      throw preVerifyErr;
+    }
+
+    const authAdmin = getAuth();
     const providerPinId = String(challengeSnapshot.providerPinId || "").trim();
     if (!providerPinId) {
+      await rollbackReservedAttempt();
       throw new HttpsError("failed-precondition", "Référence fournisseur introuvable.");
     }
 
-    const verifyRes = await callInfobipApi<{
+    let verifyRes: {
       pinId?: string;
       verified?: boolean;
       attemptsRemaining?: number;
       pinError?: string;
-    }>(
-      `/2fa/2/pin/${encodeURIComponent(providerPinId)}/verify`,
-      {pin: cleanCode},
-      cfg,
-      "2fa_verify"
-    );
+    };
+    try {
+      verifyRes = await callInfobipApi<{
+        pinId?: string;
+        verified?: boolean;
+        attemptsRemaining?: number;
+        pinError?: string;
+      }>(
+        `/2fa/2/pin/${encodeURIComponent(providerPinId)}/verify`,
+        {pin: cleanCode},
+        cfg,
+        "2fa_verify"
+      );
+    } catch (verifyErr: unknown) {
+      // Ne pas pénaliser l'utilisateur en cas de panne / timeout fournisseur
+      if ((verifyErr as {code?: string})?.code === "unavailable") {
+        await rollbackReservedAttempt();
+      }
+      throw verifyErr;
+    }
 
     if (verifyRes?.verified !== true) {
       const pinErr = String(verifyRes?.pinError || "").toUpperCase();
@@ -1393,7 +2000,8 @@ export const verifyInfobipOtp = onCall(
       );
     }
 
-    // Marquer le défi vérifié de manière atomique et idempotente (anti-replay)
+    // Marquer le défi consommé de manière atomique AVANT la création Auth (évite le replay/challenge coincé `pending`
+    // si le code Infobip a déjà été brûlé côté fournisseur).
     await db.runTransaction(async (tx) => {
       const freshSnap = await tx.get(challengeRef);
       const fresh = freshSnap.data() || {};
@@ -1409,94 +2017,24 @@ export const verifyInfobipOtp = onCall(
       });
     });
 
-    const e164 = String(challengeSnapshot.phoneE164 || "");
-    const rawDigits = String(challengeSnapshot.rawDigits || "");
-    const resolvedCountry = (challengeSnapshot.country || "GA") as SupportedCountry;
-    const resolvedMode = (mode || challengeSnapshot.mode || "REGISTER") as
-      | "REGISTER"
-      | "FORGOT_PASSWORD";
-
-    const cleanDigits = rawDigits.replace(/\D/g, "");
-    const blockSnap = await db.collection("blocklist").doc(`phone_${cleanDigits}`).get();
-    if (blockSnap.exists) {
-      throw new HttpsError(
-        "permission-denied",
-        "Ce numéro de téléphone fait l'objet d'un blocage administratif."
-      );
-    }
-
-    const authAdmin = getAuth();
-    const syntheticEmail = toSyntheticEmailBackend(rawDigits, resolvedCountry);
-
-    let existingAuthUser: any = null;
-    try {
-      existingAuthUser = await authAdmin.getUserByEmail(syntheticEmail);
-    } catch (e: any) {
-      if (e.code !== "auth/user-not-found") {
-        console.warn("Erreur recherche getUserByEmail:", e);
-      }
-    }
-
-    const phoneCandidates = [e164, rawDigits, `0${rawDigits}`];
-    if (resolvedCountry === "GA") {
-      phoneCandidates.push(`+2410${rawDigits}`);
-    }
-
-    const [userDocByContactPhone, userDocByPhoneNumber] = await Promise.all([
-      db.collection("users").where("contactPhone", "in", phoneCandidates).limit(1).get(),
-      db.collection("users").where("phoneNumber", "in", phoneCandidates).limit(1).get(),
-    ]);
-
-    let existingDocSnap: FirebaseFirestore.DocumentSnapshot | null = !userDocByContactPhone.empty
-      ? userDocByContactPhone.docs[0]
-      : !userDocByPhoneNumber.empty
-        ? userDocByPhoneNumber.docs[0]
-        : null;
-
-    if (!existingDocSnap && existingAuthUser) {
-      const byAuthUid = await db.collection("users").doc(existingAuthUser.uid).get();
-      if (byAuthUid.exists) {
-        existingDocSnap = byAuthUid;
-      }
-    }
-
-    const hasFirestoreProfile = Boolean(existingDocSnap && existingDocSnap.exists);
-    const existingDocUid = existingDocSnap ? existingDocSnap.id : null;
-
+    // Préparer/créer le compte Auth après consommation anti-replay du défi
+    let uidToUse: string;
+    let existingClaims: Record<string, unknown> = {};
     if (resolvedMode === "REGISTER") {
-      if (hasFirestoreProfile) {
-        throw new HttpsError(
-          "already-exists",
-          "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
-        );
-      }
-
-      if (existingAuthUser) {
-        const claimRole = String((existingAuthUser.customClaims as any)?.role || "")
-          .toUpperCase()
-          .replace(/[\s_-]+/g, "");
-        if (claimRole === "ADMIN" || claimRole === "SUPERADMIN") {
-          throw new HttpsError(
-            "already-exists",
-            "Ce numéro possède déjà un compte privilégié BizBooster."
-          );
-        }
-      }
-
-      let uidToUse: string;
-      if (existingAuthUser) {
-        uidToUse = existingAuthUser.uid;
+      if (accountLookup.existingAuthUser) {
+        uidToUse = accountLookup.existingAuthUser.uid;
+        existingClaims = { ...(accountLookup.existingAuthUser.customClaims || {}) };
       } else {
         uidToUse = db.collection("users").doc().id;
         try {
           await authAdmin.createUser({
             uid: uidToUse,
-            email: syntheticEmail,
+            email: accountLookup.syntheticEmail,
             phoneNumber: e164,
           });
         } catch (createErr: unknown) {
-          const code = String((createErr as {code?: string})?.code || "");
-          if (code === "auth/email-already-exists" || code === "auth/phone-number-already-exists") {
+          const errCode = String((createErr as {code?: string})?.code || "");
+          if (errCode === "auth/email-already-exists" || errCode === "auth/phone-number-already-exists") {
             throw new HttpsError(
               "already-exists",
               "Ce numéro possède déjà un compte BizBooster. Veuillez vous connecter avec votre mot de passe."
@@ -1505,25 +2043,47 @@ export const verifyInfobipOtp = onCall(
           console.error("Échec critique création user Auth côté serveur:", createErr);
           throw new HttpsError(
             "internal",
-            "Impossible de finaliser la création du compte pour le moment. Veuillez réessayer."
+            "Impossible de finaliser la création du compte pour le moment. Veuillez demander un nouveau code."
           );
         }
       }
+    } else {
+      uidToUse = accountLookup.targetUid!;
+      existingClaims = { ...(accountLookup.existingAuthUser?.customClaims || {}) };
+    }
 
-      try {
-        await authAdmin.updateUser(uidToUse, {
-          phoneNumber: e164,
-        });
-      } catch (phoneLinkErr) {
-        console.warn("Association phoneNumber Auth non bloquante:", phoneLinkErr);
-      }
-
-      const customToken = await authAdmin.createCustomToken(uidToUse, {
-        role: "USER",
-        phoneVerified: true,
-        country: resolvedCountry,
+    try {
+      await authAdmin.updateUser(uidToUse, {
+        phoneNumber: e164,
       });
+    } catch (phoneLinkErr) {
+      console.warn("Association phoneNumber Auth non bloquante:", phoneLinkErr);
+    }
 
+    const tokenClaims: Record<string, unknown> =
+      resolvedMode === "REGISTER"
+        ? {
+            role: "USER",
+            phoneVerified: true,
+            country: resolvedCountry,
+          }
+        : {
+            ...existingClaims,
+            phoneVerified: true,
+            country: resolvedCountry,
+          };
+
+    if (resolvedMode === "REGISTER") {
+      try {
+        await authAdmin.setCustomUserClaims(uidToUse, tokenClaims);
+      } catch (claimErr) {
+        console.warn("setCustomUserClaims REGISTER non bloquant:", claimErr);
+      }
+    }
+
+    const customToken = await authAdmin.createCustomToken(uidToUse, tokenClaims);
+
+    if (resolvedMode === "REGISTER") {
       return {
         success: true,
         verified: true,
@@ -1531,77 +2091,17 @@ export const verifyInfobipOtp = onCall(
         isNewUser: true,
         e164,
         country: resolvedCountry,
-        syntheticEmail,
+        syntheticEmail: accountLookup.syntheticEmail,
       };
     }
 
-    if (resolvedMode === "FORGOT_PASSWORD") {
-      const targetUid = existingDocUid || existingAuthUser?.uid;
-
-      if (!targetUid) {
-        throw new HttpsError(
-          "not-found",
-          "Aucun compte associé à ce numéro de téléphone. Veuillez créer un compte."
-        );
-      }
-
-      const targetUserDoc = await db.collection("users").doc(targetUid).get();
-      const targetUserData = targetUserDoc.exists ? targetUserDoc.data() || {} : {};
-      let targetAuthUser = existingAuthUser;
-      if (!targetAuthUser) {
-        try {
-          targetAuthUser = await authAdmin.getUser(targetUid);
-        } catch (err) {
-          console.warn("Recherche compte Auth secondaire non bloquante:", err);
-        }
-      }
-
-      const roleInDoc = String(targetUserData.role || "").toUpperCase();
-      const roleInClaim = String(targetAuthUser?.customClaims?.role || "").toUpperCase();
-      const isSuperInDoc = targetUserData.isSuperAdmin === true;
-      const isSuperInClaim = targetAuthUser?.customClaims?.isSuperAdmin === true;
-
-      const isAdminAccount =
-        roleInDoc === "ADMIN" ||
-        roleInDoc === "SUPER_ADMIN" ||
-        roleInDoc === "SUPER ADMIN" ||
-        roleInClaim === "ADMIN" ||
-        roleInClaim === "SUPER_ADMIN" ||
-        roleInClaim === "SUPER ADMIN" ||
-        isSuperInDoc ||
-        isSuperInClaim;
-
-      if (isAdminAccount) {
-        throw new HttpsError(
-          "permission-denied",
-          "Les comptes administrateurs ne peuvent pas réinitialiser leur mot de passe par SMS. Connectez-vous avec vos identifiants administrateur."
-        );
-      }
-
-      try {
-        await authAdmin.updateUser(targetUid, {
-          phoneNumber: e164,
-        });
-      } catch (updPhoneErr) {
-        console.warn("Mise à jour phoneNumber Auth (non bloquante):", updPhoneErr);
-      }
-
-      const customToken = await authAdmin.createCustomToken(targetUid, {
-        role: "USER",
-        phoneVerified: true,
-        country: resolvedCountry,
-      });
-
-      return {
-        success: true,
-        verified: true,
-        customToken,
-        isNewUser: false,
-        e164,
-        country: resolvedCountry,
-      };
-    }
-
-    throw new HttpsError("invalid-argument", `Mode inconnu: ${resolvedMode}`);
+    return {
+      success: true,
+      verified: true,
+      customToken,
+      isNewUser: false,
+      e164,
+      country: resolvedCountry,
+    };
   }
 );

@@ -23,8 +23,10 @@ export const ALLOWED_CORS_ORIGINS: Array<string | RegExp> = [
   /^https:\/\/bizbooster-admin--[a-z0-9-]+\.web\.app$/,
   "http://localhost:3000",
   "http://localhost:3001",
+  "http://localhost:5000",
   "http://127.0.0.1:3000",
   "http://127.0.0.1:3001",
+  "http://127.0.0.1:5000",
 ];
 
 export type CvVisibility = "SIGNED_IN" | "EMPLOYERS_ONLY" | "PUBLIC";
@@ -180,7 +182,10 @@ export function extractClientIp(rawRequest?: {
 }
 
 /**
- * Applique une limite de débit transactionnelle par IP (hachée) et un plafond global anti-SMS pumping.
+ * Applique une limite de débit transactionnelle par IP (hachée) et optionnellement
+ * un plafond global anti-SMS pumping.
+ * - Si `skipGlobal` vaut true, seul le compteur IP est incrémenté (utile avant les validations métier).
+ * - Ne fail-open plus lorsque l'IP est indéterminée : utilise un bucket dédié "unknown".
  */
 export async function enforceIpAndGlobalRateLimit(params: {
   db: Firestore;
@@ -190,11 +195,25 @@ export async function enforceIpAndGlobalRateLimit(params: {
   maxPerIp: number;
   maxGlobal: number;
   errorMessage: string;
+  skipGlobal?: boolean;
+  skipIp?: boolean;
 }): Promise<void> {
-  const { db, bucket, rawIp, windowMs, maxPerIp, maxGlobal, errorMessage } = params;
+  const {
+    db,
+    bucket,
+    rawIp,
+    windowMs,
+    maxPerIp,
+    maxGlobal,
+    errorMessage,
+    skipGlobal = false,
+    skipIp = false,
+  } = params;
+  const effectiveIp = rawIp && rawIp.trim() ? rawIp.trim() : "unknown";
+  const effectiveMaxIp = effectiveIp === "unknown" ? Math.max(maxPerIp, 30) : maxPerIp;
   const ipHash = crypto
     .createHash("sha256")
-    .update(`${bucket}:${rawIp || "unknown"}`)
+    .update(`${bucket}:${effectiveIp}`)
     .digest("hex")
     .slice(0, 32);
 
@@ -203,40 +222,54 @@ export async function enforceIpAndGlobalRateLimit(params: {
   const now = Date.now();
 
   await db.runTransaction(async (tx) => {
-    const [ipSnap, globalSnap] = await Promise.all([tx.get(ipRef), tx.get(globalRef)]);
+    const refs: Array<FirebaseFirestore.DocumentReference> = [];
+    if (!skipIp) refs.push(ipRef);
+    if (!skipGlobal) refs.push(globalRef);
+    if (refs.length === 0) return;
 
-    const ipData = ipSnap.exists ? ipSnap.data() || {} : {};
-    const ipWindowStart = Number(ipData.windowStart || 0);
-    const inIpWindow = now - ipWindowStart < windowMs;
-    const ipCount = inIpWindow ? Number(ipData.count || 0) : 0;
+    const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+    let idx = 0;
 
-    if (rawIp !== "unknown" && ipCount >= maxPerIp) {
-      throw new HttpsError("resource-exhausted", errorMessage);
+    if (!skipIp) {
+      const ipSnap = snaps[idx++];
+      const ipData = ipSnap.exists ? ipSnap.data() || {} : {};
+      const ipWindowStart = Number(ipData.windowStart || 0);
+      const inIpWindow = now - ipWindowStart < windowMs;
+      const ipCount = inIpWindow ? Number(ipData.count || 0) : 0;
+
+      if (ipCount >= effectiveMaxIp) {
+        throw new HttpsError("resource-exhausted", errorMessage);
+      }
+
+      tx.set(ipRef, {
+        windowStart: inIpWindow ? ipWindowStart : now,
+        count: ipCount + 1,
+        updatedAt: new Date(now).toISOString(),
+        expireAt: new Date(now + 24 * 3600 * 1000),
+      });
     }
 
-    const gData = globalSnap.exists ? globalSnap.data() || {} : {};
-    const gWindowStart = Number(gData.windowStart || 0);
-    const inGWindow = now - gWindowStart < windowMs;
-    const gCount = inGWindow ? Number(gData.count || 0) : 0;
+    if (!skipGlobal) {
+      const globalSnap = snaps[idx];
+      const gData = globalSnap.exists ? globalSnap.data() || {} : {};
+      const gWindowStart = Number(gData.windowStart || 0);
+      const inGWindow = now - gWindowStart < windowMs;
+      const gCount = inGWindow ? Number(gData.count || 0) : 0;
 
-    if (gCount >= maxGlobal) {
-      throw new HttpsError(
-        "resource-exhausted",
-        "Capacité maximale temporaire d'envoi SMS atteinte. Réessayez dans quelques minutes."
-      );
+      if (gCount >= maxGlobal) {
+        throw new HttpsError(
+          "resource-exhausted",
+          "Capacité maximale temporaire d'envoi SMS atteinte. Réessayez dans quelques minutes."
+        );
+      }
+
+      tx.set(globalRef, {
+        windowStart: inGWindow ? gWindowStart : now,
+        count: gCount + 1,
+        updatedAt: new Date(now).toISOString(),
+        expireAt: new Date(now + 24 * 3600 * 1000),
+      });
     }
-
-    tx.set(ipRef, {
-      windowStart: inIpWindow ? ipWindowStart : now,
-      count: ipCount + 1,
-      updatedAt: new Date(now).toISOString(),
-    });
-
-    tx.set(globalRef, {
-      windowStart: inGWindow ? gWindowStart : now,
-      count: gCount + 1,
-      updatedAt: new Date(now).toISOString(),
-    });
   });
 }
 

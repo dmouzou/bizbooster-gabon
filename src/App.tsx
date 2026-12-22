@@ -97,6 +97,7 @@ import {
   sortAdsByPriceDesc,
   recordCategoryInterest,
   hydratePersonalizationFromUser,
+  clearLocalBrowsingPrefs,
   setPersonalizationSyncCallback,
   setPreferencesSyncCallback,
   setInMemorySelectedPreferences,
@@ -125,7 +126,12 @@ import {
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { collection, query, where, onSnapshot, doc, getDoc, setDoc, updateDoc, deleteDoc, increment, writeBatch, deleteField, arrayUnion, arrayRemove } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
-import { auth, db, functions } from './services/firebase';
+import { auth, db, functions, clearLocalFirestoreCache } from './services/firebase';
+import {
+  consumeInterruptedPasswordResetFlag,
+  isPasswordResetInProgress,
+  isRegistrationInProgress,
+} from './utils/authSession';
 import { syncAppCheckRuntime } from './utils/appCheck';
 import {
   DEFAULT_ALLOWED_AUTH_COUNTRIES,
@@ -139,6 +145,7 @@ import {
   markNotificationAsSeenLocally,
   rejectionNotifId,
   subscribeUserNotifications,
+  fetchUnreadNotificationsCount,
 } from './services/notificationService';
   // S-11 : Lazy-loading d'AdminApp pour ne pas livrer le bundle d'administration à tous les visiteurs
 const AdminApp = lazyWithRetry(() => import('./AdminApp'));
@@ -185,6 +192,16 @@ function useUserProfile() {
         return;
       }
 
+      // Sécurité P0 : si une réinitialisation mot de passe (étape 4) a été interrompue par un
+      // rechargement de page, déconnecter immédiatement au lieu de laisser la session ouverte.
+      if (consumeInterruptedPasswordResetFlag() && !isPasswordResetInProgress()) {
+        signOut(auth).catch(() => {});
+        setCurrentUser(null);
+        setProfileError(null);
+        setAuthReady(true);
+        return;
+      }
+
       const setupUserListener = () => {
         if (isCancelled) return;
         unsubUserDoc = onSnapshot(
@@ -193,6 +210,11 @@ function useUserProfile() {
             delay = 1000;
             setAuthReady(true);
             setProfileError(null);
+            // Ne jamais exposer le profil ni déclencher postLoginIntent pendant l'étape 4 du reset mot de passe
+            if (isPasswordResetInProgress()) {
+              setCurrentUser(null);
+              return;
+            }
             if (snap.exists()) {
               const data = (snap.data() || {}) as any;
               // B-16 & S-16: id est toujours strictement égal à fbUser.uid
@@ -212,7 +234,10 @@ function useUserProfile() {
             } else {
               // T12 : Si users/{uid} n'existe pas encore (inscription incomplète interrompue),
               // déconnecter la session et ne pas fabriquer de profil avec termsAccepted: true.
-              signOut(auth).catch(() => {});
+              // Exception : ne pas interrompre une inscription activement en cours à l'étape 3.
+              if (!isRegistrationInProgress()) {
+                signOut(auth).catch(() => {});
+              }
               setCurrentUser(null);
             }
           },
@@ -223,21 +248,12 @@ function useUserProfile() {
               setCurrentUser(null);
               setProfileError('Accès à votre profil refusé (permission-denied). Veuillez vous reconnecter.');
             } else {
-              // Erreur transitoire ou hors-ligne : fallback minimal sûr et backoff exponentiel
-              setCurrentUser((prev) => prev || ({
-                id: fbUser.uid,
-                name: fbUser.displayName || 'Utilisateur',
-                phoneNumber: fbUser.phoneNumber || '',
-                contactPhone: fbUser.phoneNumber || '',
-                role: 'USER',
-                isVerified: false,
-                termsAccepted: false,
-                termsAcceptedAt: '',
-                createdAt: new Date().toISOString(),
-                subscriptionTier: 'STANDARD',
-                idVerificationStatus: 'NOT_SUBMITTED',
-                favoriteAdIds: [],
-              }));
+              // MED-05 : Ne jamais fabriquer un faux profil minimal pouvant masquer un bannissement.
+              // Conserver l'erreur affichable et réessayer avec backoff exponentiel.
+              setCurrentUser((prev) => prev);
+              setProfileError(
+                'Connexion temporairement instable : impossible de charger votre profil. Nouvelle tentative en cours...'
+              );
 
               if (unsubUserDoc) {
                 unsubUserDoc();
@@ -281,8 +297,32 @@ function PublicApp({
 }: PublicAppProps) {
   const [postLoginIntent, setPostLoginIntent] = useState<'PUBLISH' | 'DASHBOARD' | null>(null);
   const [userNotifications, setUserNotifications] = useState<UserNotificationItem[]>([]);
+  const [notifLimit, setNotifLimit] = useState<number>(40);
+  const [exactUnreadCount, setExactUnreadCount] = useState<number | undefined>(undefined);
+  const seenForegroundPushIdsRef = useRef<Set<string>>(new Set());
   const [dashboardInitialTab, setDashboardInitialTab] = useState<'ADS' | 'FAVORITES' | 'NOTIFICATIONS' | 'SUBSCRIPTIONS' | 'PROFILE'>('ADS');
-  const [verifiedEmployerOnly, setVerifiedEmployerOnly] = useState(false);
+  const VALID_MAIN_CATEGORIES: MainCategory[] = [
+    'IMMOBILIER',
+    'MATERIEL_ROULANT',
+    'BRIC_A_BRAC',
+    'EMPLOI',
+    'COURS_A_DOMICILE',
+    'NECROLOGIE',
+    'AVIS_DE_RECHERCHE',
+    'AUTRES_EMPLOIS',
+    'EVENEMENTS',
+  ];
+  const initialSearchParams = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return new URLSearchParams(window.location.search);
+    } catch {
+      return null;
+    }
+  }, []);
+  const [verifiedEmployerOnly, setVerifiedEmployerOnly] = useState<boolean>(
+    () => initialSearchParams?.get('verified') === '1'
+  );
   const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
   const [companySlug, setCompanySlug] = useState<string | null>(() => {
     if (typeof window !== 'undefined') {
@@ -293,13 +333,50 @@ function PublicApp({
   });
 
   useEffect(() => {
-    if (!currentUser?.id) {
-      setUserNotifications([]);
+    const tabParam = initialSearchParams?.get('tab');
+    if (!tabParam || !currentUser?.id) return;
+    if (tabParam === 'notifications') {
+      setCompanySlug(null);
+      setDashboardInitialTab('NOTIFICATIONS');
+      setFrontendTab('user-dashboard');
+    } else if (tabParam === 'subscriptions') {
+      setCompanySlug(null);
+      setDashboardInitialTab('SUBSCRIPTIONS');
+      setFrontendTab('user-dashboard');
+    } else {
       return;
     }
-    const unsub = subscribeUserNotifications(currentUser.id, setUserNotifications);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('tab');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    } catch {}
+  }, [currentUser?.id, initialSearchParams]);
+
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setUserNotifications([]);
+      setExactUnreadCount(undefined);
+      setNotifLimit(40);
+      return;
+    }
+    const unsub = subscribeUserNotifications(
+      currentUser.id,
+      (items) => {
+        setUserNotifications(items);
+        if (items.length < notifLimit) {
+          setExactUnreadCount(items.filter((n) => !n.isRead).length);
+        } else {
+          fetchUnreadNotificationsCount(currentUser.id)
+            .then((c) => setExactUnreadCount(c))
+            .catch(() => {});
+        }
+      },
+      undefined,
+      notifLimit
+    );
     return () => unsub();
-  }, [currentUser?.id]);
+  }, [currentUser?.id, notifLimit]);
 
   useEffect(() => {
     const onPop = () => {
@@ -357,14 +434,21 @@ function PublicApp({
   }, [currentUser]);
 
   // Réception des notifications navigateur au premier plan (onglet ouvert)
+  // ANOM-18 : Dédupliquer avec InAppNotificationModal si le notifId est déjà géré par user_notifications
   useEffect(() => {
-    if (!currentUser?.notificationPreferences?.browserPushEnabled) return;
+    if (!currentUser?.id || !currentUser?.notificationPreferences?.browserPushEnabled) return;
     let active = true;
     let unsubscribe: (() => void) | null = null;
     import('./utils/webPush')
       .then(({ subscribeForegroundPush }) =>
-        subscribeForegroundPush(auth.app, ({ title, body }) => {
+        subscribeForegroundPush(auth.app, ({ title, body, notifId }) => {
           if (!active) return;
+          if (notifId) {
+            if (seenForegroundPushIdsRef.current.has(notifId)) return;
+            seenForegroundPushIdsRef.current.add(notifId);
+            // La bannière InAppNotificationModal affiche déjà la notification issue de user_notifications
+            return;
+          }
           showToast(`${title} — ${body}`);
         })
       )
@@ -579,9 +663,12 @@ function PublicApp({
   // Frontend Tab State: 'catalog' | 'user-dashboard'
   const [frontendTab, setFrontendTab] = useState<'catalog' | 'user-dashboard'>('catalog');
 
-  // Filter States for Frontend
-  const [activeCategory, setActiveCategory] = useState<MainCategory | 'ALL'>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
+  // Filter States for Frontend (synchronisés avec URLSearchParams - SEARCH-04)
+  const [activeCategory, setActiveCategory] = useState<MainCategory | 'ALL'>(() => {
+    const raw = initialSearchParams?.get('cat');
+    return raw && (VALID_MAIN_CATEGORIES as string[]).includes(raw) ? (raw as MainCategory) : 'ALL';
+  });
+  const [searchQuery, setSearchQuery] = useState<string>(() => initialSearchParams?.get('q') || '');
   const [showTopSearchBar, setShowTopSearchBar] = useState(true);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const topSearchInputRef = useRef<HTMLInputElement>(null);
@@ -590,7 +677,11 @@ function PublicApp({
   const [isFavoritesOnly, setIsFavoritesOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'grid' | 'compact'>('grid');
   const ADS_PER_PAGE = 48;
-  const [currentPage, setCurrentPage] = useState(1);
+  const [currentPage, setCurrentPage] = useState<number>(() => {
+    const raw = Number(initialSearchParams?.get('page'));
+    return Number.isInteger(raw) && raw >= 1 ? raw : 1;
+  });
+  const skipInitialPageResetRef = useRef(true);
 
   // Immobilier specific filters
   const [immoProvince, setImmoProvince] = useState('');
@@ -616,8 +707,8 @@ function PublicApp({
   const [globalTransaction, setGlobalTransaction] = useState<TransactionType | 'ALL'>('ALL');
   const [globalProvince, setGlobalProvince] = useState('');
   const [globalCity, setGlobalCity] = useState('');
-  const [priceMin, setPriceMin] = useState('');
-  const [priceMax, setPriceMax] = useState('');
+  const [priceMin, setPriceMin] = useState<string>(() => initialSearchParams?.get('pmin') || '');
+  const [priceMax, setPriceMax] = useState<string>(() => initialSearchParams?.get('pmax') || '');
 
   // Cours à domicile specific filters (Point 9)
   const [tutoringKind, setTutoringKind] = useState<TutoringAdKind | 'ALL'>('ALL');
@@ -638,7 +729,9 @@ function PublicApp({
   const [emploiCity, setEmploiCity] = useState('');
 
   // Coin VIP (Point 4)
-  const [isVipCornerActive, setIsVipCornerActive] = useState(false);
+  const [isVipCornerActive, setIsVipCornerActive] = useState<boolean>(
+    () => initialSearchParams?.get('vip') === '1'
+  );
 
   // Avis de recherche specific filters (Point 2)
   const [avisFilterCategory, setAvisFilterCategory] = useState<string>('ALL');
@@ -1138,7 +1231,11 @@ function PublicApp({
 
   // Feed Sort Mode: 'RECOMMENDED' | 'RECENT' | 'PRICE_ASC' | 'PRICE_DESC' | 'POPULAR'
   type CatalogSortOption = 'RECOMMENDED' | 'RECENT' | 'PRICE_ASC' | 'PRICE_DESC' | 'POPULAR';
-  const [feedSortMode, setFeedSortMode] = useState<CatalogSortOption>('RECOMMENDED');
+  const VALID_SORT_MODES: CatalogSortOption[] = ['RECOMMENDED', 'RECENT', 'PRICE_ASC', 'PRICE_DESC', 'POPULAR'];
+  const [feedSortMode, setFeedSortMode] = useState<CatalogSortOption>(() => {
+    const raw = initialSearchParams?.get('sort');
+    return raw && (VALID_SORT_MODES as string[]).includes(raw) ? (raw as CatalogSortOption) : 'RECOMMENDED';
+  });
 
   // Suggestions rapides de la barre de recherche (alignées sur les filtres globaux actifs, toutes rubriques)
   const searchSuggestions = useMemo(() => {
@@ -1149,7 +1246,7 @@ function PublicApp({
     const basePool = filterCatalogAds(
       ads,
       {
-        activeCategory: 'ALL',
+        activeCategory,
         searchQuery: '',
         isVipCornerActive,
         isFavoritesOnly,
@@ -1159,33 +1256,33 @@ function PublicApp({
         globalCity,
         priceMin,
         priceMax,
-        immoTransaction: 'ALL',
-        immoPropertyType: 'ALL',
-        immoProvince: '',
-        immoCity: '',
-        immoNeighborhood: '',
-        vehicleSubcategory: 'ALL',
-        vehicleBrand: '',
-        vehicleModel: '',
-        vehicleTransaction: 'ALL',
-        vehicleProvince: '',
-        vehicleCity: '',
-        bricCategory: 'ALL',
-        extraProvince: '',
-        extraCity: '',
-        emploiJobKind: 'ALL',
-        emploiJobType: 'ALL',
-        emploiProvince: '',
-        emploiCity: '',
-        tutoringKind: 'ALL',
-        tutoringSubject: 'ALL',
-        tutoringLevel: 'ALL',
-        tutoringProvince: '',
-        tutoringCity: '',
-        necroMinistry: 'ALL',
-        avisFilterCategory: 'ALL',
-        autresEmploisFilterSub: 'ALL',
-        eventFilterType: 'ALL',
+        immoTransaction,
+        immoPropertyType,
+        immoProvince,
+        immoCity,
+        immoNeighborhood,
+        vehicleSubcategory,
+        vehicleBrand,
+        vehicleModel,
+        vehicleTransaction,
+        vehicleProvince,
+        vehicleCity,
+        bricCategory,
+        extraProvince,
+        extraCity,
+        emploiJobKind,
+        emploiJobType,
+        emploiProvince,
+        emploiCity,
+        tutoringKind,
+        tutoringSubject,
+        tutoringLevel,
+        tutoringProvince,
+        tutoringCity,
+        necroMinistry,
+        avisFilterCategory,
+        autresEmploisFilterSub,
+        eventFilterType,
       },
       { showTestAds, favoriteIds: activeFavoriteIds }
     );
@@ -1208,6 +1305,33 @@ function PublicApp({
     globalCity,
     priceMin,
     priceMax,
+    immoTransaction,
+    immoPropertyType,
+    immoProvince,
+    immoCity,
+    immoNeighborhood,
+    vehicleSubcategory,
+    vehicleBrand,
+    vehicleModel,
+    vehicleTransaction,
+    vehicleProvince,
+    vehicleCity,
+    bricCategory,
+    extraProvince,
+    extraCity,
+    emploiJobKind,
+    emploiJobType,
+    emploiProvince,
+    emploiCity,
+    tutoringKind,
+    tutoringSubject,
+    tutoringLevel,
+    tutoringProvince,
+    tutoringCity,
+    necroMinistry,
+    avisFilterCategory,
+    autresEmploisFilterSub,
+    eventFilterType,
     activeFavoriteIds,
     personalizationTick,
   ]);
@@ -1332,8 +1456,12 @@ function PublicApp({
     showTestAds,
   ]);
 
-  // Réinitialiser la pagination dès qu'un filtre ou une recherche change
+  // Réinitialiser la pagination dès qu'un filtre ou une recherche change (préserve ?page=N au chargement initial)
   useEffect(() => {
+    if (skipInitialPageResetRef.current) {
+      skipInitialPageResetRef.current = false;
+      return;
+    }
     setCurrentPage(1);
   }, [
     activeCategory,
@@ -1692,6 +1820,7 @@ function PublicApp({
   }, [
     searchQuery,
     isVipCornerActive,
+    verifiedEmployerOnly,
     globalTransaction,
     globalProvince,
     globalCity,
@@ -1821,6 +1950,15 @@ function PublicApp({
 
   const handleConfirmLogout = async () => {
     await withGlobalLoading(async () => {
+      // Désinscrire ce navigateur des notifications push avant de fermer la session (appareil partagé)
+      if (auth.currentUser) {
+        try {
+          const { disableFcmWebPush } = await import('./utils/webPush');
+          await disableFcmWebPush(undefined, { disablePreference: false });
+        } catch (pushErr) {
+          console.warn('FCM unregister on logout error:', pushErr);
+        }
+      }
       try {
         await signOut(auth);
       } catch (e) {
@@ -1833,7 +1971,8 @@ function PublicApp({
       setGuestPreferencesHandled(false);
       setIsLogoutConfirmOpen(false);
       sessionStorage.clear();
-      // S20 : Purger les données utilisateur sensibles stockées dans localStorage lors de la déconnexion
+      // S20 & TRANS-01 : Purger les données utilisateur sensibles et préférences de navigation locales
+      clearLocalBrowsingPrefs();
       const logoutUid = currentUser?.id;
       try {
         const keysToRemove: string[] = [];
@@ -1845,6 +1984,8 @@ function PublicApp({
               k.startsWith('bizbooster_user_') ||
               (logoutUid && k === `bizbooster_seen_notifications_${logoutUid}`) ||
               k === 'bizbooster_guest_favorites' ||
+              k === 'bizbooster_guest_prefs_state_v1' ||
+              k === 'bizbooster_browsing_prefs_v1' ||
               k === 'bizbooster_interactions_today')
           ) {
             keysToRemove.push(k);
@@ -1852,6 +1993,8 @@ function PublicApp({
         }
         keysToRemove.forEach((k) => localStorage.removeItem(k));
       } catch {}
+      // MED-08 : Purger le cache persistant IndexedDB Firestore avant le rechargement complet
+      await clearLocalFirestoreCache();
       // Requirement 5: Reload page on logout to completely reset session and state
       window.location.reload();
     }, 'Déconnexion...');
@@ -2208,8 +2351,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
       paymentInfo.isFreeVip ||
       currentUser?.exemptFromPaymentAndKyc ||
       currentUser?.isExempt ||
-      isUserAdmin(currentUser) ||
-      currentUser?.subscriptionTier === 'BUSINESS'
+      (currentUser?.subscriptionTier === 'BUSINESS' &&
+        currentUser?.subscriptionExpiresAt &&
+        new Date(currentUser.subscriptionExpiresAt).getTime() > Date.now())
     );
 
     try {
@@ -2349,11 +2493,9 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
     setGlobalTransaction(next === 'OFFRE_EMPLOI' ? 'EMPLOYER' : 'ALL');
   };
 
+  // Décision métier #4 : la recherche filtre dans la catégorie active sans réinitialiser les filtres
   const handleSearchQueryChange = (nextVal: string) => {
     const isNowNonEmpty = nextVal.trim().length > 0;
-    if (prevSearchWasEmptyRef.current && isNowNonEmpty && activeCategory !== 'ALL') {
-      handleSelectCategory('ALL');
-    }
     prevSearchWasEmptyRef.current = !isNowNonEmpty;
     setSearchQuery(nextVal);
   };
@@ -2367,12 +2509,45 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
   const handleSubmitSearch = (submittedQuery: string) => {
     const trimmed = submittedQuery.trim();
     prevSearchWasEmptyRef.current = trimmed.length === 0;
-    if (trimmed.length > 0 && activeCategory !== 'ALL') {
-      handleSelectCategory('ALL');
-    }
     setSearchQuery(submittedQuery);
     scrollToCatalogResults();
   };
+
+  // SEARCH-04 : Synchronisation de l'état de recherche et des filtres principaux avec URLSearchParams
+  useEffect(() => {
+    if (typeof window === 'undefined' || companySlug || frontendTab !== 'catalog') return;
+    try {
+      const url = new URL(window.location.href);
+      const setOrDel = (key: string, val: string) => {
+        if (val) url.searchParams.set(key, val);
+        else url.searchParams.delete(key);
+      };
+      setOrDel('q', searchQuery.trim());
+      setOrDel('cat', activeCategory !== 'ALL' ? activeCategory : '');
+      setOrDel('sort', feedSortMode !== 'RECOMMENDED' ? feedSortMode : '');
+      setOrDel('page', currentPage > 1 ? String(currentPage) : '');
+      setOrDel('vip', isVipCornerActive ? '1' : '');
+      setOrDel('verified', verifiedEmployerOnly ? '1' : '');
+      setOrDel('pmin', priceMin.trim());
+      setOrDel('pmax', priceMax.trim());
+      const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+      const currUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextUrl !== currUrl) {
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
+    } catch {}
+  }, [
+    searchQuery,
+    activeCategory,
+    feedSortMode,
+    currentPage,
+    isVipCornerActive,
+    verifiedEmployerOnly,
+    priceMin,
+    priceMax,
+    companySlug,
+    frontendTab,
+  ]);
 
   const handleSelectSuggestionCategory = (cat: MainCategory) => {
     handleSelectCategory(cat);
@@ -2477,23 +2652,36 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
   };
 
   const handleNotificationNavigate = (notif: UserNotificationItem) => {
-    if (notif.companyId && (notif.type === 'EMPLOYER_APPROVED' || notif.type === 'EMPLOYER_INVITE')) {
-      if (notif.type === 'EMPLOYER_INVITE') {
-        setCompanySlug(null);
-        setDashboardInitialTab('NOTIFICATIONS');
-        setFrontendTab('user-dashboard');
-      } else {
-        handleOpenCompanyPage(notif.companyId);
-      }
+    // ANOM-05 : Aligner les noms de types sur ceux émis par le backend (companies.ts & moderation/index.ts)
+    if (
+      notif.companyId &&
+      (notif.type === 'EMPLOYER_VERIFIED' || notif.type === 'EMPLOYER_APPROVED')
+    ) {
+      handleOpenCompanyPage(notif.companyId);
       return;
     }
-    if (notif.type === 'JOB_APPLICATION_RECEIVED' || notif.type === 'JOB_APPLICATION_STATUS' || notif.type === 'ALERT_DIGEST') {
+    if (
+      notif.type === 'COMPANY_INVITE' ||
+      notif.type === 'EMPLOYER_INVITE' ||
+      notif.type === 'COMPANY_INVITE_ACCEPTED' ||
+      notif.type === 'COMPANY_INVITE_DECLINED' ||
+      notif.type === 'JOB_APPLICATION_RECEIVED' ||
+      notif.type === 'APPLICATION_STATUS_UPDATED' ||
+      notif.type === 'JOB_APPLICATION_STATUS' ||
+      notif.type === 'ALERT_DIGEST'
+    ) {
       setCompanySlug(null);
       setDashboardInitialTab('NOTIFICATIONS');
       setFrontendTab('user-dashboard');
       return;
     }
-    if (notif.type === 'SUBSCRIPTION_EXPIRING_SOON' || notif.type === 'SUBSCRIPTION_EXPIRED' || notif.type === 'QUOTA_EXHAUSTED') {
+    if (
+      notif.type === 'SUBSCRIPTION_EXPIRING_SOON' ||
+      notif.type === 'SUBSCRIPTION_EXPIRED' ||
+      notif.type === 'SUBSCRIPTION_ACTIVATED' ||
+      notif.type === 'BOOSTER_PACK_ACTIVATED' ||
+      notif.type === 'QUOTA_EXHAUSTED'
+    ) {
       setCompanySlug(null);
       setDashboardInitialTab('SUBSCRIPTIONS');
       setFrontendTab('user-dashboard');
@@ -2547,6 +2735,7 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
         totalActiveAdsCount={activeAdsCount}
         onSwitchToAdmin={onSwitchToAdmin}
         notifications={userNotifications}
+        unreadNotificationsCount={exactUnreadCount}
         onNotificationNavigate={handleNotificationNavigate}
         onOpenNotificationsTab={() => {
           setCompanySlug(null);
@@ -2709,6 +2898,20 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                   onSubmitSearch={handleSubmitSearch}
                   className="px-0 sm:px-0"
                 />
+                {activeCategory !== 'ALL' && searchQuery.trim().length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                    <span>
+                      Recherche filtrée dans <strong className="text-slate-900">{MAIN_CATEGORY_LABELS[activeCategory]}</strong>.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCategory('ALL')}
+                      className="font-bold text-emerald-700 hover:text-emerald-900 underline underline-offset-2 cursor-pointer"
+                    >
+                      Rechercher dans toutes les catégories
+                    </button>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:flex sm:flex-wrap sm:items-center sm:justify-between gap-2.5">
                   <button
                     type="button"
@@ -3677,6 +3880,8 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
                 initialTab={dashboardInitialTab}
                 notifications={userNotifications}
                 fcmVapidKey={fcmVapidKey}
+                hasMoreNotifications={userNotifications.length >= notifLimit && notifLimit < 200}
+                onLoadMoreNotifications={() => setNotifLimit((prev) => Math.min(200, prev + 40))}
                 onNotificationNavigate={handleNotificationNavigate}
                 onOpenCompanyPage={handleOpenCompanyPage}
               />
@@ -4161,6 +4366,8 @@ function cleanUndefined(obj: any, mapNullToDelete = false): any {
             onChangePriceMax={setPriceMax}
             isVipCornerActive={isVipCornerActive}
             onToggleVipCorner={() => setIsVipCornerActive(!isVipCornerActive)}
+            verifiedEmployerOnly={verifiedEmployerOnly}
+            onToggleVerifiedEmployerOnly={() => setVerifiedEmployerOnly((prev) => !prev)}
             onResetAllFilters={handleResetAllCategoryFilters}
           />
         )}

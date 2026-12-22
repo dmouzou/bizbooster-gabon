@@ -66,7 +66,9 @@ export const Step6Payment: React.FC<Step6PaymentProps> = ({
   // Cas 1: Exonération VIP ou Montant nul (Gratuit / Coupon 100%)
   if (isExempt || totalBillCalculated === 0) {
     const handleValidateZero = async () => {
-      if (!isExempt && appliedPromo) {
+      // PUB-05 : Passer par initiatePayment (flux serveur 0 FCFA) si promo OU boost demandé
+      // afin que le boost gratuit soit réellement décompté et attaché à l'annonce via resolveAdPayment.
+      if (isBoostFeatured || (!isExempt && appliedPromo)) {
         setSettlingZeroOrder(true);
         setZeroError(null);
         try {

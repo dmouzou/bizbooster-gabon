@@ -45,7 +45,7 @@ export const avisRechercheSchema: CategorySchema<AvisRechercheFormValues> = {
       name: 'avisEmergencyContact',
       label: 'Numéro d\'urgence famille / police',
       type: 'text',
-      placeholder: 'ex: +241 07 00 00 00',
+      placeholder: 'ex: +241 77 00 00 00',
     },
     {
       name: 'hasReward',

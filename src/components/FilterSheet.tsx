@@ -127,6 +127,8 @@ export interface FilterSheetProps {
   onChangePriceMax?: (val: string) => void;
   isVipCornerActive: boolean;
   onToggleVipCorner: () => void;
+  verifiedEmployerOnly?: boolean;
+  onToggleVerifiedEmployerOnly?: () => void;
 
   // Reset
   onResetAllFilters: () => void;
@@ -296,6 +298,8 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
   onChangePriceMax = () => {},
   isVipCornerActive,
   onToggleVipCorner,
+  verifiedEmployerOnly = false,
+  onToggleVerifiedEmployerOnly,
   onResetAllFilters,
 }) => {
   // Cascading locations for Immobilier
@@ -383,6 +387,38 @@ export const FilterSheet: React.FC<FilterSheetProps> = ({
             />
           </button>
         </div>
+
+        {/* Verified Employer Toggle (SEARCH-05) */}
+        {onToggleVerifiedEmployerOnly && (
+          <div className="bg-blue-50/70 border border-blue-200/90 rounded-xl p-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Check className="w-4 h-4 text-blue-600 shrink-0" />
+              <div>
+                <span className="text-xs font-bold text-blue-950 block">
+                  Employeurs vérifiés uniquement
+                </span>
+                <span className="text-[11px] text-blue-800">
+                  Entreprises et recruteurs certifiés
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={verifiedEmployerOnly}
+              onClick={onToggleVerifiedEmployerOnly}
+              className={`w-11 h-6 flex items-center rounded-full p-1 transition-colors cursor-pointer ${
+                verifiedEmployerOnly ? 'bg-blue-600' : 'bg-slate-300'
+              }`}
+            >
+              <div
+                className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${
+                  verifiedEmployerOnly ? 'translate-x-5' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+        )}
 
         {/* 1. IMMOBILIER */}
         {activeCategory === 'IMMOBILIER' && (

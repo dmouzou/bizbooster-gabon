@@ -38,8 +38,8 @@ import { CguModal } from './CguModal';
 import {
   normalizePhone,
   toE164,
-  toSmsE164,
   toSyntheticEmail,
+  formatDisplayPhone,
   detectOperator,
   isValidPhone,
   getAuthErrorMessage,
@@ -50,6 +50,10 @@ import {
   DEFAULT_ALLOWED_AUTH_COUNTRIES,
   sanitizeAllowedAuthCountries,
 } from '../utils/phone';
+import {
+  setPasswordResetInProgress,
+  setRegistrationInProgress,
+} from '../utils/authSession';
 
 interface PhoneAuthModalProps {
   isOpen: boolean;
@@ -61,6 +65,11 @@ interface PhoneAuthModalProps {
 
 const OTP_SESSION_STORAGE_KEY = 'bizbooster_otp_challenge_v1';
 
+const normalizeOtpPinLength = (raw: unknown): number => {
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 4 && num <= 8 ? num : 6;
+};
+
 interface StoredOtpChallenge {
   challengeId: string;
   mode: 'REGISTER' | 'FORGOT_PASSWORD';
@@ -68,6 +77,7 @@ interface StoredOtpChallenge {
   accountType?: 'INDIVIDUAL' | 'EMPLOYER';
   maskedPhone: string;
   pinLength: number;
+  cooldownEndsAt?: number;
   expiresAt: number;
 }
 
@@ -133,6 +143,8 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   const [otpCode, setOtpCode] = useState('');
   const [challengeId, setChallengeId] = useState<string | null>(null);
   const [maskedTargetPhone, setMaskedTargetPhone] = useState<string>('');
+  const [verifiedCountry, setVerifiedCountry] = useState<SupportedCountry | null>(null);
+  const [verifiedSyntheticEmail, setVerifiedSyntheticEmail] = useState<string | null>(null);
   const [pinLength, setPinLength] = useState<number>(6);
   const [fullName, setFullName] = useState('');
 
@@ -153,6 +165,10 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
   // Verrous & Refs
   const sendLockRef = useRef(false);
+  const verifyLockRef = useRef(false);
+  const loginLockRef = useRef(false);
+  const completeRegLockRef = useRef(false);
+  const resetLockRef = useRef(false);
   const otpInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -190,6 +206,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
   };
 
   useEffect(() => {
+    if (stage !== 1 || challengeId || verifiedCountry) return;
     if (!enabledCountries.includes(selectedCountry)) {
       const fallback = enabledCountries[0] || 'GA';
       setSelectedCountry(fallback);
@@ -198,7 +215,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       setSelectedProvince(countryRegions[0]?.name || '');
       setSelectedCity(countryRegions[0]?.cities[0]?.name || '');
     }
-  }, [enabledCountries, selectedCountry]);
+  }, [enabledCountries, selectedCountry, stage, challengeId, verifiedCountry]);
 
   const handlePhoneChange = (val: string) => {
     const detected = detectCountryFromPhone(val);
@@ -207,6 +224,15 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       const countryRegions = COUNTRY_LOCATIONS[detected] || [];
       setSelectedProvince(countryRegions[0]?.name || '');
       setSelectedCity(countryRegions[0]?.cities[0]?.name || '');
+    } else if (detected && !enabledCountries.includes(detected)) {
+      const info = COUNTRIES[detected];
+      setErrorMessage(
+        authMode === 'LOGIN'
+          ? `La connexion pour ${info.name} (${info.dialCode}) n'est pas activée actuellement.`
+          : `L'authentification par SMS pour ${info.name} (${info.dialCode}) n'est pas activée actuellement.`
+      );
+      setContactPhone(val);
+      return;
     }
     setContactPhone(val);
   };
@@ -230,18 +256,23 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     const stored = readStoredChallenge();
     if (stored && !challengeId && stage === 1) {
       setAuthMode(stored.mode);
-      setSelectedCountry(
-        enabledCountries.includes(stored.country) ? stored.country : enabledCountries[0] || 'GA'
-      );
+      // Conserver le pays réel du challenge restauré (même avant le chargement complet de public_config)
+      const restoredCountry = COUNTRIES[stored.country] ? stored.country : enabledCountries[0] || 'GA';
+      setSelectedCountry(restoredCountry);
       if (stored.accountType === 'EMPLOYER' || stored.accountType === 'INDIVIDUAL') {
         setAccountSection(stored.accountType);
       }
       setChallengeId(stored.challengeId);
       setMaskedTargetPhone(stored.maskedPhone);
-      setPinLength(stored.pinLength === 4 ? 4 : 6);
+      setPinLength(normalizeOtpPinLength(stored.pinLength));
+      if (typeof stored.cooldownEndsAt === 'number') {
+        setResendTimer(Math.max(0, Math.ceil((stored.cooldownEndsAt - Date.now()) / 1000)));
+      } else {
+        setResendTimer(0);
+      }
       setStage(2);
     }
-  }, [isOpen, challengeId, stage]);
+  }, [isOpen, challengeId, stage, enabledCountries]);
 
   const clearChallengeState = () => {
     setChallengeId(null);
@@ -250,8 +281,14 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     writeStoredChallenge(null);
   };
 
-  const handleModalClose = async () => {
-    if ((stage === 3 || stage === 4) && auth.currentUser) {
+  const handleModalClose = async (options?: { preserveSession?: boolean }) => {
+    // LOW-04 : Empêcher la fermeture manuelle (signOut concurrent) pendant une opération critique en cours
+    if (isLoading && !options?.preserveSession) {
+      return;
+    }
+    setRegistrationInProgress(false);
+    setPasswordResetInProgress(false);
+    if (!options?.preserveSession && (stage === 3 || stage === 4) && auth.currentUser) {
       try {
         await signOut(auth);
       } catch (e) {
@@ -271,6 +308,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     setTermsAccepted(false);
     setPassword('');
     setConfirmPassword('');
+    setShowPassword(false);
+    setVerifiedCountry(null);
+    setVerifiedSyntheticEmail(null);
     clearChallengeState();
     setErrorMessage(null);
     setSuccessNotice(null);
@@ -278,10 +318,15 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     setAuthMode(initialMode === 'REGISTER' ? 'REGISTER' : 'LOGIN');
     setIsLoading(false);
     sendLockRef.current = false;
-    setSelectedCountry('GA');
-    const gaRegions = COUNTRY_LOCATIONS.GA || [];
-    setSelectedProvince(gaRegions[0]?.name || 'Estuaire');
-    setSelectedCity(gaRegions[0]?.cities[0]?.name || 'Libreville');
+    verifyLockRef.current = false;
+    loginLockRef.current = false;
+    completeRegLockRef.current = false;
+    resetLockRef.current = false;
+    const defaultCountry = enabledCountries[0] || 'GA';
+    setSelectedCountry(defaultCountry);
+    const defaultRegions = COUNTRY_LOCATIONS[defaultCountry] || [];
+    setSelectedProvince(defaultRegions[0]?.name || '');
+    setSelectedCity(defaultRegions[0]?.cities[0]?.name || '');
 
     onClose();
   };
@@ -319,7 +364,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
     setErrorMessage(null);
     setSuccessNotice(null);
 
-    const smsE164 = toSmsE164(contactPhone, selectedCountry);
+    const canonicalE164 = toE164(contactPhone, selectedCountry);
     const targetMode = modeOverride || (authMode === 'FORGOT_PASSWORD' ? 'FORGOT_PASSWORD' : 'REGISTER');
 
     try {
@@ -329,21 +374,24 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         mode: targetMode,
       });
 
-      const resolvedPinLen = res.pinLength === 4 ? 4 : 6;
+      const resolvedPinLen = normalizeOtpPinLength(res.pinLength);
+      const cooldownSec = res.cooldownSeconds || 30;
+      const displayTarget = formatDisplayPhone(contactPhone, selectedCountry) || res.maskedPhone || canonicalE164;
       setChallengeId(res.challengeId);
-      setMaskedTargetPhone(res.maskedPhone || smsE164);
+      setMaskedTargetPhone(res.maskedPhone || canonicalE164);
       setPinLength(resolvedPinLen);
-      setResendTimer(res.cooldownSeconds || 30);
+      setResendTimer(cooldownSec);
       writeStoredChallenge({
         challengeId: res.challengeId,
         mode: targetMode,
         country: selectedCountry,
         accountType: accountSection,
-        maskedPhone: res.maskedPhone || smsE164,
+        maskedPhone: res.maskedPhone || canonicalE164,
         pinLength: resolvedPinLen,
+        cooldownEndsAt: Date.now() + cooldownSec * 1000,
         expiresAt: Date.now() + 10 * 60 * 1000,
       });
-      setSuccessNotice(`Code de confirmation SMS envoyé au ${smsE164}.`);
+      setSuccessNotice(`Code de confirmation SMS envoyé au ${displayTarget}.`);
       return true;
     } catch (err: any) {
       console.error('Erreur envoi OTP SMS Infobip:', err);
@@ -377,9 +425,22 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
     try {
       const res = await resendInfobipOtp({ challengeId });
+      const resolvedPinLen = res.pinLength !== undefined ? normalizeOtpPinLength(res.pinLength) : pinLength;
+      const cooldownSec = res.cooldownSeconds || 30;
       setChallengeId(res.challengeId);
-      setResendTimer(res.cooldownSeconds || 30);
+      setPinLength(resolvedPinLen);
+      setResendTimer(cooldownSec);
       setOtpCode('');
+      writeStoredChallenge({
+        challengeId: res.challengeId,
+        mode: authMode === 'FORGOT_PASSWORD' ? 'FORGOT_PASSWORD' : 'REGISTER',
+        country: selectedCountry,
+        accountType: accountSection,
+        maskedPhone: maskedTargetPhone || toE164(contactPhone, selectedCountry),
+        pinLength: resolvedPinLen,
+        cooldownEndsAt: Date.now() + cooldownSec * 1000,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      });
       setSuccessNotice('Un nouveau code de confirmation SMS vient d’être envoyé.');
     } catch (err: any) {
       console.error('Erreur renvoi OTP SMS Infobip:', err);
@@ -400,15 +461,25 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
    */
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginLockRef.current || isLoading) return;
     setErrorMessage(null);
     setSuccessNotice(null);
 
     const digitsToLogin = normalizePhone(contactPhone, selectedCountry);
     const countryInfo = COUNTRIES[selectedCountry];
 
-    if (!digitsToLogin || digitsToLogin.length < countryInfo.digitsLength) {
+    if (!isValidPhone(digitsToLogin, selectedCountry)) {
       setErrorMessage(
         `Numéro ${countryInfo.name.toLowerCase()} invalide (${countryInfo.digitsLength} chiffres requis).`
+      );
+      return;
+    }
+
+    const detectedLoginCountry = detectCountryFromPhone(contactPhone);
+    if (detectedLoginCountry && !enabledCountries.includes(detectedLoginCountry)) {
+      const info = COUNTRIES[detectedLoginCountry];
+      setErrorMessage(
+        `La connexion pour ${info.name} (${info.dialCode}) n'est pas activée actuellement.`
       );
       return;
     }
@@ -418,18 +489,20 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       return;
     }
 
+    loginLockRef.current = true;
     setIsLoading(true);
 
     try {
       const syntheticEmail = toSyntheticEmail(digitsToLogin, selectedCountry);
       await signInWithEmailAndPassword(auth, syntheticEmail, password);
       httpsCallable(functions, 'logAuthActivity')({ eventType: 'USER_LOGIN' }).catch(() => {});
-      handleModalClose();
+      await handleModalClose({ preserveSession: true });
     } catch (err: unknown) {
       console.error('Erreur connexion:', err);
       setErrorMessage(getAuthErrorMessage(err, selectedCountry));
     } finally {
       setIsLoading(false);
+      loginLockRef.current = false;
     }
   };
 
@@ -454,7 +527,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
    */
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (verifyLockRef.current || isLoading) return;
     setErrorMessage(null);
+    setSuccessNotice(null);
 
     const cleanCode = otpCode.replace(/\D/g, '');
     if (cleanCode.length < pinLength) {
@@ -468,6 +543,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       return;
     }
 
+    verifyLockRef.current = true;
     setIsLoading(true);
 
     try {
@@ -486,7 +562,34 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         setContactPhone(verifyRes.e164);
       }
 
-      await signInWithCustomToken(auth, verifyRes.customToken);
+      // Aligner le pays et l'e-mail synthétique sur la réponse autoritative du serveur
+      const serverCountry =
+        verifyRes.country && COUNTRIES[verifyRes.country as SupportedCountry]
+          ? (verifyRes.country as SupportedCountry)
+          : detectCountryFromPhone(verifyRes.e164) || selectedCountry;
+      setVerifiedCountry(serverCountry);
+      setVerifiedSyntheticEmail(verifyRes.syntheticEmail || null);
+      if (serverCountry !== selectedCountry) {
+        setSelectedCountry(serverCountry);
+        const countryRegions = COUNTRY_LOCATIONS[serverCountry] || [];
+        setSelectedProvince(countryRegions[0]?.name || '');
+        setSelectedCity(countryRegions[0]?.cities[0]?.name || '');
+      }
+
+      if (authMode === 'REGISTER') {
+        setRegistrationInProgress(true);
+      } else if (authMode === 'FORGOT_PASSWORD') {
+        setPasswordResetInProgress(true);
+      }
+      try {
+        await signInWithCustomToken(auth, verifyRes.customToken);
+      } catch (signInErr) {
+        setRegistrationInProgress(false);
+        setPasswordResetInProgress(false);
+        clearChallengeState();
+        setStage(1);
+        throw signInErr;
+      }
       clearChallengeState();
 
       if (authMode === 'REGISTER') {
@@ -504,9 +607,20 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       }
     } catch (err: any) {
       console.error('Erreur confirmation OTP SMS Infobip:', err);
+      const code = String(err?.code || '').toLowerCase();
+      if (
+        code.includes('failed-precondition') ||
+        code.includes('deadline-exceeded') ||
+        code.includes('resource-exhausted') ||
+        code.includes('not-found') ||
+        code.includes('already-exists')
+      ) {
+        clearChallengeState();
+      }
       setErrorMessage(err?.message || 'Code de vérification incorrect ou expiré.');
     } finally {
       setIsLoading(false);
+      verifyLockRef.current = false;
     }
   };
 
@@ -515,7 +629,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
    */
   const handleCompleteRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (completeRegLockRef.current || isLoading) return;
     setErrorMessage(null);
+    setSuccessNotice(null);
 
     if (!fullName.trim()) {
       setErrorMessage(
@@ -560,54 +676,30 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       return;
     }
 
+    completeRegLockRef.current = true;
     setIsLoading(true);
 
     try {
       const user = auth.currentUser;
       if (!user) {
-        throw new Error('SESSION_LOST');
+        setRegistrationInProgress(false);
+        setErrorMessage('Votre session de vérification a expiré. Veuillez recommencer.');
+        setStage(1);
+        return;
       }
 
       const phoneFallback = contactPhone || user.phoneNumber || '';
-      const digitsForReg = normalizePhone(phoneFallback, selectedCountry);
-      const emailCred = EmailAuthProvider.credential(
-        toSyntheticEmail(digitsForReg, selectedCountry),
-        password
-      );
-
-      try {
-        await linkWithCredential(user, emailCred);
-      } catch (linkErr: unknown) {
-        const code = (linkErr as { code?: string })?.code;
-        const isCurrentLinked =
-          code === 'auth/provider-already-linked' ||
-          user.email === toSyntheticEmail(digitsForReg, selectedCountry) ||
-          user.providerData.some(
-            (p) =>
-              p.email === toSyntheticEmail(digitsForReg, selectedCountry) ||
-              p.providerId === 'password'
-          );
-
-        if (
-          code === 'auth/email-already-in-use' ||
-          code === 'auth/provider-already-linked' ||
-          code === 'auth/credential-already-in-use'
-        ) {
-          if (!isCurrentLinked) {
-            setErrorMessage('Ce numéro possède déjà un compte. Connectez-vous.');
-            return;
-          }
-        } else if (code === 'auth/weak-password') {
-          setErrorMessage('Mot de passe trop faible (6 caractères minimum).');
-          return;
-        } else {
-          throw linkErr;
-        }
-      }
-
+      const effectiveCountry =
+        verifiedCountry || detectCountryFromPhone(phoneFallback) || selectedCountry;
+      const digitsForReg = normalizePhone(phoneFallback, effectiveCountry);
+      const syntheticEmail =
+        verifiedSyntheticEmail ||
+        user.email ||
+        toSyntheticEmail(digitsForReg, effectiveCountry);
       const nowIso = new Date().toISOString();
-      const primaryE164 = toE164(digitsForReg, selectedCountry);
+      const primaryE164 = toE164(digitsForReg, effectiveCountry);
 
+      // 1. Upload du justificatif Employeur AVANT toute modification Auth (évite les états partiels en cas d'échec réseau)
       let employerFields: Record<string, unknown> = {
         accountType: 'INDIVIDUAL',
         isEmployerAccount: false,
@@ -632,9 +724,11 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
           finalFileName
         );
         const rawCompPhone = (companyPhone.trim() || primaryE164).trim();
-        const normalizedCompanyE164 = rawCompPhone.startsWith('+')
-          ? rawCompPhone
-          : toE164(normalizePhone(rawCompPhone, selectedCountry), selectedCountry);
+        const compDetected = detectCountryFromPhone(rawCompPhone) || effectiveCountry;
+        const normalizedCompanyE164 = toE164(
+          normalizePhone(rawCompPhone, compDetected),
+          compDetected
+        );
 
         employerFields = {
           accountType: 'EMPLOYER',
@@ -649,10 +743,41 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         };
       }
 
+      // 2. Lier l'identifiant email/mot de passe (ou mettre à jour si déjà lié lors d'une tentative précédente)
+      const emailCred = EmailAuthProvider.credential(syntheticEmail, password);
+      try {
+        await linkWithCredential(user, emailCred);
+      } catch (linkErr: unknown) {
+        const code = (linkErr as { code?: string })?.code;
+        const isCurrentLinked =
+          code === 'auth/provider-already-linked' ||
+          user.email === syntheticEmail ||
+          user.providerData.some(
+            (p) => p.email === syntheticEmail || p.providerId === 'password'
+          );
+
+        if (
+          code === 'auth/email-already-in-use' ||
+          code === 'auth/provider-already-linked' ||
+          code === 'auth/credential-already-in-use'
+        ) {
+          if (!isCurrentLinked) {
+            setErrorMessage('Ce numéro possède déjà un compte. Connectez-vous.');
+            return;
+          }
+          await updatePassword(user, password);
+        } else if (code === 'auth/weak-password') {
+          setErrorMessage('Mot de passe trop faible (6 caractères minimum).');
+          return;
+        } else {
+          throw linkErr;
+        }
+      }
+
       await setDoc(doc(db, 'users', user.uid), {
         name: fullName.trim(),
-        country: selectedCountry,
-        operator: selectedCountry === 'GA' ? detectOperator(digitsForReg) : null,
+        country: effectiveCountry,
+        operator: effectiveCountry === 'GA' ? detectOperator(digitsForReg) : null,
         role: 'USER',
         termsAccepted: true,
         termsVersion: CGU_METADATA.version,
@@ -673,13 +798,15 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       } catch {
         // ignore storage errors
       }
+      setRegistrationInProgress(false);
 
-      handleModalClose();
+      await handleModalClose({ preserveSession: true });
     } catch (err: unknown) {
       console.error('Erreur finalisation inscription:', err);
       setErrorMessage(getAuthErrorMessage(err, selectedCountry));
     } finally {
       setIsLoading(false);
+      completeRegLockRef.current = false;
     }
   };
 
@@ -688,7 +815,9 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
    */
   const handleCompleteResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (resetLockRef.current || isLoading) return;
     setErrorMessage(null);
+    setSuccessNotice(null);
 
     if (!password || password.length < 6) {
       setErrorMessage('Mot de passe trop faible (6 caractères minimum).');
@@ -700,6 +829,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       return;
     }
 
+    resetLockRef.current = true;
     setIsLoading(true);
 
     try {
@@ -712,7 +842,6 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
       try {
         await updatePassword(user, password);
-        httpsCallable(functions, 'logUserPasswordChanged')().catch(() => {});
       } catch (upErr: unknown) {
         const code = (upErr as { code?: string })?.code;
         if (code === 'auth/requires-recent-login') {
@@ -723,21 +852,56 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         throw upErr;
       }
 
-      setSuccessNotice('Votre mot de passe a été mis à jour avec succès.');
-      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = setTimeout(() => {
-        closeTimerRef.current = null;
-        handleModalClose();
-      }, 1200);
+      // Rafraîchir le jeton pour garantir un auth_time récent côté serveur
+      await user.getIdToken(true).catch(() => {});
+
+      // Journalise la modification et révoque toutes les anciennes sessions (refresh tokens)
+      let sessionsRevoked = false;
+      let revocationWarning = false;
+      try {
+        const revRes = await httpsCallable<void, { success: boolean; sessionsRevoked?: boolean }>(
+          functions,
+          'logUserPasswordChanged'
+        )();
+        sessionsRevoked = Boolean(revRes?.data?.sessionsRevoked);
+      } catch (logErr) {
+        console.warn('logUserPasswordChanged non bloquant:', logErr);
+        revocationWarning = true;
+      }
+
+      // Option (B) : déconnecter explicitement et inviter à se reconnecter avec le nouveau mot de passe
+      setPasswordResetInProgress(false);
+      try {
+        await signOut(auth);
+      } catch (signOutErr) {
+        console.warn('signOut après réinitialisation mot de passe:', signOutErr);
+      }
+
+      clearChallengeState();
+      setPassword('');
+      setConfirmPassword('');
+      setShowPassword(false);
+      setVerifiedCountry(null);
+      setVerifiedSyntheticEmail(null);
+      setAuthMode('LOGIN');
+      setStage(1);
+      setSuccessNotice(
+        sessionsRevoked
+          ? 'Mot de passe mis à jour et anciennes sessions déconnectées. Connectez-vous avec votre nouveau mot de passe.'
+          : revocationWarning
+            ? "Mot de passe mis à jour. Attention : la déconnexion immédiate des autres appareils n'a pas pu être confirmée ; reconnectez-vous et vérifiez vos appareils."
+            : 'Mot de passe mis à jour. Connectez-vous avec votre nouveau mot de passe.'
+      );
     } catch (err: unknown) {
       console.error('Erreur mise à jour mot de passe:', err);
       setErrorMessage(getAuthErrorMessage(err, selectedCountry));
     } finally {
       setIsLoading(false);
+      resetLockRef.current = false;
     }
   };
 
-  // Gestion des cases OTP (collage, navigation clavier, mobile friendly)
+  // Gestion des cases OTP à positions fixes (suppression au milieu sans décaler les chiffres suivants)
   const handleOtpDigitChange = (index: number, rawValue: string) => {
     const digitsOnly = rawValue.replace(/\D/g, '');
     if (digitsOnly.length > 1) {
@@ -748,10 +912,12 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
       return;
     }
 
-    const chars = otpCode.padEnd(pinLength, ' ').split('');
-    chars[index] = digitsOnly;
-    const nextCode = chars.join('').replace(/\s/g, '').slice(0, pinLength);
-    setOtpCode(nextCode);
+    const chars = Array.from({ length: pinLength }, (_, i) => {
+      const ch = otpCode[i];
+      return ch && /\d/.test(ch) ? ch : ' ';
+    });
+    chars[index] = digitsOnly || ' ';
+    setOtpCode(chars.join(''));
 
     if (digitsOnly && index < pinLength - 1) {
       otpInputRefs.current[index + 1]?.focus();
@@ -760,10 +926,14 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
   const handleOtpDigitKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Backspace') {
-      if (!otpCode[index] && index > 0) {
+      const currentDigit = otpCode[index] && /\d/.test(otpCode[index]) ? otpCode[index] : '';
+      if (!currentDigit && index > 0) {
         e.preventDefault();
-        const chars = otpCode.split('');
-        chars[index - 1] = '';
+        const chars = Array.from({ length: pinLength }, (_, i) => {
+          const ch = otpCode[i];
+          return ch && /\d/.test(ch) ? ch : ' ';
+        });
+        chars[index - 1] = ' ';
         setOtpCode(chars.join(''));
         otpInputRefs.current[index - 1]?.focus();
       }
@@ -848,7 +1018,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
 
   if (!isOpen) return null;
 
-  const displayPhone = contactPhone ? toSmsE164(contactPhone, selectedCountry) : maskedTargetPhone;
+  const displayPhone = contactPhone ? formatDisplayPhone(contactPhone, selectedCountry) : maskedTargetPhone;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto animate-in fade-in duration-200">
@@ -857,14 +1027,15 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
         <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-emerald-950 text-white p-6 relative">
           <button
             type="button"
-            onClick={handleModalClose}
+            onClick={() => handleModalClose()}
+            disabled={isLoading}
             aria-label="Fermer la fenêtre d'authentification"
-            className="absolute top-5 right-5 text-slate-400 hover:text-white p-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
+            className="absolute top-5 right-5 text-slate-400 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed p-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
 
-          <div className="flex items-center gap-2 mb-2">
+          <div className="flex flex-wrap items-center gap-2 mb-2 pr-9">
             <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1.5">
               <span>Authentification Annonceur</span>
               <span className="opacity-60">•</span>
@@ -1158,7 +1329,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
                         detectedOp === 'AIRTEL' ? 'bg-red-100 text-red-700' : 'bg-blue-100 text-blue-700'
                       }`}
                     >
-                      {detectedOp === 'AIRTEL' ? 'Airtel Gabon (074, 076, 077)' : 'Moov Africa Gabon (060, 062, 065, 066)'}
+                      {detectedOp === 'AIRTEL' ? 'Airtel Gabon (74, 76, 77)' : 'Moov Africa Gabon (60, 62, 65, 66)'}
                     </span>
                   </div>
                 )}
@@ -1302,7 +1473,7 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
                 <label className="sr-only" htmlFor="otp-digit-0">
                   Code de vérification SMS à {pinLength} chiffres
                 </label>
-                <div className="flex items-center justify-center gap-2 sm:gap-2.5" onPaste={handleOtpPaste}>
+                <div className="flex items-center justify-center gap-1.5 sm:gap-2.5" onPaste={handleOtpPaste}>
                   {Array.from({ length: pinLength }).map((_, idx) => (
                     <input
                       key={idx}
@@ -1314,11 +1485,11 @@ export const PhoneAuthModal: React.FC<PhoneAuthModalProps> = ({
                       inputMode="numeric"
                       autoComplete={idx === 0 ? 'one-time-code' : 'off'}
                       maxLength={idx === 0 ? pinLength : 1}
-                      value={otpCode[idx] || ''}
+                      value={otpCode[idx] && /\d/.test(otpCode[idx]) ? otpCode[idx] : ''}
                       onChange={(e) => handleOtpDigitChange(idx, e.target.value)}
                       onKeyDown={(e) => handleOtpDigitKeyDown(idx, e)}
                       aria-label={`Chiffre ${idx + 1} du code SMS`}
-                      className="w-11 h-13 sm:w-12 sm:h-14 text-center text-xl sm:text-2xl font-black bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 focus:outline-hidden transition-all"
+                      className="w-10 h-12 sm:w-12 sm:h-14 text-center text-lg sm:text-2xl font-black bg-slate-50 border border-slate-300 rounded-xl text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 focus:outline-hidden transition-all"
                       autoFocus={idx === 0}
                     />
                   ))}

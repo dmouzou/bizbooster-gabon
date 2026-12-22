@@ -144,7 +144,7 @@ export const Step2Photos: React.FC<Step2PhotosProps> = ({
             Galerie Photos de l'annonce (facultatif)
           </h3>
           <p className="text-[11px] text-slate-500 mt-0.5">
-            Format WebP optimisé automatiquement (max 1280px). Sans photo, une illustration adaptée à votre annonce est affichée.
+            Format WebP optimisé automatiquement (résolution native préservée, métadonnées EXIF retirées). Sans photo, une illustration adaptée à votre annonce est affichée.
           </p>
         </div>
         <div className="text-right shrink-0">

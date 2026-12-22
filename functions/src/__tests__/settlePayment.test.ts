@@ -203,6 +203,33 @@ describe("Attribution transactionnelle (Phase 4)", () => {
     expect(userDoc?.subscriptionTier).toBe("STANDARD");
   });
 
+  it("accepte un montant myPvit supérieur incluant des frais opérateur et enregistre operatorFeesReceived", async () => {
+    const payRef = "PAY_TEST_MYPVIT_FEES";
+    await db.collection("payments").doc(payRef).set({
+      reference: payRef,
+      gateway: "mypvit",
+      userId: testUid,
+      productId: "SUB_PRO",
+      amount: 29000,
+      status: "PENDING",
+      attributed: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    const res = await settlePayment(payRef, {
+      status: "SUCCESS",
+      gateway: "mypvit",
+      amountReceived: 29650,
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.status).toBe("SUCCESS");
+    expect(res.attributed).toBe(true);
+
+    const payDoc = (await db.collection("payments").doc(payRef).get()).data();
+    expect(payDoc?.operatorFeesReceived).toBe(650);
+  });
+
   it("Lot 2 acceptance: annonce PENDING_REVIEW non réactivable par settlePayment AD_EXTEND", async () => {
     const adId = "ad_test_pending_review_extend";
     await db.collection("ads").doc(adId).set({

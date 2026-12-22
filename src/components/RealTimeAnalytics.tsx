@@ -1,4 +1,6 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect, useCallback } from 'react';
+import { httpsCallable } from 'firebase/functions';
+import { functions } from '../services/firebase';
 import {
   BarChart,
   Bar,
@@ -19,11 +21,50 @@ import {
   DollarSign,
   Users,
   Layers,
+  RefreshCw,
+  Calendar,
+  Tag,
 } from 'lucide-react';
 import { Ad, UserProfile, MainCategory, isUserAdmin } from '../types';
 import { formatFCFA } from '../utils/formatters';
 import { GABON_PROVINCES } from '../data/gabonLocations';
 import { isTestAd } from '../utils/ads';
+
+interface AdminBiMetricsResponse {
+  grossRevenueFcfa: number;
+  refundedAmountFcfa: number;
+  netRevenueFcfa: number;
+  refundedCount: number;
+  totalDiscountsFcfa: number;
+  confirmedCount: number;
+  needsReviewCount: number;
+  failedCount: number;
+  pendingCount: number;
+  sandboxExcludedCount: number;
+  byProduct: Record<string, { count: number; amountFcfa: number }>;
+  advertisersCount: number;
+  bannedUsersCount: number;
+  activeVerifiedEmployersCount: number;
+  promotions: {
+    totalPromos: number;
+    activePromos: number;
+    totalCoupons: number;
+    activeCoupons: number;
+    expiredPromos: number;
+    unusedCoupons: number;
+    items: Array<{
+      id: string;
+      kind: string;
+      name: string;
+      code: string | null;
+      uses: number;
+      discountFcfa: number;
+      revenueFcfa: number;
+      refunds: number;
+    }>;
+  };
+  computedAt: string;
+}
 
 interface RealTimeAnalyticsProps {
   ads: Ad[];
@@ -45,22 +86,51 @@ export const OFFICIAL_CATEGORIES: { key: MainCategory; label: string; color: str
 
 function isTestOrSandboxPayment(p: any, testAdIds: Set<string>): boolean {
   if (!p) return true;
-  if (p.isTest === true || p.isSandbox === true) return true;
+  if (p.isTest === true || p.isSandbox === true || p.isSandboxTest === true) return true;
+  if (p.productId === 'SANDBOX_TEST') return true;
   const env = String(p.environment || p.mode || '').toUpperCase();
   if (env === 'SANDBOX' || env === 'TEST') return true;
   const ref = String(p.reference || p.id || '').toUpperCase();
-  if (ref.startsWith('TEST-') || ref.startsWith('SBX-') || ref.startsWith('DEMO-')) return true;
+  if (ref.startsWith('TEST-') || ref.startsWith('SBX') || ref.startsWith('DEMO-')) return true;
   if (p.adId && testAdIds.has(String(p.adId))) return true;
   if (p.metadata?.adId && testAdIds.has(String(p.metadata.adId))) return true;
   return false;
 }
 
 export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users = [], payments }) => {
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [biMetrics, setBiMetrics] = useState<AdminBiMetricsResponse | null>(null);
+  const [biLoading, setBiLoading] = useState(false);
+
+  const loadBiMetrics = useCallback(async () => {
+    setBiLoading(true);
+    try {
+      const fn = httpsCallable<
+        { dateFrom?: string; dateTo?: string },
+        AdminBiMetricsResponse
+      >(functions, 'getAdminBiMetrics');
+      const res = await fn({
+        ...(dateFrom ? { dateFrom } : {}),
+        ...(dateTo ? { dateTo } : {}),
+      });
+      setBiMetrics(res.data);
+    } catch (err) {
+      console.warn('getAdminBiMetrics fallback local:', err);
+    } finally {
+      setBiLoading(false);
+    }
+  }, [dateFrom, dateTo]);
+
+  useEffect(() => {
+    loadBiMetrics();
+  }, [loadBiMetrics]);
+
   // Filtrer les annonces de test partout (I-01)
   const testAdIds = useMemo(() => new Set(ads.filter((ad) => isTestAd(ad)).map((ad) => ad.id)), [ads]);
   const realAds = useMemo(() => ads.filter((ad) => !isTestAd(ad)), [ads]);
 
-  // 1. KPI réels sans annonces de test
+  // 1. KPI réels sans annonces de test (priorité à l'agrégation serveur Q-09)
   const kpis = useMemo(() => {
     let active = 0;
     let pending = 0;
@@ -89,16 +159,27 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
     });
 
     const hasPaymentsFeed = Array.isArray(payments) && payments.length > 0;
-    const totalRevenue = hasPaymentsFeed
+    const localRevenue = hasPaymentsFeed
       ? payments
           .filter((p) => p?.status === 'SUCCESS' && !isTestOrSandboxPayment(p, testAdIds))
           .reduce((acc, p) => acc + (Number(p?.amount) || 0), 0)
       : adPaidRevenue;
 
-    const nonStaffUsers = users.filter((u) => !isUserAdmin(u));
-    const advertisersCount = users.length > 0
-      ? nonStaffUsers.length
+    const totalRevenue = biMetrics ? biMetrics.netRevenueFcfa : localRevenue;
+
+    const localAdvertisersCount = users.length > 0
+      ? users.filter((u) => !isUserAdmin(u) && u.isBanned !== true).length
       : new Set(realAds.map((a) => a.contactPhone || a.contactName)).size;
+
+    const advertisersCount = biMetrics ? biMetrics.advertisersCount : localAdvertisersCount;
+    const activeVerifiedEmployers = biMetrics
+      ? biMetrics.activeVerifiedEmployersCount
+      : users.filter(
+          (u) =>
+            !u.isBanned &&
+            !u.isEmployerBadgePaused &&
+            (u.isVerifiedEmployer === true || u.businessVerificationStatus === 'VERIFIED')
+        ).length;
 
     return {
       totalAds: realAds.length,
@@ -106,15 +187,20 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
       pending,
       rejected,
       totalRevenue,
+      grossRevenue: biMetrics?.grossRevenueFcfa ?? localRevenue,
+      refundedAmount: biMetrics?.refundedAmountFcfa ?? 0,
+      totalDiscounts: biMetrics?.totalDiscountsFcfa ?? 0,
+      hasServerBi: Boolean(biMetrics),
       hasPaymentsFeed,
       totalViews,
       totalCatalogValue,
       totalVente,
       totalLocation,
       advertisersCount,
+      activeVerifiedEmployers,
       testAdsCount: ads.length - realAds.length,
     };
-  }, [ads, realAds, testAdIds, users, payments]);
+  }, [ads, realAds, testAdIds, users, payments, biMetrics]);
 
   // 2. Répartition par Province (9 Provinces) sans repli forcé sur Estuaire (I-01)
   const provinceChartData = useMemo(() => {
@@ -247,16 +333,55 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
             </p>
           </div>
 
-          <div className="flex items-center gap-3 bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/10 shrink-0">
-            <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
-              <Users className="w-5 h-5" />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 bg-white/10 backdrop-blur-md px-3 py-2 rounded-2xl border border-white/10 text-[11px]">
+              <Calendar className="w-3.5 h-3.5 text-emerald-300" />
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                aria-label="Date de début"
+                className="bg-transparent text-white outline-hidden text-[11px]"
+              />
+              <span className="text-slate-400">→</span>
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                aria-label="Date de fin"
+                className="bg-transparent text-white outline-hidden text-[11px]"
+              />
+              {(dateFrom || dateTo) && (
+                <button
+                  type="button"
+                  onClick={() => { setDateFrom(''); setDateTo(''); }}
+                  className="text-amber-300 font-bold hover:underline ml-1 cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={loadBiMetrics}
+                disabled={biLoading}
+                className="ml-1 p-1 rounded-lg bg-white/10 hover:bg-white/20 cursor-pointer disabled:opacity-50"
+                title="Actualiser l'agrégation serveur"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${biLoading ? 'animate-spin' : ''}`} />
+              </button>
             </div>
-            <div>
-              <div className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
-                Annonceurs Inscrits
+
+            <div className="flex items-center gap-3 bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/10 shrink-0">
+              <div className="p-2 rounded-xl bg-emerald-500/20 text-emerald-400">
+                <Users className="w-5 h-5" />
               </div>
-              <div className="text-xl font-black text-white font-mono">
-                {kpis.advertisersCount} profil{kpis.advertisersCount > 1 ? 's' : ''}
+              <div>
+                <div className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">
+                  Annonceurs actifs (hors admins/bannis)
+                </div>
+                <div className="text-xl font-black text-white font-mono">
+                  {kpis.advertisersCount} • <span className="text-sm text-emerald-300">{kpis.activeVerifiedEmployers} empl.</span>
+                </div>
               </div>
             </div>
           </div>
@@ -291,14 +416,18 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
           <div className="flex items-center justify-between text-slate-500 text-xs font-semibold mb-1">
-            <span>Recettes Mobile Money</span>
+            <span>Recettes Nettes Encaissées</span>
             <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
           </div>
           <div className="text-xl sm:text-2xl font-black text-emerald-700 font-mono">
             {formatFCFA(kpis.totalRevenue)}
           </div>
           <p className="text-[11px] text-slate-500 font-medium mt-1">
-            {kpis.hasPaymentsFeed ? 'Transactions validées (collection payments)' : 'Airtel Money & Moov Money'}
+            {kpis.hasServerBi
+              ? `Brut ${formatFCFA(kpis.grossRevenue)} · Remb. ${formatFCFA(kpis.refundedAmount)} · Remises ${formatFCFA(kpis.totalDiscounts)}`
+              : kpis.hasPaymentsFeed
+                ? 'Transactions validées (hors tests/Sandbox)'
+                : 'Airtel Money & Moov Money'}
           </p>
         </div>
 
@@ -487,6 +616,95 @@ export const RealTimeAnalytics: React.FC<RealTimeAnalyticsProps> = ({ ads, users
           </div>
         </div>
       </div>
+
+      {/* Promotions & Coupons BI Summary (Q-09 / serveur) */}
+      {biMetrics && (
+        <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-extrabold text-sm sm:text-base text-slate-900 flex items-center gap-2">
+                <Tag className="w-4 h-4 text-amber-600" />
+                <span>Synthèse Financière, Promotions & Coupons (Serveur)</span>
+              </h3>
+              <p className="text-xs text-slate-500">
+                Agrégation complète hors plafond 150 paiements — {biMetrics.sandboxExcludedCount} test(s) Sandbox exclu(s).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 text-[11px] font-bold">
+              <span className="bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
+                Confirmés : {biMetrics.confirmedCount}
+              </span>
+              <span className="bg-amber-50 text-amber-800 border border-amber-200 px-2.5 py-1 rounded-full">
+                À vérifier : {biMetrics.needsReviewCount}
+              </span>
+              <span className="bg-rose-50 text-rose-800 border border-rose-200 px-2.5 py-1 rounded-full">
+                Remboursés : {biMetrics.refundedCount}
+              </span>
+              <span className="bg-slate-100 text-slate-700 px-2.5 py-1 rounded-full">
+                Échoués : {biMetrics.failedCount} · Attente : {biMetrics.pendingCount}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <span className="text-slate-500 font-bold block">Promotions actives</span>
+              <span className="text-lg font-black text-slate-900">{biMetrics.promotions.activePromos} / {biMetrics.promotions.totalPromos}</span>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <span className="text-slate-500 font-bold block">Coupons actifs</span>
+              <span className="text-lg font-black text-slate-900">{biMetrics.promotions.activeCoupons} / {biMetrics.promotions.totalCoupons}</span>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <span className="text-slate-500 font-bold block">Expirés</span>
+              <span className="text-lg font-black text-amber-700">{biMetrics.promotions.expiredPromos}</span>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
+              <span className="text-slate-500 font-bold block">Coupons inutilisés</span>
+              <span className="text-lg font-black text-slate-700">{biMetrics.promotions.unusedCoupons}</span>
+            </div>
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-3">
+              <span className="text-amber-800 font-bold block">Remises accordées</span>
+              <span className="text-base font-black text-amber-900">{formatFCFA(biMetrics.totalDiscountsFcfa)}</span>
+            </div>
+            <div className="bg-rose-50 border border-rose-200 rounded-xl p-3">
+              <span className="text-rose-800 font-bold block">Remboursements</span>
+              <span className="text-base font-black text-rose-900">{formatFCFA(biMetrics.refundedAmountFcfa)}</span>
+            </div>
+          </div>
+
+          {biMetrics.promotions.items.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 text-slate-500 uppercase text-[10px] font-black">
+                  <tr>
+                    <th className="px-3 py-2">Offre / Code</th>
+                    <th className="px-3 py-2">Type</th>
+                    <th className="px-3 py-2">Utilisations</th>
+                    <th className="px-3 py-2">Remises accordées</th>
+                    <th className="px-3 py-2">CA associé</th>
+                    <th className="px-3 py-2">Rembours.</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {biMetrics.promotions.items.slice(0, 10).map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-3 py-2 font-bold text-slate-900">
+                        {item.name} {item.code ? <code className="ml-1 font-mono bg-slate-100 px-1.5 py-0.5 rounded">{item.code}</code> : null}
+                      </td>
+                      <td className="px-3 py-2">{item.kind === 'COUPON' ? 'Coupon' : 'Promo auto'}</td>
+                      <td className="px-3 py-2 font-mono">{item.uses}</td>
+                      <td className="px-3 py-2 font-mono text-amber-700">{formatFCFA(item.discountFcfa)}</td>
+                      <td className="px-3 py-2 font-mono text-emerald-700">{formatFCFA(item.revenueFcfa)}</td>
+                      <td className="px-3 py-2 font-mono text-rose-700">{item.refunds}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

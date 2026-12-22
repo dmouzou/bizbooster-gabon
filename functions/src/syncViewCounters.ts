@@ -18,6 +18,7 @@ export async function syncAdViewCounters(
   const counterEntries: Array<{
     adId: string;
     views: number;
+    impressions: number;
     whatsappClicks: number;
     phoneClicks: number;
     portalClicks: number;
@@ -27,13 +28,15 @@ export async function syncAdViewCounters(
     const data = counterDoc.data() || {};
     const rawViews = data.views;
     const views = typeof rawViews === "number" && Number.isFinite(rawViews) && rawViews >= 0 ? rawViews : -1;
+    const impressions = typeof data.impressions === "number" && Number.isFinite(data.impressions) && data.impressions >= 0 ? data.impressions : 0;
     const whatsappClicks = typeof data.whatsappClicks === "number" && data.whatsappClicks >= 0 ? data.whatsappClicks : 0;
     const phoneClicks = typeof data.phoneClicks === "number" && data.phoneClicks >= 0 ? data.phoneClicks : 0;
     const portalClicks = typeof data.portalClicks === "number" && data.portalClicks >= 0 ? data.portalClicks : 0;
-    if (views >= 0 || whatsappClicks > 0 || phoneClicks > 0 || portalClicks > 0) {
+    if (views >= 0 || impressions > 0 || whatsappClicks > 0 || phoneClicks > 0 || portalClicks > 0) {
       counterEntries.push({
         adId: counterDoc.id,
         views: Math.max(0, views),
+        impressions,
         whatsappClicks,
         phoneClicks,
         portalClicks,
@@ -67,6 +70,9 @@ export async function syncAdViewCounters(
 
       if (entry.views > (typeof existing.viewsCount === "number" ? existing.viewsCount : 0)) {
         payload.viewsCount = entry.views;
+      }
+      if (entry.impressions > (typeof existing.impressionsCount === "number" ? existing.impressionsCount : 0)) {
+        payload.impressionsCount = entry.impressions;
       }
       if (entry.whatsappClicks > (typeof existing.whatsappClicks === "number" ? existing.whatsappClicks : 0)) {
         payload.whatsappClicks = entry.whatsappClicks;

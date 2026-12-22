@@ -7,9 +7,10 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { doc, collection, updateDoc, deleteField } from 'firebase/firestore';
+import { doc, collection, getDoc, setDoc, updateDoc, deleteField } from 'firebase/firestore';
 import { storage, auth, db } from '../services/firebase';
-import { previewQuote, PreviewQuoteResult } from '../services/payment';
+import { attachAdPayment, previewQuote, PreviewQuoteResult } from '../services/payment';
+import { sanitizeAdForCreation } from '../utils/ads';
 import { AppAlertModal, AlertModalConfig } from './AppAlertModal';
 import {
   Ad,
@@ -735,7 +736,17 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
     return simultaneousAdsCount >= maxQuota && maxQuota < 10;
   }, [isExempt, simultaneousAdsCount, maxQuota]);
 
-  const selectedTierToBuy: 'PRO' | 'ELITE' | 'BUSINESS' = 'PRO';
+  // PUB-04 : Choisir dynamiquement le palier immédiatement supérieur au forfait actif
+  const selectedTierToBuy: 'PRO' | 'ELITE' | 'BUSINESS' = useMemo(() => {
+    const hasActiveSub = Boolean(
+      currentUser?.subscriptionExpiresAt &&
+      new Date(currentUser.subscriptionExpiresAt).getTime() > Date.now()
+    );
+    const activeTier = hasActiveSub ? currentUser?.subscriptionTier : 'STANDARD';
+    if (activeTier === 'PRO') return 'ELITE';
+    if (activeTier === 'ELITE') return 'BUSINESS';
+    return 'PRO';
+  }, [currentUser?.subscriptionTier, currentUser?.subscriptionExpiresAt]);
 
   // Live Devis preview + coupon code
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
@@ -998,7 +1009,7 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         }
       } else {
         if (!contactPhone.trim() || phoneDigits.length < 8 || phoneDigits.length > 15) {
-          setMediaError('Veuillez renseigner un numéro de téléphone valide (8 chiffres minimum, ex. 077 00 11 22).');
+          setMediaError('Veuillez renseigner un numéro de téléphone valide (8 chiffres minimum, ex. 77 00 11 22).');
           return;
         }
       }
@@ -1162,6 +1173,123 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
           setUploadProgressText('');
         }
       }
+      // PUB-02 : Créer/actualiser le brouillon PENDING_PAYMENT avant d'ouvrir l'étape de paiement
+      // pour que settlePayment puisse le promouvoir atomiquement vers PENDING_REVIEW même si l'onglet se ferme.
+      const uid = auth.currentUser?.uid || currentUser?.id;
+      const needsServerPayment =
+        !isExempt && (totalBillCalculated > 0 || Boolean(serverQuote?.appliedPromo) || isBoostFeatured);
+      if (uid && needsServerPayment) {
+        setIsSubmitting(true);
+        try {
+          const adRef = doc(db, 'ads', preGeneratedAdId);
+          const existingSnap = await getDoc(adRef);
+          const currentStatus = existingSnap.exists() ? String(existingSnap.data()?.status || '') : '';
+          if (currentStatus === 'PENDING_REVIEW' || currentStatus === 'ACTIVE') {
+            // Déjà payée et promue côté serveur
+            setCreatedAd({ id: preGeneratedAdId, ...(existingSnap.data() as any) });
+            setStep(7);
+            return;
+          }
+
+          const draftAd = buildAdPayload({
+            id: preGeneratedAdId,
+            title,
+            mainCategory,
+            transactionType,
+            jobKind,
+            propertyType,
+            province,
+            city,
+            neighborhood,
+            vehicleCategory,
+            vehicleBrand,
+            vehicleModel,
+            bricCategory,
+            domesticJobType,
+            tutoringKind,
+            tutoringSubject,
+            tutoringLevel,
+            necroMinistry,
+            necroDeceasedName,
+            necroCeremonyDate,
+            necroCeremonyLocation,
+            necroFuneralProgram,
+            necroFamilyContact,
+            avisCategory,
+            avisTargetName,
+            avisLastSeenDate,
+            avisLastSeenLocation,
+            avisEmergencyContact,
+            avisRewardAmount,
+            eventType,
+            eventDate,
+            eventTime,
+            eventVenue,
+            eventOrganizer,
+            eventDressCode,
+            autresEmploisSubCategory,
+            autresEmploisProfession,
+            autresEmploisContractType,
+            autresEmploisExperience,
+            cvUrl: cvDataUrl && !cvDataUrl.startsWith('blob:') && !cvDataUrl.startsWith('data:') ? cvDataUrl : undefined,
+            cvFileName,
+            cvFileType,
+            cvFileSize,
+            cvVisibility,
+            price,
+            priceMax,
+            priceUnit,
+            description,
+            images: photos
+              .map((p) => p.url)
+              .filter((u) => Boolean(u) && !u.startsWith('blob:') && !u.startsWith('data:')),
+            videoUrl:
+              hasVideo && videoPreviewUrl && !videoPreviewUrl.startsWith('blob:') && !videoPreviewUrl.startsWith('data:')
+                ? videoPreviewUrl
+                : undefined,
+            contactPhone,
+            contactPhones: isEmployerVerified
+              ? [
+                  ...(contactPhone.trim() ? [contactPhone.trim()] : []),
+                  ...extraContactPhones.map((p) => p.trim()).filter(Boolean),
+                ].slice(0, 3)
+              : undefined,
+            applicationPortalUrl:
+              isEmployerVerified && applicationPortalUrl.trim()
+                ? sanitizeHttpsUrl(applicationPortalUrl.trim()) || undefined
+                : undefined,
+            contactName,
+            durationDays,
+            createdAt: new Date().toISOString(),
+            userId: uid,
+          });
+          const safeDraft = sanitizeAdForCreation(draftAd);
+          delete safeDraft.paymentReference;
+
+          if (!existingSnap.exists()) {
+            await setDoc(adRef, {
+              ...safeDraft,
+              userId: uid,
+              status: 'PENDING_PAYMENT',
+              createdAt: safeDraft.createdAt || new Date().toISOString(),
+            });
+          } else if (currentStatus === 'PENDING_PAYMENT') {
+            await updateDoc(adRef, {
+              ...safeDraft,
+              status: 'PENDING_PAYMENT',
+            });
+          }
+        } catch (draftErr: any) {
+          console.warn('Impossible de pré-enregistrer le brouillon PENDING_PAYMENT:', draftErr);
+          setMediaError(
+            draftErr?.message ||
+              "Impossible de préparer votre annonce avant le paiement. Vérifiez votre connexion et réessayez."
+          );
+          return;
+        } finally {
+          setIsSubmitting(false);
+        }
+      }
       setStep(6);
       return;
     }
@@ -1319,7 +1447,8 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         createdAt: now.toISOString(),
         userId: currentUser?.id || auth.currentUser?.uid,
         paymentReference:
-          !isExempt && (totalBillCalculated > 0 || Boolean(serverQuote?.appliedPromo))
+          !isExempt &&
+          (totalBillCalculated > 0 || Boolean(serverQuote?.appliedPromo) || isBoostFeatured)
             ? paymentInfo.transactionRef
             : undefined,
       });
@@ -1337,8 +1466,33 @@ const PublishAdModalContent: React.FC<PublishAdModalProps> = ({
         await onUpdateUser?.(updatesToUser);
       }
 
-      await onAdPublished(newAd);
-      setCreatedAd(newAd);
+      // PUB-02 : Si le serveur (settlePayment) a déjà promu l'annonce en PENDING_REVIEW/ACTIVE,
+      // ne pas la réécrire côté client (ce que firestore.rules refuserait).
+      const adRef = doc(db, 'ads', preGeneratedAdId);
+      const existingSnap = await getDoc(adRef);
+      if (existingSnap.exists()) {
+        const existingStatus = String(existingSnap.data()?.status || '');
+        if (existingStatus === 'PENDING_REVIEW' || existingStatus === 'ACTIVE') {
+          setCreatedAd({ ...newAd, ...(existingSnap.data() as any), id: preGeneratedAdId });
+        } else if (
+          existingStatus === 'PENDING_PAYMENT' &&
+          !isExempt &&
+          (totalBillCalculated > 0 || Boolean(serverQuote?.appliedPromo) || isBoostFeatured) &&
+          paymentInfo.transactionRef
+        ) {
+          await attachAdPayment({
+            adId: preGeneratedAdId,
+            paymentReference: paymentInfo.transactionRef,
+          });
+          setCreatedAd({ ...newAd, id: preGeneratedAdId, status: 'PENDING_REVIEW' });
+        } else {
+          await onAdPublished(newAd);
+          setCreatedAd(newAd);
+        }
+      } else {
+        await onAdPublished(newAd);
+        setCreatedAd(newAd);
+      }
       setStep(7);
 
       if (currentUser?.id) {

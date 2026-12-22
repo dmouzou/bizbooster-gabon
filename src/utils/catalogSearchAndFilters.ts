@@ -27,7 +27,7 @@ export function normalizeSearchText(str: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/(?:^|\s)(?:qu|[cdjlmnst])['’`]/gi, ' ')
-    .replace(/['’`\-_/.,;:!?()[\]{}"«»]+/g, ' ')
+    .replace(/['’`\-_/.,;:!?()[\]{}"«»*+@#$%^&~|<>=\\]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -192,9 +192,27 @@ function matchesTokenWithLightPlural(
   text: string,
   token: string,
   allowFuzzy = false,
-  allowPrefix45 = false
+  allowPrefix45 = false,
+  precomputed?: { padded: string; words: string[]; longWords: string[] }
 ): boolean {
   if (!token) return true;
+  if (precomputed) {
+    if (precomputed.padded.includes(` ${token} `)) return true;
+    if (hasPhraseSynonymMatch(text, token)) return true;
+    const words = precomputed.words;
+    if (words.some((w) => singleWordMatches(w, token, false, allowPrefix45))) return true;
+    if (allowFuzzy && token.length >= 4) {
+      const maxDist = token.length >= 7 ? 2 : 1;
+      if (precomputed.longWords.some((w) => damerauLevenshteinWithin(w, token, maxDist))) {
+        return true;
+      }
+    }
+    const syns = SEARCH_SYNONYMS[token];
+    if (syns) {
+      return syns.some((syn) => words.some((w) => singleWordMatches(w, syn, false, allowPrefix45)));
+    }
+    return false;
+  }
   if (hasPhraseSynonymMatch(text, token)) return true;
   const words = text.split(' ').filter(Boolean);
   if (words.some((w) => singleWordMatches(w, token, allowFuzzy, allowPrefix45))) return true;
@@ -265,15 +283,43 @@ export function getAdSearchableFields(ad: Ad): string[] {
     ad.autresEmploisData?.profession || '',
     ad.autresEmploisData?.contractType || '',
     ad.autresEmploisData?.experienceYears || '',
-    ad.autresEmploisData?.jobDocFileName || '',
     ad.eventData?.eventType || '',
     ad.eventData?.venue || '',
     ad.eventData?.organizer || '',
     ad.eventData?.eventDate || '',
     ad.eventData?.dressCode || '',
-    ad.cvFileName || '',
     ad.cvFileType || '',
   ];
+}
+
+interface AdSearchIndex {
+  fingerprint: string;
+  fullText: string;
+  padded: string;
+  words: string[];
+  longWords: string[];
+}
+
+const adSearchIndexCache = new WeakMap<Ad, AdSearchIndex>();
+
+function getAdSearchIndex(ad: Ad): AdSearchIndex {
+  const fingerprint = `${ad.updatedAt || ''}|${ad.title || ''}|${ad.description?.length || 0}`;
+  const cached = adSearchIndexCache.get(ad);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached;
+  }
+  const fullText = normalizeSearchText(getAdSearchableFields(ad).join(' '));
+  const words = fullText ? fullText.split(' ') : [];
+  const longWords = words.filter((w) => w.length >= 4);
+  const entry: AdSearchIndex = {
+    fingerprint,
+    fullText,
+    padded: ` ${fullText} `,
+    words,
+    longWords,
+  };
+  adSearchIndexCache.set(ad, entry);
+  return entry;
 }
 
 export function doesAdMatchSearchQuery(
@@ -289,9 +335,9 @@ export function doesAdMatchSearchQuery(
 
   const allowPrefix45 = options?.allowPrefix45 === true;
   const allowFuzzy = options?.allowFuzzy ?? true;
-  const fullText = normalizeSearchText(getAdSearchableFields(ad).join(' '));
+  const idx = getAdSearchIndex(ad);
   return tokens.every((token) =>
-    matchesTokenWithLightPlural(fullText, token, allowFuzzy, allowPrefix45)
+    matchesTokenWithLightPlural(idx.fullText, token, allowFuzzy, allowPrefix45, idx)
   );
 }
 
@@ -333,8 +379,6 @@ export function scoreAdSearchRelevance(ad: Ad, rawQuery: string): number {
     ad.autresEmploisData?.subCategory || '',
     ad.autresEmploisData?.profession || '',
     ad.autresEmploisData?.contractType || '',
-    ad.autresEmploisData?.jobDocFileName || '',
-    ad.cvFileName || '',
     ad.eventData?.eventType || '',
     ad.eventData?.venue || '',
     ad.eventData?.organizer || '',

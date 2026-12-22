@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { observeAdImpression } from '../utils/impressionTracking';
 import {
   MapPin,
   Phone,
@@ -70,6 +71,11 @@ const AdCardComponent: React.FC<AdCardProps> = ({
   };
 
   const isDemoAd = isTestAd(ad);
+  const cardRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (isDemoAd || ad.status !== 'ACTIVE') return;
+    return observeAdImpression(cardRef.current, ad.id);
+  }, [ad.id, ad.status, isDemoAd]);
   const primaryPhone = isDemoAd ? '' : getAdContactPhones(ad)[0] || '';
   const portalHref = isDemoAd ? null : sanitizeHttpsUrl(ad.applicationPortalUrl);
 
@@ -108,6 +114,7 @@ const AdCardComponent: React.FC<AdCardProps> = ({
 
   return (
     <article
+      ref={cardRef}
       onClick={handleCardClick}
       id={`ad-card-${ad.id}`}
       className={`group cursor-pointer bg-white rounded-2xl border transition-all duration-200 overflow-hidden flex flex-col hover:shadow-lg active:scale-[0.99] select-none ${

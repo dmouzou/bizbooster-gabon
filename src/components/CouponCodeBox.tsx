@@ -24,6 +24,10 @@ export const CouponCodeBox: React.FC<CouponCodeBoxProps> = ({
 }) => {
   const [draftCode, setDraftCode] = useState(appliedCode);
 
+  React.useEffect(() => {
+    setDraftCode(appliedCode);
+  }, [appliedCode]);
+
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
     const cleaned = draftCode.trim().toUpperCase();
@@ -103,18 +107,25 @@ export const CouponCodeBox: React.FC<CouponCodeBoxProps> = ({
       )}
 
       {!error && appliedPromo && appliedPromo.discountFcfa > 0 && (
-        <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-            <span className="truncate">
-              {appliedPromo.kind === 'COUPON' && appliedPromo.code
-                ? `Coupon ${appliedPromo.code}`
-                : appliedPromo.name}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span className="truncate">
+                {appliedPromo.kind === 'COUPON' && appliedPromo.code
+                  ? `Coupon ${appliedPromo.code}`
+                  : appliedPromo.name}
+              </span>
+            </div>
+            <span className="font-black text-emerald-700 shrink-0">
+              -{formatFCFA(appliedPromo.discountFcfa)}
             </span>
           </div>
-          <span className="font-black text-emerald-700 shrink-0">
-            -{formatFCFA(appliedPromo.discountFcfa)}
-          </span>
+          {appliedPromo.overrideNotice && (
+            <div className="text-[11px] font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-2 leading-snug">
+              {appliedPromo.overrideNotice}
+            </div>
+          )}
         </div>
       )}
     </div>

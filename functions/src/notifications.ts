@@ -3,10 +3,62 @@ import {onCall, HttpsError} from "firebase-functions/v2/https";
 import {FieldValue, Firestore, Timestamp, Transaction, getFirestore} from "firebase-admin/firestore";
 import {getMessaging} from "firebase-admin/messaging";
 import {ALLOWED_CORS_ORIGINS} from "./securityHelpers";
+import {assertNotBanned} from "./adminAuth";
 
 export const NOTIFICATION_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export const MAX_ALERT_SUBSCRIPTIONS_PER_USER = 20;
 export const MAX_PUSH_TOKENS_PER_USER = 10;
+
+export type PushNotificationCategory =
+  | "payments"
+  | "ads"
+  | "subscriptions"
+  | "alerts"
+  | "applications"
+  | "account";
+
+export const ALL_PUSH_CATEGORIES: PushNotificationCategory[] = [
+  "payments",
+  "ads",
+  "subscriptions",
+  "alerts",
+  "applications",
+  "account",
+];
+
+/**
+ * Mappe un type de notification métier vers sa catégorie de préférence Web Push (Q1-C).
+ */
+export function resolvePushCategory(type: string): PushNotificationCategory {
+  const t = String(type || "").toUpperCase();
+  if (t.startsWith("PAYMENT_")) return "payments";
+  if (t.startsWith("SUBSCRIPTION_") || t === "AD_BOOST_EXPIRED" || t === "BOOST_ACTIVATED" || t === "BOOSTER_PACK_ACTIVATED" || t === "QUOTA_EXHAUSTED") {
+    return "subscriptions";
+  }
+  if (t === "ALERT_DIGEST") return "alerts";
+  if (t.includes("APPLICATION") || t.startsWith("COMPANY_") || t.startsWith("EMPLOYER_PROOF_") || t === "EMPLOYER_BADGE_PAUSED") {
+    return "applications";
+  }
+  if (t.startsWith("AD_") || t.startsWith("EXTENSION_")) return "ads";
+  return "account";
+}
+
+/**
+ * Construit le lien de redirection cible pour les notifications Web Push (ANOM-07).
+ */
+export function buildPushTargetUrl(data?: Record<string, string>): string {
+  const d = data || {};
+  if (d.adId) {
+    return `/?ad=${encodeURIComponent(d.adId)}`;
+  }
+  if (d.companyId && d.type === "EMPLOYER_VERIFIED") {
+    return `/entreprise/${encodeURIComponent(d.companyId)}`;
+  }
+  if (d.targetType === "SUBSCRIPTION" || d.type?.startsWith("SUBSCRIPTION_") || d.type === "QUOTA_EXHAUSTED") {
+    return "/?tab=subscriptions";
+  }
+  return "/?tab=notifications";
+}
 
 const CALLABLE_OPTIONS = {
   cors: ALLOWED_CORS_ORIGINS,
@@ -122,12 +174,16 @@ export async function safeWriteUserNotification(
         title: String(docData.title),
         body: String(docData.message),
         tag: params.collapseTag || String(docData.notifId),
+        category: resolvePushCategory(String(docData.type)),
         data: {
+          notifId: String(docData.id),
           type: String(docData.type),
           targetType: String(docData.targetType || ""),
           targetId: String(docData.targetId || ""),
           adId: String(docData.adId || ""),
+          companyId: String(docData.companyId || ""),
           subscriptionId: String(docData.subscriptionId || ""),
+          applicationId: String(docData.applicationId || ""),
         },
       });
     }
@@ -166,20 +222,37 @@ export async function safeWriteAdminNotification(
 }
 
 /**
- * Envoie une notification FCM Web Push si l'utilisateur a activé `browserPushEnabled`
- * et possède au moins un jeton valide dans `push_tokens`.
+ * Envoie une notification FCM Web Push si l'utilisateur a activé `browserPushEnabled`,
+ * autorisé la catégorie correspondante (Q1-C), et possède au moins un jeton valide dans `push_tokens`.
  */
 export async function sendFcmPushToUser(
   db: Firestore,
   userId: string,
-  payload: {title: string; body: string; tag?: string; data?: Record<string, string>}
+  payload: {
+    title: string;
+    body: string;
+    tag?: string;
+    category?: PushNotificationCategory;
+    data?: Record<string, string>;
+  }
 ): Promise<{sent: number; pruned: number}> {
   if (!userId) return {sent: 0, pruned: 0};
   try {
     const userSnap = await db.collection("users").doc(userId).get();
     if (!userSnap.exists) return {sent: 0, pruned: 0};
     const userData = userSnap.data() || {};
-    if (userData.isBanned || userData.notificationPreferences?.browserPushEnabled !== true) {
+    const prefs = userData.notificationPreferences;
+    if (userData.isBanned || prefs?.browserPushEnabled !== true) {
+      return {sent: 0, pruned: 0};
+    }
+
+    // Q1 (C) : Respect des préférences granulaires par catégorie (défaut = activé si non renseigné)
+    const category = payload.category || resolvePushCategory(payload.data?.type || "");
+    const categoryPrefs =
+      prefs?.categories && typeof prefs.categories === "object"
+        ? (prefs.categories as Record<string, unknown>)
+        : null;
+    if (categoryPrefs && categoryPrefs[category] === false) {
       return {sent: 0, pruned: 0};
     }
 
@@ -199,19 +272,31 @@ export async function sendFcmPushToUser(
     });
     if (tokens.length === 0) return {sent: 0, pruned: 0};
 
+    const title = cleanText(payload.title, 100);
+    const body = cleanText(payload.body, 220);
+    const tag = payload.tag || "bizbooster";
+    const dataPayload: Record<string, string> = {
+      ...(payload.data || {}),
+      title,
+      body,
+      tag,
+    };
+    const targetUrl = buildPushTargetUrl(dataPayload);
+
+    // ANOM-07 : Payload data-only pour un contrôle complet via onBackgroundMessage / notificationclick
+    // dans firebase-messaging-sw.js (sans enveloppe FCM_MSG ni double affichage), + fcmOptions.link.
     const res = await getMessaging().sendEachForMulticast({
       tokens: tokens.map((t) => t.token),
-      notification: {
-        title: cleanText(payload.title, 100),
-        body: cleanText(payload.body, 220),
+      data: {
+        ...dataPayload,
+        url: targetUrl,
       },
-      data: payload.data || {},
       webpush: {
-        notification: {
-          tag: payload.tag || "bizbooster",
-          renotify: true,
-          icon: "/pwa-192x192.png",
-          badge: "/pwa-192x192.png",
+        headers: {
+          Urgency: category === "payments" || category === "account" ? "high" : "normal",
+        },
+        fcmOptions: {
+          link: targetUrl,
         },
       },
     });
@@ -316,8 +401,12 @@ export async function upsertAggregatedAlertNotification(
         ? `Dernière : ${cleanText(sampleTitle, 100)}`
         : "Ouvrez BizBooster pour découvrir les nouveautés.",
       tag: notifId,
+      category: "alerts",
       data: {
+        notifId: `${userId}_${notifId}`,
         type: "ALERT_DIGEST",
+        targetType: "ALERT",
+        targetId: subscriptionId,
         subscriptionId,
       },
     });
@@ -507,70 +596,97 @@ export async function runHourlyAlertDigests(db: Firestore, nowMs = Date.now()): 
     return {checkedAds: 0, alertsNotified: 0, totalMatches: 0};
   }
 
-  const adsSnap = await db
-    .collection("ads")
-    .where("status", "==", "ACTIVE")
-    .where("publishedAt", ">", lastRunIso)
-    .orderBy("publishedAt", "asc")
-    .limit(500)
-    .get();
+  // Pagination pour ne perdre aucune annonce si >500 annonces publiées en 1h (ANOM-27)
+  const newAds: Array<Record<string, any>> = [];
+  let lastAdDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+  const maxPages = 10;
+  for (let page = 0; page < maxPages; page++) {
+    let q = db
+      .collection("ads")
+      .where("status", "==", "ACTIVE")
+      .where("publishedAt", ">", lastRunIso)
+      .orderBy("publishedAt", "asc")
+      .limit(500);
+    if (lastAdDoc) q = q.startAfter(lastAdDoc);
+    const snap = await q.get();
+    if (snap.empty) break;
+    snap.docs.forEach((d) => newAds.push({id: d.id, ...(d.data() || {})}));
+    lastAdDoc = snap.docs[snap.docs.length - 1];
+    if (snap.size < 500) break;
+  }
 
   await stateRef.set({lastRunAt: nowIso, updatedAt: nowIso}, {merge: true});
-  if (adsSnap.empty) {
+  if (newAds.length === 0) {
     return {checkedAds: 0, alertsNotified: 0, totalMatches: 0};
   }
 
-  const newAds = adsSnap.docs.map((d) => ({id: d.id, ...(d.data() || {})})) as Array<Record<string, any>>;
-  const subsSnap = await db
-    .collection("alert_subscriptions")
-    .where("isActive", "==", true)
-    .limit(2000)
-    .get();
+  const bannedCache = new Map<string, boolean>();
+  const isUserEligible = async (uid: string): Promise<boolean> => {
+    if (bannedCache.has(uid)) return !bannedCache.get(uid);
+    const uSnap = await db.collection("users").doc(uid).get();
+    const ineligible = !uSnap.exists || uSnap.data()?.isBanned === true;
+    bannedCache.set(uid, ineligible);
+    return !ineligible;
+  };
 
   let alertsNotified = 0;
   let totalMatches = 0;
+  let lastSubDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
 
-  for (const subDoc of subsSnap.docs) {
-    const sub = subDoc.data() || {};
-    const userId = String(sub.userId || "");
-    if (!userId) continue;
-    const filters = sanitizeAlertFilters(sub.filters);
-    const matches = newAds.filter(
-      (ad) => ad.userId !== userId && matchesAlertSubscription(ad, filters)
-    );
-    if (matches.length === 0) continue;
+  for (let page = 0; page < 20; page++) {
+    let sq = db
+      .collection("alert_subscriptions")
+      .where("isActive", "==", true)
+      .limit(500);
+    if (lastSubDoc) sq = sq.startAfter(lastSubDoc);
+    const subsSnap = await sq.get();
+    if (subsSnap.empty) break;
 
-    alertsNotified++;
-    totalMatches += matches.length;
-    await upsertAggregatedAlertNotification(db, {
-      userId,
-      subscriptionId: subDoc.id,
-      label: String(sub.label || "Votre alerte"),
-      newMatchesCount: matches.length,
-      sampleTitle: String(matches[matches.length - 1].title || ""),
-      pushEnabled: sub.pushEnabled === true,
-      nowMs,
-    });
-    await subDoc.ref.set(
-      {
-        totalMatchedCount: FieldValue.increment(matches.length),
-        lastDigestAt: nowIso,
-      },
-      {merge: true}
-    );
+    for (const subDoc of subsSnap.docs) {
+      const sub = subDoc.data() || {};
+      const userId = String(sub.userId || "");
+      if (!userId) continue;
+      const filters = sanitizeAlertFilters(sub.filters);
+      const matches = newAds.filter(
+        (ad) => ad.userId !== userId && matchesAlertSubscription(ad, filters)
+      );
+      if (matches.length === 0) continue;
+      if (!(await isUserEligible(userId))) continue;
+
+      alertsNotified++;
+      totalMatches += matches.length;
+      await upsertAggregatedAlertNotification(db, {
+        userId,
+        subscriptionId: subDoc.id,
+        label: String(sub.label || "Votre alerte"),
+        newMatchesCount: matches.length,
+        sampleTitle: String(matches[matches.length - 1].title || ""),
+        pushEnabled: sub.pushEnabled === true,
+        nowMs,
+      });
+      await subDoc.ref.set(
+        {
+          totalMatchedCount: FieldValue.increment(matches.length),
+          lastDigestAt: nowIso,
+        },
+        {merge: true}
+      );
+    }
+
+    lastSubDoc = subsSnap.docs[subsSnap.docs.length - 1];
+    if (subsSnap.size < 500) break;
   }
 
   return {checkedAds: newAds.length, alertsNotified, totalMatches};
 }
 
 export const registerFcmToken = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
+  const uid = await assertNotBanned(request.auth);
   const token = typeof request.data?.token === "string" ? request.data.token.trim() : "";
   if (token.length < 20 || token.length > 4096) {
     throw new HttpsError("invalid-argument", "Jeton FCM invalide.");
   }
   const db = getFirestore();
-  const uid = request.auth.uid;
   const tokenId = crypto.createHash("sha256").update(token).digest("hex").slice(0, 40);
 
   const existing = await db.collection("push_tokens").where("userId", "==", uid).get();
@@ -607,15 +723,17 @@ export const unregisterFcmToken = onCall(CALLABLE_OPTIONS, async (request) => {
   const db = getFirestore();
   const uid = request.auth.uid;
   const token = typeof request.data?.token === "string" ? request.data.token.trim() : "";
+  const allDevices = request.data?.allDevices === true;
   const disablePref = request.data?.disablePreference !== false;
 
+  // ANOM-06 : Ne supprimer tous les appareils que si explicitement demandé (allDevices: true).
   if (token) {
     const tokenId = crypto.createHash("sha256").update(token).digest("hex").slice(0, 40);
     const snap = await db.collection("push_tokens").doc(tokenId).get();
     if (snap.exists && snap.data()?.userId === uid) {
       await snap.ref.delete();
     }
-  } else {
+  } else if (allDevices) {
     const snap = await db.collection("push_tokens").where("userId", "==", uid).get();
     const batch = db.batch();
     snap.forEach((d) => batch.delete(d.ref));
@@ -637,9 +755,8 @@ export const unregisterFcmToken = onCall(CALLABLE_OPTIONS, async (request) => {
 });
 
 export const upsertAlertSubscription = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Connectez-vous pour créer une alerte.");
+  const uid = await assertNotBanned(request.auth);
   const db = getFirestore();
-  const uid = request.auth.uid;
   const data = (request.data || {}) as Record<string, unknown>;
   const existingId = typeof data.id === "string" && data.id.trim() ? data.id.trim() : "";
   const label = cleanText(data.label, 120);
@@ -707,13 +824,13 @@ export const upsertAlertSubscription = onCall(CALLABLE_OPTIONS, async (request) 
 });
 
 export const deleteAlertSubscription = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
+  const uid = await assertNotBanned(request.auth);
   const id = typeof request.data?.id === "string" ? request.data.id.trim() : "";
   if (!id) throw new HttpsError("invalid-argument", "Identifiant d'alerte requis.");
   const db = getFirestore();
   const docRef = db.collection("alert_subscriptions").doc(id);
   const snap = await docRef.get();
-  if (!snap.exists || snap.data()?.userId !== request.auth.uid) {
+  if (!snap.exists || snap.data()?.userId !== uid) {
     throw new HttpsError("permission-denied", "Alerte introuvable ou non autorisée.");
   }
   await docRef.delete();
@@ -721,22 +838,28 @@ export const deleteAlertSubscription = onCall(CALLABLE_OPTIONS, async (request) 
 });
 
 export const markAllNotificationsRead = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
+  const uid = await assertNotBanned(request.auth);
   const db = getFirestore();
-  const uid = request.auth.uid;
   const nowIso = new Date().toISOString();
-  const snap = await db
-    .collection("user_notifications")
-    .where("userId", "==", uid)
-    .where("isRead", "==", false)
-    .limit(400)
-    .get();
-  if (snap.empty) return {updated: 0};
+  let updated = 0;
 
-  const batch = db.batch();
-  snap.forEach((docSnap) => {
-    batch.update(docSnap.ref, {isRead: true, readAt: nowIso});
-  });
-  await batch.commit();
-  return {updated: snap.size};
+  // ANOM-09 : Boucle par lots de 400 pour traiter l'intégralité des non lues
+  for (let page = 0; page < 25; page++) {
+    const snap = await db
+      .collection("user_notifications")
+      .where("userId", "==", uid)
+      .where("isRead", "==", false)
+      .limit(400)
+      .get();
+    if (snap.empty) break;
+
+    const batch = db.batch();
+    snap.forEach((docSnap) => {
+      batch.update(docSnap.ref, {isRead: true, readAt: nowIso});
+    });
+    await batch.commit();
+    updated += snap.size;
+    if (snap.size < 400) break;
+  }
+  return {updated};
 });

@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -88,18 +89,20 @@ export function markNotificationAsSeenLocally(userId: string, notifId: string): 
 }
 
 /**
- * Souscription temps réel aux notifications serveur (source unique de vérité).
+ * Souscription temps réel aux notifications serveur (source unique de vérité, paginable).
  */
 export function subscribeUserNotifications(
   userId: string,
   onUpdate: (items: UserNotificationItem[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  maxItems = 40
 ): () => void {
+  const safeLimit = Math.max(20, Math.min(200, Math.floor(maxItems || 40)));
   const q = query(
     collection(db, 'user_notifications'),
     where('userId', '==', userId),
     orderBy('timestamp', 'desc'),
-    limit(40)
+    limit(safeLimit)
   );
   return onSnapshot(
     q,
@@ -115,6 +118,25 @@ export function subscribeUserNotifications(
       onError?.(err);
     }
   );
+}
+
+/**
+ * Compte exact côté serveur des notifications non lues (sans plafond de 40 — ANOM-09).
+ */
+export async function fetchUnreadNotificationsCount(userId: string): Promise<number> {
+  if (!userId) return 0;
+  try {
+    const q = query(
+      collection(db, 'user_notifications'),
+      where('userId', '==', userId),
+      where('isRead', '==', false)
+    );
+    const snap = await getCountFromServer(q);
+    return snap.data().count;
+  } catch (err) {
+    console.warn('[NotificationService] Count unread error:', err);
+    return 0;
+  }
 }
 
 /**

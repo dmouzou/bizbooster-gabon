@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
+import { observeAdImpression } from '../utils/impressionTracking';
 import { MapPin, MessageCircle, ShieldCheck, Heart, Building2 } from 'lucide-react';
 import { getTierBadgeConfig, trackAdContactClick } from '../utils/clickTracking';
 import { Ad } from '../types';
@@ -43,6 +44,11 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
   const isDemoAd = isTestAd(ad);
   const primaryPhone = isDemoAd ? '' : getAdContactPhones(ad)[0] || '';
   const hasPhotos = Boolean(ad.images?.length);
+  const cardRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (isDemoAd || ad.status !== 'ACTIVE') return;
+    return observeAdImpression(cardRef.current, ad.id);
+  }, [ad.id, ad.status, isDemoAd]);
 
   const handleClick = () => {
     recordAdInteraction(ad);
@@ -76,6 +82,7 @@ export const AdCardCompactComponent: React.FC<AdCardCompactProps> = ({
 
   return (
     <article
+      ref={cardRef}
       onClick={handleClick}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {

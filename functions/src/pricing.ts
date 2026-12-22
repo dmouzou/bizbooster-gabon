@@ -32,12 +32,19 @@ export const TIER_RANK: Record<string, number> = {
   BUSINESS: 3,
 };
 
+export const SUBSCRIPTION_BOOSTS: Record<string, number> = {
+  PRO: 1,
+  ELITE: 3,
+  BUSINESS: 6,
+};
+
 // Table des quotas d'annonces gratuites (Phase 7 - Décision D3: Standard = 0)
 export const SUBSCRIPTION_QUOTAS: Record<string, number> = {
   STANDARD: 0,
   PRO: 4,
   ELITE: 7,
   BUSINESS: 10,
+  VIP: 10,
   VIP_EXEMPT: 10,
 };
 
@@ -78,7 +85,7 @@ export const REACTIVATION_TIERS: Array<{days: number; price: number}> = [
   {days: 365, price: 75000},
 ];
 
-export const MAX_PHOTOS = 10;
+export const MAX_PHOTOS = 5;
 export const MAX_BOOSTS = 20;
 export const MAX_VALIDITY_DAYS = 365;
 export const UPGRADE_SURPLUS_WINDOW_DAYS = 7;
@@ -134,6 +141,9 @@ export interface AppliedPromoSummary {
   finalAmount: number;
   applyToBaseOnly: boolean;
   isWelcomeFirst100?: boolean;
+  /** Q-02 (A) : Message explicite si une promo auto a dépassé un coupon saisi. */
+  overriddenCouponCode?: string;
+  overrideNotice?: string;
 }
 
 export interface PriceContext {
@@ -159,6 +169,8 @@ export interface PriceContext {
   welcomePromoEligible?: boolean;
   /** Nombre d'annonces restantes avec -60% (0..3). */
   welcomePromoRemainingAds?: number;
+  /** Q-03 (B) : Pourcentage initial verrouillé lors de l'inscription du compte. */
+  welcomePromoDiscountPercent?: number;
   /** Nombre d'utilisations par ID de promotion/coupon pour cet utilisateur. */
   promoUsageCounts?: Record<string, number>;
   /** Promotions automatiques actives chargées côté serveur. */
@@ -239,26 +251,67 @@ function quoteSubscription(
   if (!price) throw new PricingError("Forfait inconnu.");
   const target = TIER_RANK[tier];
   const current = TIER_RANK[ctx.effectiveTier] ?? 0;
-  if (target <= current) {
+
+  // Rétrogradation : uniquement via programmation de fin de cycle (Q4)
+  if (current > 0 && target < current) {
     throw new PricingError(
-      "Ce forfait est identique ou inférieur à votre forfait actif."
+      "Ce forfait est inférieur à votre forfait actif. Utilisez la rétrogradation en fin de période."
     );
   }
+
+  const isRenewal = current > 0 && target === current;
   const inSurplusWindow =
-    current > 0 && ctx.subscriptionAgeDays <= UPGRADE_SURPLUS_WINDOW_DAYS;
+    current > 0 &&
+    target > current &&
+    ctx.subscriptionAgeDays <= UPGRADE_SURPLUS_WINDOW_DAYS;
+
   const amount = inSurplusWindow ?
     price - SUBSCRIPTION_PRICES[ctx.effectiveTier] :
     price;
+
+  // Q5 : Surclassement < 7 jours => proratisation (on crédite uniquement le différentiel de boosters
+  // et on conserve la date de fin initiale).
+  const subscriptionAction = isRenewal ?
+    "RENEWAL" :
+    inSurplusWindow ?
+      "UPGRADE_SURPLUS" :
+      current > 0 ?
+        "UPGRADE_FULL" :
+        "NEW";
+
+  const targetBoosts = SUBSCRIPTION_BOOSTS[tier] ?? 1;
+  const currentBoosts = SUBSCRIPTION_BOOSTS[ctx.effectiveTier] ?? 0;
+  const boostsToCredit = inSurplusWindow ?
+    Math.max(0, targetBoosts - currentBoosts) :
+    targetBoosts;
+
+  // Q6 (A) : Signalement clair avant paiement si le plafond de 20 boosters sera dépassé
+  const boostsTotal = ctx.freeBoosts + boostsToCredit;
+  const boosterCapWarning = boostsTotal > MAX_BOOSTS;
+  const boostsDropped = Math.max(0, boostsTotal - MAX_BOOSTS);
+  const boostsActuallyCredited = Math.max(0, MAX_BOOSTS - ctx.freeBoosts);
+
+  const label = isRenewal ?
+    `Renouvellement ${tier} (+30 jours)` :
+    inSurplusWindow ?
+      `Surclassement vers ${tier} (surplus 1re semaine, proratisé)` :
+      `Abonnement ${tier} (30 jours)`;
+
   return {
     productId,
     amount,
-    metadata: {tier},
-    lines: [{
-      label: inSurplusWindow ?
-        `Surclassement vers ${tier} (surplus 1re semaine)` :
-        `Abonnement ${tier} (30 jours)`,
-      amount,
-    }],
+    metadata: {
+      tier,
+      subscriptionAction,
+      boostsToCredit,
+      ...(inSurplusWindow ? {keepExpiry: true} : {}),
+      ...(boosterCapWarning ? {
+        boosterCapWarning: true,
+        boostsDropped,
+        boostsActuallyCredited,
+      } : {}),
+    },
+    lines: [{label, amount}],
   };
 }
 
@@ -456,6 +509,7 @@ function quoteAdPublish(
   let benefitTier = ctx.effectiveTier;
   let usesFreeQuota = false;
   let selectedTier: string | undefined;
+  let subMetadataFromQuote: Record<string, unknown> | null = null;
 
   if (requiresSubscription) {
     selectedTier = String(meta.selectedTierToBuy || "");
@@ -463,6 +517,7 @@ function quoteAdPublish(
     amount += sub.amount;
     lines.push(...sub.lines);
     benefitTier = selectedTier;
+    subMetadataFromQuote = sub.metadata;
   } else if (ctx.hasFreeAdQuota) {
     usesFreeQuota = !ctx.isExempt;
     lines.push({label: "Publication incluse dans votre quota", amount: 0});
@@ -503,7 +558,19 @@ function quoteAdPublish(
     usesFreeQuota,
     basePublicationAmount,
   };
-  if (selectedTier) metadata.selectedTierToBuy = selectedTier;
+  if (selectedTier) {
+    metadata.selectedTierToBuy = selectedTier;
+    if (subMetadataFromQuote) {
+      metadata.subscriptionAction = subMetadataFromQuote.subscriptionAction;
+      metadata.boostsToCredit = subMetadataFromQuote.boostsToCredit;
+      if (subMetadataFromQuote.keepExpiry) metadata.keepExpiry = true;
+      if (subMetadataFromQuote.boosterCapWarning) {
+        metadata.boosterCapWarning = true;
+        metadata.boostsDropped = subMetadataFromQuote.boostsDropped;
+        metadata.boostsActuallyCredited = subMetadataFromQuote.boostsActuallyCredited;
+      }
+    }
+  }
 
   return {productId: "AD_PUBLISH", amount, metadata, lines};
 }
@@ -604,7 +671,14 @@ function checkPromoEligibility(
   }
 
   if (rule.discountType === "PERCENT") {
-    const pct = Math.max(0, Math.min(100, Number(rule.discountValue) || 0));
+    // Q-03 (B) : les comptes déjà inscrits à welcome_first_100 conservent leur taux initial figé.
+    const rawPct =
+      rule.isWelcomeFirst100 &&
+      typeof ctx.welcomePromoDiscountPercent === "number" &&
+      ctx.welcomePromoDiscountPercent > 0
+        ? ctx.welcomePromoDiscountPercent
+        : Number(rule.discountValue) || 0;
+    const pct = Math.max(0, Math.min(100, rawPct));
     return Math.min(eligibleAmount, Math.round((eligibleAmount * pct) / 100));
   }
 
@@ -665,6 +739,8 @@ export function quoteOrder(
 
   let bestRule: PromotionRule | null = null;
   let bestDiscount = 0;
+  let submittedCouponCode: string | null = null;
+  let submittedCouponDiscount = 0;
 
   if (rawCouponCode) {
     if (ctx.couponLookupError) {
@@ -685,6 +761,8 @@ export function quoteOrder(
     if (couponDiscount > 0) {
       bestRule = ctx.requestedCoupon;
       bestDiscount = couponDiscount;
+      submittedCouponCode = ctx.requestedCoupon.code || rawCouponCode;
+      submittedCouponDiscount = couponDiscount;
     }
   }
 
@@ -712,16 +790,32 @@ export function quoteOrder(
     const applyToBaseOnly = bestRule.isWelcomeFirst100 ?
       true :
       Boolean(bestRule.applyToBaseOnly);
+    const effectiveDiscountValue =
+      bestRule.isWelcomeFirst100 &&
+      bestRule.discountType === "PERCENT" &&
+      typeof ctx.welcomePromoDiscountPercent === "number" &&
+      ctx.welcomePromoDiscountPercent > 0
+        ? ctx.welcomePromoDiscountPercent
+        : bestRule.discountValue;
     const discountLabel =
       bestRule.kind === "COUPON" && bestRule.code ?
         `Code promo ${bestRule.code}` :
         bestRule.name;
     const pctNote =
       bestRule.discountType === "PERCENT" ?
-        ` (-${bestRule.discountValue}%${
+        ` (-${effectiveDiscountValue}%${
           scope === "AD_PUBLISH" && applyToBaseOnly ? " frais de base" : ""
         })` :
         "";
+
+    // Q-02 (A) : Expliquer explicitement si une promotion auto a supplanté le coupon saisi
+    const wasCouponOverridden =
+      bestRule.kind === "PROMOTION" &&
+      submittedCouponCode !== null &&
+      submittedCouponDiscount > 0;
+    const overrideNotice = wasCouponOverridden
+      ? `La promotion automatique « ${bestRule.name} » (-${bestDiscount} FCFA) est plus avantageuse que le code « ${submittedCouponCode} » (-${submittedCouponDiscount} FCFA). La meilleure remise unique a été appliquée (sans cumul).`
+      : undefined;
 
     quote.amount = finalAmount;
     quote.lines.push({
@@ -734,12 +828,15 @@ export function quoteOrder(
       name: bestRule.name,
       ...(bestRule.code ? {code: bestRule.code} : {}),
       discountType: bestRule.discountType,
-      discountValue: bestRule.discountValue,
+      discountValue: effectiveDiscountValue,
       discountFcfa: bestDiscount,
       originalAmount: subtotal,
       finalAmount,
       applyToBaseOnly,
       ...(bestRule.isWelcomeFirst100 ? {isWelcomeFirst100: true} : {}),
+      ...(wasCouponOverridden && submittedCouponCode
+        ? {overriddenCouponCode: submittedCouponCode, overrideNotice}
+        : {}),
     };
     quote.metadata.appliedPromoId = bestRule.id;
     quote.metadata.appliedPromoKind = bestRule.kind;

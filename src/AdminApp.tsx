@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { auth, db, functions } from './services/firebase';
+import { normalizePhone, toSyntheticEmail, detectCountryFromPhone } from './utils/phone';
 import { Ad, AdReport, ActivityJournalEntry, AdminNotificationItem, ModerationLog, PromotionItem, SubscriptionTier, UserProfile, isUserAdmin, isUserSuperAdmin } from './types';
 import { syncAppCheckRuntime } from './utils/appCheck';
 import { AdminPanel } from './components/AdminPanel';
@@ -94,12 +95,20 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
   // 1. Contrôle d'accès : vérification stricte par profil transmis ou session Auth (S-11 : identité par uid/claims uniquement)
   useEffect(() => {
     if (currentUser !== undefined) {
-      if (currentUser && isUserAdmin(currentUser)) {
+      if (currentUser && (currentUser as any).isBanned !== true && isUserAdmin(currentUser)) {
         setCurrentAdmin(currentUser);
         setStatus('admin');
         try {
           localStorage.setItem('bizbooster_active_panel', 'admin');
         } catch {}
+        // LOW-05 : Vérifier que le jeton Auth est toujours valide et non banni en arrière-plan
+        auth.currentUser?.getIdTokenResult(true).then((tok) => {
+          if (tok.claims.isBanned === true) {
+            signOut(auth).catch(() => {});
+            setCurrentAdmin(null);
+            setStatus('denied');
+          }
+        }).catch(() => {});
       } else if (currentUser) {
         setCurrentAdmin(null);
         setStatus('denied');
@@ -118,28 +127,58 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       }
       try {
         const tokenResult = await fbUser.getIdTokenResult(true);
+        if (tokenResult.claims.isBanned === true) {
+          await signOut(auth).catch(() => {});
+          setCurrentAdmin(null);
+          setStatus('denied');
+          return;
+        }
         const roleClaim = tokenResult.claims.role;
-        if (roleClaim === 'ADMIN' || roleClaim === 'SUPER_ADMIN' || roleClaim === 'SUPER ADMIN') {
-          const normalizedClaim = roleClaim === 'SUPER ADMIN' ? 'SUPER_ADMIN' : roleClaim;
-          const profile: UserProfile = {
-            id: fbUser.uid,
-            role: normalizedClaim,
-            name: fbUser.displayName || 'Admin',
-            contactPhone: fbUser.phoneNumber || '',
-            isVerified: true,
-            termsAccepted: true,
-            termsAcceptedAt: new Date().toISOString(),
-            createdAt: new Date().toISOString(),
-          };
-          setCurrentAdmin(profile);
-          setStatus('admin');
+        const hasRoleClaim = roleClaim !== undefined;
+        if (hasRoleClaim) {
+          const normClaim = String(roleClaim || '').trim().toUpperCase().replace(/[\s_-]+/g, '');
+          if (normClaim === 'ADMIN' || normClaim === 'SUPERADMIN') {
+            const normalizedClaim = normClaim === 'SUPERADMIN' ? 'SUPER_ADMIN' : 'ADMIN';
+            let loadedProfile: UserProfile | null = null;
+            try {
+              const snap = await getDoc(doc(db, 'users', fbUser.uid));
+              if (snap.exists()) {
+                const data = snap.data() as Record<string, unknown>;
+                if (data.isBanned === true) {
+                  await signOut(auth).catch(() => {});
+                  setCurrentAdmin(null);
+                  setStatus('denied');
+                  return;
+                }
+                loadedProfile = { id: snap.id, ...data, role: normalizedClaim } as UserProfile;
+              }
+            } catch {
+              // Fallback claims minimal si le document n'est pas encore lisible
+            }
+            setCurrentAdmin(
+              loadedProfile || {
+                id: fbUser.uid,
+                role: normalizedClaim,
+                name: fbUser.displayName || 'Admin',
+                contactPhone: fbUser.phoneNumber || '',
+                isVerified: true,
+                termsAccepted: true,
+                termsAcceptedAt: new Date().toISOString(),
+                createdAt: new Date().toISOString(),
+              }
+            );
+            setStatus('admin');
+            return;
+          }
+          setCurrentAdmin(null);
+          setStatus('denied');
           return;
         }
 
         const snap = await getDoc(doc(db, 'users', fbUser.uid));
         if (snap.exists()) {
           const profile = { id: snap.id, ...snap.data() } as UserProfile;
-          if (isUserAdmin(profile)) {
+          if ((profile as any).isBanned !== true && isUserAdmin(profile)) {
             setCurrentAdmin(profile);
             setStatus('admin');
             return;
@@ -307,7 +346,6 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       showAlert("Annonce rejetée avec succès.", 'success');
     } catch (e: any) {
       console.error(e);
-      showAlert("Échec du rejet : " + (e?.message || 'Erreur réseau.'), 'error');
       throw e;
     }
   };
@@ -319,11 +357,55 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         'suspendAd'
       );
       await withGlobalLoading(suspendAdCallable({ adId, reason }), "Suspension de l'annonce...");
-      showAlert("Annonce suspendue (remise en modération).", 'success');
+      showAlert("Annonce suspendue avec succès (retirée du catalogue public).", 'success');
     } catch (e: any) {
       console.error(e);
-      showAlert("Échec de la suspension : " + (e?.message || 'Erreur réseau.'), 'error');
       throw e;
+    }
+  };
+
+  const handleRequestAdChanges = async (adId: string, reason: string) => {
+    try {
+      const fn = httpsCallable<{ adId: string; reason: string }, { success: boolean }>(
+        functions,
+        'requestAdChanges'
+      );
+      await withGlobalLoading(fn({ adId, reason }), 'Demande de modifications...');
+      showAlert('Demande de modifications envoyée à l\'annonceur.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      throw e;
+    }
+  };
+
+  const handleHideAd = async (adId: string, reason: string) => {
+    try {
+      const fn = httpsCallable<{ adId: string; reason: string }, { success: boolean }>(
+        functions,
+        'hideAd'
+      );
+      await withGlobalLoading(fn({ adId, reason }), 'Masquage de l\'annonce...');
+      showAlert('Annonce masquée du catalogue public.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      throw e;
+    }
+  };
+
+  const handleRestoreAd = async (adId: string, targetStatus?: 'PENDING_REVIEW' | 'ACTIVE') => {
+    try {
+      const fn = httpsCallable<{ adId: string; targetStatus?: string }, { success: boolean }>(
+        functions,
+        'restoreAd'
+      );
+      await withGlobalLoading(fn({ adId, targetStatus }), 'Restauration de l\'annonce...');
+      showAlert(
+        targetStatus === 'ACTIVE' ? 'Annonce restaurée et remise en ligne.' : 'Annonce remise en file de modération.',
+        'success'
+      );
+    } catch (e: any) {
+      console.error(e);
+      showAlert('Échec de la restauration : ' + (e?.message || 'Erreur.'), 'error');
     }
   };
 
@@ -337,7 +419,6 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       showAlert("Demande de prolongation refusée.", 'success');
     } catch (e: any) {
       console.error(e);
-      showAlert("Échec du refus de la prolongation : " + (e?.message || 'Erreur réseau.'), 'error');
       throw e;
     }
   };
@@ -469,6 +550,7 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       await updateDoc(doc(db, 'admin_notifications', notifId), {
         isRead: true,
         readAt: new Date().toISOString(),
+        readBy: currentAdmin?.id || auth.currentUser?.uid || null,
       });
     } catch (e: any) {
       console.warn('Impossible de marquer la notification admin comme lue:', e?.message);
@@ -481,10 +563,12 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
     try {
       const batch = writeBatch(db);
       const nowIso = new Date().toISOString();
+      const readerId = currentAdmin?.id || auth.currentUser?.uid || null;
       unread.slice(0, 400).forEach((n) => {
         batch.update(doc(db, 'admin_notifications', n.id), {
           isRead: true,
           readAt: nowIso,
+          readBy: readerId,
         });
       });
       await batch.commit();
@@ -596,7 +680,16 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
       showAlert(`Le modérateur "${targetUser.name || targetUser.contactPhone}" a été promu Super Administrateur avec succès.`, 'success', 'Promotion Réussie');
     } catch (e: any) {
       console.error(e);
-      showAlert("Erreur lors de la mise à jour du rôle : " + (e?.message || 'Erreur.'), 'error');
+      const msg = String(e?.message || '');
+      if (msg.includes('reauth-required')) {
+        showAlert(
+          "Votre connexion Super Admin date de plus de 10 minutes. Veuillez vous reconnecter puis relancer la promotion.",
+          'error',
+          'Ré-authentification requise'
+        );
+      } else {
+        showAlert("Erreur lors de la mise à jour du rôle : " + (msg || 'Erreur.'), 'error');
+      }
     }
   };
 
@@ -655,6 +748,117 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
     }
   };
 
+  const handleUnbanUser = async (targetUserId: string, reason?: string) => {
+    try {
+      const unbanCallable = httpsCallable<{ targetUserId: string; reason?: string }, { success: boolean }>(
+        functions,
+        'unbanUser'
+      );
+      await withGlobalLoading(unbanCallable({ targetUserId, reason }), 'Réactivation du compte...');
+      showAlert('Compte réactivé avec succès.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      const msg = String(e?.message || '');
+      if (msg.includes('reauth-required')) {
+        showAlert(
+          'Votre connexion Super Admin date de plus de 10 minutes. Veuillez vous reconnecter puis réessayer.',
+          'error',
+          'Ré-authentification requise'
+        );
+      } else {
+        showAlert('Erreur lors de la réactivation : ' + (msg || 'Erreur.'), 'error');
+      }
+    }
+  };
+
+  const handleAssignReport = async (reportId: string, assigneeName?: string) => {
+    try {
+      const fn = httpsCallable<{ reportId: string; assigneeName?: string }, { success: boolean }>(
+        functions,
+        'assignReport'
+      );
+      await withGlobalLoading(fn({ reportId, assigneeName }), 'Assignation du signalement...');
+      showAlert('Signalement assigné.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert('Erreur assignation : ' + (e?.message || 'Erreur.'), 'error');
+    }
+  };
+
+  const handleEscalateReport = async (reportId: string, note?: string) => {
+    try {
+      const fn = httpsCallable<{ reportId: string; note?: string }, { success: boolean }>(
+        functions,
+        'escalateReport'
+      );
+      await withGlobalLoading(fn({ reportId, note }), 'Escalade du signalement...');
+      showAlert('Signalement escaladé au Super Admin.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert('Erreur escalade : ' + (e?.message || 'Erreur.'), 'error');
+    }
+  };
+
+  const handleReopenReport = async (reportId: string) => {
+    try {
+      const fn = httpsCallable<{ reportId: string }, { success: boolean }>(
+        functions,
+        'reopenReport'
+      );
+      await withGlobalLoading(fn({ reportId }), 'Réouverture du signalement...');
+      showAlert('Signalement réouvert.', 'success');
+    } catch (e: any) {
+      console.error(e);
+      showAlert('Erreur réouverture : ' + (e?.message || 'Erreur.'), 'error');
+    }
+  };
+
+  const handleRefundPayment = async (paymentId: string, reason: string, restoreCoupon: boolean) => {
+    try {
+      const fn = httpsCallable<
+        { paymentId: string; reason: string; restoreCoupon: boolean },
+        { success: boolean }
+      >(functions, 'refundPayment');
+      await withGlobalLoading(fn({ paymentId, reason, restoreCoupon }), 'Enregistrement du remboursement...');
+      showAlert(`Remboursement enregistré pour ${paymentId}.`, 'success');
+    } catch (e: any) {
+      console.error(e);
+      const msg = String(e?.message || '');
+      showAlert(
+        msg.includes('reauth-required')
+          ? 'Session > 10 minutes : veuillez vous reconnecter pour rembourser.'
+          : 'Erreur remboursement : ' + (msg || 'Erreur.'),
+        'error'
+      );
+      throw e;
+    }
+  };
+
+  const handleResolveNeedsReviewPayment = async (
+    paymentId: string,
+    resolution: 'SUCCESS' | 'FAILED',
+    note: string
+  ) => {
+    try {
+      const fn = httpsCallable<
+        { paymentId: string; resolution: 'SUCCESS' | 'FAILED'; note: string },
+        { success: boolean }
+      >(functions, 'resolveNeedsReviewPayment');
+      await withGlobalLoading(fn({ paymentId, resolution, note }), 'Arbitrage du paiement...');
+      showAlert(`Paiement ${paymentId} passé à ${resolution}.`, 'success');
+    } catch (e: any) {
+      console.error(e);
+      const msg = String(e?.message || '');
+      showAlert(
+        msg.includes('reauth-required')
+          ? 'Session > 10 minutes : veuillez vous reconnecter pour arbitrer.'
+          : 'Erreur arbitrage : ' + (msg || 'Erreur.'),
+        'error'
+      );
+      throw e;
+    }
+  };
+
   const handleDeleteUserAccount = async (targetUserId: string, reason?: string) => {
     try {
       const delCallable = httpsCallable<
@@ -704,16 +908,40 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
     try {
       let targetEmail = email.trim();
       if (!targetEmail.includes('@')) {
-        let clean = targetEmail.replace(/[^0-9]/g, '');
-        if (clean.startsWith('241')) clean = clean.slice(3);
-        if (clean.startsWith('0')) clean = clean.slice(1);
-        targetEmail = `${clean}@bizbooster.ga`;
+        const detectedCountry = detectCountryFromPhone(targetEmail) || 'GA';
+        const digits = normalizePhone(targetEmail, detectedCountry);
+        targetEmail = toSyntheticEmail(digits, detectedCountry);
       }
-      await signInWithEmailAndPassword(auth, targetEmail, password);
+      const cred = await signInWithEmailAndPassword(auth, targetEmail, password);
+      const tokenResult = await cred.user.getIdTokenResult(true);
+      const roleClaim = tokenResult.claims.role;
+      let isAuthorized = false;
+      if (tokenResult.claims.isBanned === true) {
+        isAuthorized = false;
+      } else if (roleClaim !== undefined) {
+        const norm = String(roleClaim || '').trim().toUpperCase().replace(/[\s_-]+/g, '');
+        isAuthorized = norm === 'ADMIN' || norm === 'SUPERADMIN';
+      } else {
+        const snap = await getDoc(doc(db, 'users', cred.user.uid));
+        if (snap.exists()) {
+          const data = snap.data() as UserProfile;
+          isAuthorized = (data as any).isBanned !== true && isUserAdmin(data);
+        }
+      }
+      if (!isAuthorized) {
+        await signOut(auth).catch(() => {});
+        setLoginError('Accès refusé : ce compte ne dispose pas des privilèges administrateur.');
+        return;
+      }
       const logAuthFn = httpsCallable(functions, 'logAuthActivity');
       logAuthFn({ eventType: 'ADMIN_LOGIN' }).catch(() => {});
-    } catch {
-      setLoginError('Identifiants incorrects (email ou mot de passe).');
+    } catch (err: any) {
+      const code = String(err?.code || '').toLowerCase();
+      if (code === 'auth/too-many-requests') {
+        setLoginError('Trop de tentatives. Patientez quelques minutes avant de réessayer.');
+      } else {
+        setLoginError('Identifiants incorrects (email ou mot de passe).');
+      }
     } finally {
       setBusy(false);
     }
@@ -840,6 +1068,9 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         onApproveAd={handleApproveAd}
         onRejectAd={handleRejectAd}
         onSuspendAd={handleSuspendAd}
+        onRequestAdChanges={handleRequestAdChanges}
+        onHideAd={handleHideAd}
+        onRestoreAd={handleRestoreAd}
         onRejectExtension={handleRejectExtension}
         onDeleteAd={handleDeleteAd}
         onSelectAdDetail={setSelectedAd}
@@ -856,9 +1087,15 @@ export default function AdminApp({ currentUser, onSwitchToFrontend }: AdminAppPr
         onUpdateUserRole={handleUpdateUserRole}
         onResolveReport={handleResolveReport}
         onDismissReport={handleDismissReport}
+        onAssignReport={handleAssignReport}
+        onEscalateReport={handleEscalateReport}
+        onReopenReport={handleReopenReport}
         onDeleteReportedAd={handleDeleteReportedAd}
         onLogKycView={handleLogKycView}
         onBanUser={handleBanUser}
+        onUnbanUser={handleUnbanUser}
+        onRefundPayment={handleRefundPayment}
+        onResolveNeedsReviewPayment={handleResolveNeedsReviewPayment}
         onDeleteUserAccount={handleDeleteUserAccount}
       />
       <AdDetailModal

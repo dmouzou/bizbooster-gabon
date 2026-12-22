@@ -1,9 +1,10 @@
 import React, { useState } from 'react';
 import { X, AlertTriangle, ShieldAlert, CheckCircle2, RefreshCw } from 'lucide-react';
 import { httpsCallable } from 'firebase/functions';
-import { auth, functions } from '../services/firebase';
+import { auth, db, functions } from '../services/firebase';
 import { Ad } from '../types';
 import { withGlobalLoading } from '../utils/loadingManager';
+import { ensureAppCheckReady } from '../utils/appCheck';
 
 interface ReportAdModalProps {
   isOpen: boolean;
@@ -64,6 +65,11 @@ export const ReportAdModal: React.FC<ReportAdModalProps> = ({
     setError(null);
 
     try {
+      const preCheck = await ensureAppCheckReady(auth.app, db);
+      if (preCheck.enabled && !preCheck.ready) {
+        setError(preCheck.errorMessage || 'Vérification anti-robot App Check requise.');
+        return;
+      }
       const reportAdCallable = httpsCallable<
         { adId: string; reason: string; details: string; reporterPhone?: string },
         { success: boolean; reportId: string }

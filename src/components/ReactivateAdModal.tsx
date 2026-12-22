@@ -4,6 +4,7 @@ import { Ad, PaymentOperator } from '../types';
 import { formatFCFA, formatFrozenRemainingTime, getAdTransactionBadge } from '../utils/formatters';
 import { getAdCoverImage } from '../utils/adIllustrations';
 import { MobilePaymentSimulator } from './MobilePaymentSimulator';
+import { CouponCodeBox } from './CouponCodeBox';
 import { previewQuote, PreviewQuoteResult } from '../services/payment';
 
 interface ReactivateAdModalProps {
@@ -30,6 +31,8 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
   const [serverQuote, setServerQuote] = useState<PreviewQuoteResult | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(true);
   const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [couponCode, setCouponCode] = useState('');
+  const [couponError, setCouponError] = useState<string | null>(null);
 
   const frozen = formatFrozenRemainingTime(ad.expiresAt, ad.suspendedAt || ad.updatedAt);
   const grantedMs = frozen.remainingMs > 0 ? frozen.remainingMs : 3 * 24 * 3600 * 1000;
@@ -44,14 +47,23 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
     const fetchQuote = async () => {
       setQuoteLoading(true);
       setQuoteError(null);
+      setCouponError(null);
+      const baseMeta = { adId: ad.id };
       try {
         const q = await previewQuote({
           productId: 'AD_REACTIVATE',
-          metadata: { adId: ad.id },
+          metadata: couponCode ? { ...baseMeta, couponCode } : baseMeta,
         });
         if (!cancelled) setServerQuote(q);
       } catch (e: any) {
-        if (!cancelled) {
+        if (cancelled) return;
+        if (couponCode) {
+          setCouponError(e?.message || 'Code promo invalide.');
+          try {
+            const fallback = await previewQuote({ productId: 'AD_REACTIVATE', metadata: baseMeta });
+            if (!cancelled) setServerQuote(fallback);
+          } catch {}
+        } else {
           setQuoteError(e?.message || 'Impossible de calculer le montant de réactivation.');
         }
       } finally {
@@ -62,7 +74,7 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
     return () => {
       cancelled = true;
     };
-  }, [ad.id]);
+  }, [ad.id, couponCode]);
 
   const badge = getAdTransactionBadge(ad);
 
@@ -133,6 +145,19 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
               </p>
             </div>
 
+            {/* Coupon / Code promo */}
+            <CouponCodeBox
+              appliedCode={couponCode}
+              onApplyCode={(c) => setCouponCode(c)}
+              onClearCode={() => {
+                setCouponCode('');
+                setCouponError(null);
+              }}
+              appliedPromo={serverQuote?.appliedPromo}
+              loading={quoteLoading}
+              error={couponError}
+            />
+
             {/* Devis officiel serveur */}
             <div className="bg-slate-900 text-white rounded-2xl p-4 space-y-2.5">
               <div className="flex items-center justify-between text-[11px] text-slate-400 uppercase font-bold tracking-wider">
@@ -182,7 +207,7 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
               >
                 <ShieldCheck className="w-4 h-4 text-amber-300" />
                 <span>
-                  {serverQuote ? `Payer ${formatFCFA(serverQuote.amount)} via Airtel Money` : 'Payer via Airtel Money'}
+                  {serverQuote ? `Payer ${formatFCFA(serverQuote.amount)}` : 'Procéder au paiement'}
                 </span>
               </button>
             </div>
@@ -191,7 +216,10 @@ const ReactivateAdModalContent: React.FC<Omit<ReactivateAdModalProps, 'ad'> & { 
           <div className="p-4 flex justify-center">
             <MobilePaymentSimulator
               productId="AD_REACTIVATE"
-              metadata={{ adId: ad.id }}
+              metadata={{
+                adId: ad.id,
+                ...(couponCode && !couponError ? { couponCode } : {}),
+              }}
               amount={serverQuote?.amount ?? 0}
               itemDescription={`Réactivation annonce (${frozen.label}) - ${ad.title}`}
               onSuccess={(info) => {

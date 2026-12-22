@@ -19,6 +19,7 @@ import {
 
 interface NotificationBellProps {
   notifications: UserNotificationItem[];
+  unreadCountOverride?: number;
   onNavigate?: (notif: UserNotificationItem) => void;
   onOpenNotificationsTab?: () => void;
 }
@@ -41,6 +42,7 @@ function getNotifIcon(notif: UserNotificationItem) {
 
 export const NotificationBell: React.FC<NotificationBellProps> = ({
   notifications,
+  unreadCountOverride,
   onNavigate,
   onOpenNotificationsTab,
 }) => {
@@ -48,7 +50,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   const [markingAll, setMarkingAll] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const unreadCount = notifications.filter((n) => !n.isRead).length;
+  const localUnread = notifications.filter((n) => !n.isRead).length;
+  const unreadCount = typeof unreadCountOverride === 'number'
+    ? Math.max(unreadCountOverride, localUnread)
+    : localUnread;
 
   useEffect(() => {
     if (!isOpen) return;

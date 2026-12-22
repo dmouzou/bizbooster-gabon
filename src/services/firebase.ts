@@ -1,8 +1,10 @@
 import { initializeApp } from 'firebase/app';
 import {
+  clearIndexedDbPersistence,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  terminate,
 } from 'firebase/firestore';
 import { getAuth } from 'firebase/auth';
 import { getStorage } from 'firebase/storage';
@@ -47,3 +49,17 @@ export const auth = getAuth(app);
 auth.languageCode = 'fr';
 export const storage = getStorage(app);
 export const functions = getFunctions(app, 'us-central1');
+
+/**
+ * Purge le cache persistant IndexedDB Firestore lors d'une déconnexion explicite
+ * ou d'une suppression de compte (appareil partagé / cybercafé).
+ * À appeler juste avant un rechargement complet de la page.
+ */
+export async function clearLocalFirestoreCache(): Promise<void> {
+  try {
+    await terminate(db);
+    await clearIndexedDbPersistence(db);
+  } catch {
+    // Non bloquant si un autre onglet détient le verrou IndexedDB ou si déjà fermé
+  }
+}

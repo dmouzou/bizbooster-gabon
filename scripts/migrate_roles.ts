@@ -63,9 +63,13 @@ async function migrateRoles() {
         updatedAt: new Date().toISOString(),
       });
 
-      // 2. Poser le custom claim si l'utilisateur Auth existe
+      // 2. Fusionner le custom claim si l'utilisateur Auth existe (ne pas écraser phoneVerified/country/isBanned)
       try {
-        await auth.setCustomUserClaims(docSnap.id, { role: normalized });
+        const authUser = await auth.getUser(docSnap.id);
+        await auth.setCustomUserClaims(docSnap.id, {
+          ...(authUser.customClaims || {}),
+          role: normalized,
+        });
       } catch (err: any) {
         console.warn(`  [Notice] Impossible de poser le custom claim Auth pour ${docSnap.id}:`, err?.message);
       }

@@ -710,4 +710,35 @@ describe('Système de recherche & filtres multi-catégories', () => {
       filterCatalogAds(pool, makeBaseState({ searchQuery: 'pog' }), { showTestAds: false, favoriteIds: [] }).map((a) => a.id)
     ).toEqual(['ad-pog']);
   });
+
+  it('n’indexe jamais les noms de fichiers CV/documents privés et normalise les caractères spéciaux (SEARCH-01 & SEARCH-06)', () => {
+    const privateDocAd = makeAd({
+      id: 'ad-private-cv',
+      mainCategory: 'AUTRES_EMPLOIS',
+      title: 'Assistant administratif',
+      description: 'Poste basé à Libreville',
+      cvFileName: 'CV_Confidentiel_Jean_Dupont_Secret99.pdf',
+      cvVisibility: 'EMPLOYERS_ONLY',
+      autresEmploisData: {
+        subCategory: "Demandeur d'emploi",
+        jobDocFileName: 'Diplome_Prive_XYZ777.pdf',
+      },
+    });
+
+    expect(
+      filterCatalogAds([privateDocAd], makeBaseState({ searchQuery: 'Secret99' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      })
+    ).toHaveLength(0);
+
+    expect(
+      filterCatalogAds([privateDocAd], makeBaseState({ searchQuery: 'XYZ777' }), {
+        showTestAds: false,
+        favoriteIds: [],
+      })
+    ).toHaveLength(0);
+
+    expect(normalizeSearchText('***+++@@@###$$$')).toBe('');
+  });
 });

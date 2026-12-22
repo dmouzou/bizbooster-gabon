@@ -1,8 +1,9 @@
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { txWriteActivityLog } from "./activityJournal";
-import { ALLOWED_CORS_ORIGINS } from "./securityHelpers";
+import { ALLOWED_CORS_ORIGINS, verifyDynamicAppCheckIfEnabled } from "./securityHelpers";
 import { safeWriteAdminNotification } from "./notifications";
+import { assertNotBanned } from "./adminAuth";
 
 const CALLABLE_OPTIONS = {
   region: process.env.FUNCTION_REGION || "us-central1",
@@ -20,9 +21,10 @@ const CALLABLE_OPTIONS = {
  * - Incrémentation atomique du compteur de signalements PENDING
  */
 export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) {
-    throw new HttpsError("unauthenticated", "Vous devez être connecté pour signaler une annonce.");
-  }
+  const reporterUid = await assertNotBanned(request.auth);
+  const db = getFirestore();
+  // Q-07 : Vérification App Check si activée
+  await verifyDynamicAppCheckIfEnabled(request, db);
 
   const { adId, reason, details } = request.data || {};
   if (
@@ -44,12 +46,11 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
     throw new HttpsError("invalid-argument", "Détails du signalement trop longs (max 2000 caractères).");
   }
 
-  const reporterUid = request.auth.uid;
   const reportDocId = `${adId}_${reporterUid}`;
-  const db = getFirestore();
 
   // S15 : Limite de débit par utilisateur (max 10 signalements par heure)
   const oneHourAgoIso = new Date(Date.now() - 3600 * 1000).toISOString();
+  const tenMinAgoIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   const recentReports = await db
     .collection("reports")
     .where("reporterId", "==", reporterUid)
@@ -62,11 +63,35 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
       "Trop de signalements envoyés récemment. Veuillez patienter avant d'en soumettre un nouveau."
     );
   }
+  const burstCount = recentReports.docs.filter(
+    (d) => String(d.data()?.createdAt || "") >= tenMinAgoIso
+  ).length;
+
+  // Q-08 : Moteur de règles anti-fraude explicable et non destructif
+  const lowerCombined = `${cleanReason} ${cleanDetails}`.toLowerCase();
+  const fraudFlags: string[] = [];
+  let fraudScore = 15;
+  if (/arnaque|transfert|acompte|western|moneygram|mandat/.test(lowerCombined)) {
+    fraudScore += 35;
+    fraudFlags.push("SCAM_KEYWORD");
+  }
+  if (/usurpation|faux document|photo.{0,10}vol|fictif|inexistant/.test(lowerCombined)) {
+    fraudScore += 25;
+    fraudFlags.push("IDENTITY_OR_FAKE_AD");
+  }
+  if (burstCount >= 4) {
+    fraudScore += 15;
+    fraudFlags.push("REPORTER_BURST_WARNING");
+  }
 
   const reportRef = db.collection("reports").doc(reportDocId);
   const adRef = db.collection("ads").doc(adId);
   const reporterUserRef = db.collection("users").doc(reporterUid);
   let notifiedAdTitle = "Annonce";
+  const fraudResult: { autoPaused: boolean; level: "LOW" | "MEDIUM" | "HIGH" } = {
+    autoPaused: false,
+    level: "LOW",
+  };
 
   await db.runTransaction(async (tx) => {
     const [adDoc, reportDoc, reporterDoc] = await Promise.all([
@@ -91,38 +116,76 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
         reporterData.contactPhone ||
         ""
     ).trim();
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const adTitle = adData.title || "Sans titre";
     notifiedAdTitle = adTitle;
     const adOwnerPhone = adData.contactPhone || adData.phoneNumber || null;
 
-    // 1. Création du rapport PENDING (F4 & S15 : téléphone issu du serveur)
+    const nextReportsCount = Number(adData.reportsCount || 0) + 1;
+    if (nextReportsCount >= 3) {
+      fraudScore = Math.max(fraudScore, 80);
+      if (!fraudFlags.includes("MULTI_REPORTER_THRESHOLD")) {
+        fraudFlags.push("MULTI_REPORTER_THRESHOLD");
+      }
+    } else if (nextReportsCount === 2) {
+      fraudScore += 20;
+      if (!fraudFlags.includes("REPEATED_REPORTS")) {
+        fraudFlags.push("REPEATED_REPORTS");
+      }
+    }
+    fraudScore = Math.min(100, fraudScore);
+    fraudResult.level = fraudScore >= 70 ? "HIGH" : fraudScore >= 40 ? "MEDIUM" : "LOW";
+
+    // 1. Création du rapport PENDING avec enrichissement annonce et score anti-fraude
     tx.set(reportRef, {
       adId,
       adTitle,
+      adCategory: adData.mainCategory || null,
+      adPrice: typeof adData.price === "number" ? adData.price : null,
+      adOwnerName: adData.contactName || null,
       adOwnerPhone,
       reporterId: reporterUid,
       reporterPhone: serverReporterPhone,
       reason: cleanReason,
       details: cleanDetails,
       status: "PENDING",
+      priority: fraudResult.level,
+      fraudScore,
+      fraudLevel: fraudResult.level,
+      fraudFlags,
       createdAt: nowIso,
       timestamp: FieldValue.serverTimestamp(),
     });
 
-    // 2. Incrémentation sécurisée côté serveur du nombre de signalements sur l'annonce
-    tx.update(adRef, {
+    // 2. Incrémentation sécurisée + mise en pause temporaire réversible si >= 3 signalements
+    const adUpdates: Record<string, unknown> = {
       reportsCount: FieldValue.increment(1),
-      updatedAt: new Date().toISOString(),
-    });
+      fraudRiskLevel: fraudResult.level,
+      fraudScore,
+      updatedAt: nowIso,
+    };
+    if (nextReportsCount >= 3 && adData.status === "ACTIVE" && !fraudFlags.includes("REPORTER_BURST_WARNING")) {
+      adUpdates.status = "PENDING_REVIEW";
+      adUpdates.reviewPausedAt = adData.reviewPausedAt || nowIso;
+      adUpdates.moderationReason = "AUTO_PAUSE_MULTI_SIGNALEMENTS";
+      if (adData.isFeatured && adData.featuredUntil && new Date(String(adData.featuredUntil)).getTime() > nowMs) {
+        adUpdates.featuredPausedAt = adData.featuredPausedAt || nowIso;
+        adUpdates.isFeatured = false;
+      }
+      fraudResult.autoPaused = true;
+    }
+    tx.update(adRef, adUpdates);
 
     txWriteActivityLog(tx, db, {
-      action: "REPORT_SUBMITTED",
+      action: fraudResult.autoPaused ? "FRAUD_AUTO_PAUSE_AD" : "REPORT_SUBMITTED",
       category: "REPORTS",
       source: "SITE",
-      severity: "WARNING",
+      severity: fraudResult.level === "HIGH" ? "CRITICAL" : "WARNING",
       sensitive: false,
-      summary: `Signalement déposé sur l'annonce « ${adTitle} » (${cleanReason})`,
+      summary: fraudResult.autoPaused
+        ? `Alerte fraude (${fraudScore}/100) : annonce « ${adTitle} » mise en pause pour réexamen (${nextReportsCount} signalements)`
+        : `Signalement déposé sur l'annonce « ${adTitle} » (${cleanReason})`,
       actorId: reporterUid,
       actorName: (reporterData.name as string) || null,
       actorRole: (reporterData.role as string) || "USER",
@@ -133,6 +196,10 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
       metadata: {
         reportId: reportDocId,
         details: cleanDetails.slice(0, 300),
+        fraudScore,
+        fraudLevel: fraudResult.level,
+        fraudFlags,
+        autoPaused: fraudResult.autoPaused,
       },
     });
   });
@@ -141,12 +208,22 @@ export const reportAd = onCall(CALLABLE_OPTIONS, async (request) => {
     notifId: `report_${reportDocId}`,
     audience: "ADMIN",
     type: "NEW_REPORT",
-    severity: "WARNING",
-    title: `Nouveau signalement : ${notifiedAdTitle.slice(0, 60)}`,
-    message: `Motif : ${cleanReason}. Consultez l'onglet Signalements & Fraude.`,
+    severity: fraudResult.level === "HIGH" ? "CRITICAL" : "WARNING",
+    title: fraudResult.autoPaused
+      ? `ALERTE FRAUDE (${fraudScore}/100) : ${notifiedAdTitle.slice(0, 50)}`
+      : `Nouveau signalement : ${notifiedAdTitle.slice(0, 60)}`,
+    message: fraudResult.autoPaused
+      ? `Annonce mise en pause temporaire pour modération (${fraudFlags.join(", ")}).`
+      : `Motif : ${cleanReason}. Risque : ${fraudResult.level} (${fraudScore}/100).`,
     targetType: "REPORT",
     targetId: reportDocId,
   });
 
-  return { success: true, reportId: reportDocId };
+  return {
+    success: true,
+    reportId: reportDocId,
+    fraudScore,
+    fraudLevel: fraudResult.level,
+    autoPaused: fraudResult.autoPaused,
+  };
 });

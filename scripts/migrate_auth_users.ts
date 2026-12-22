@@ -212,18 +212,22 @@ async function runMigration() {
       }
     }
 
-    // 3. Assurer que E possède l'email synthétique et le mot de passe
+    // 3. Assurer que E possède l'email synthétique (ne jamais écraser le mot de passe d'un compte existant sans --reset-passwords)
+    const shouldResetPasswords = process.argv.includes('--reset-passwords');
     const passwordToSet =
       userData.password && userData.password !== 'users-with-no-password'
         ? userData.password
-        : crypto.randomBytes(16).toString('hex') + 'A1!';
+        : shouldResetPasswords
+          ? crypto.randomBytes(16).toString('hex') + 'A1!'
+          : undefined;
 
     if (!isDryRun && userE) {
       try {
-        await auth.updateUser(targetUid, {
-          email: syntheticEmail,
-          password: passwordToSet,
-        });
+        const updatePayload: { email: string; password?: string } = { email: syntheticEmail };
+        if (passwordToSet) {
+          updatePayload.password = passwordToSet;
+        }
+        await auth.updateUser(targetUid, updatePayload);
       } catch (updateErr) {
         console.warn(`   Avertissement updateUser (${targetUid}):`, updateErr);
       }

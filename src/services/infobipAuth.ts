@@ -1,6 +1,55 @@
 import { httpsCallable } from 'firebase/functions';
-import { functions } from './firebase';
+import { auth, db, functions } from './firebase';
 import { withGlobalLoading } from '../utils/loadingManager';
+import { ensureAppCheckReady } from '../utils/appCheck';
+
+function isAppCheckServerError(err: unknown): boolean {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = String((err as any)?.message || '').toLowerCase();
+  return code.includes('unauthenticated') && msg.includes('app check');
+}
+
+async function callWithAppCheck<TParams, TResult>(
+  functionName: string,
+  params: TParams,
+  loadingLabel: string
+): Promise<TResult> {
+  const preCheck = await ensureAppCheckReady(auth.app, db);
+  if (preCheck.enabled && !preCheck.ready) {
+    const error = new Error(
+      preCheck.errorMessage ||
+        'Vérification anti-robot App Check impossible. Rechargez la page puis réessayez.'
+    ) as Error & { code?: string };
+    error.code = preCheck.errorCode || 'appCheck/failed';
+    throw error;
+  }
+
+  const fn = httpsCallable<TParams, TResult>(functions, functionName);
+  try {
+    const res = await withGlobalLoading(fn(params), loadingLabel);
+    return res.data;
+  } catch (err) {
+    if (!isAppCheckServerError(err)) {
+      throw err;
+    }
+    // Re-synchronise la config et force un rafraîchissement du jeton une seule fois
+    // (ex: cache local obsolète ou jeton expiré entre deux requêtes).
+    const retryCheck = await ensureAppCheckReady(auth.app, db, {
+      forceRefreshConfig: true,
+      forceRefreshToken: true,
+    });
+    if (retryCheck.enabled && !retryCheck.ready) {
+      const error = new Error(
+        retryCheck.errorMessage ||
+          'Vérification anti-robot App Check impossible. Rechargez la page puis réessayez.'
+      ) as Error & { code?: string };
+      error.code = retryCheck.errorCode || 'appCheck/failed';
+      throw error;
+    }
+    const retryRes = await withGlobalLoading(fn(params), loadingLabel);
+    return retryRes.data;
+  }
+}
 
 export interface SendInfobipOtpParams {
   phoneNumber: string;
@@ -29,6 +78,7 @@ export interface ResendInfobipOtpResponse {
   challengeId: string;
   channel: 'sms';
   status: string;
+  pinLength?: number;
   cooldownSeconds: number;
 }
 
@@ -45,6 +95,7 @@ export interface VerifyInfobipOtpResponse {
   isNewUser: boolean;
   e164: string;
   country?: string;
+  syntheticEmail?: string;
 }
 
 export interface InfobipAdminConfig {
@@ -106,27 +157,33 @@ export interface TestInfobipOtpResponse {
  * Envoie un code OTP par SMS via Infobip 2FA (retourne un challengeId opaque, jamais le pinId).
  */
 export async function sendInfobipOtp(params: SendInfobipOtpParams): Promise<SendInfobipOtpResponse> {
-  const fn = httpsCallable<SendInfobipOtpParams, SendInfobipOtpResponse>(functions, 'sendInfobipOtp');
-  const res = await withGlobalLoading(fn(params), 'Envoi du code SMS...');
-  return res.data;
+  return callWithAppCheck<SendInfobipOtpParams, SendInfobipOtpResponse>(
+    'sendInfobipOtp',
+    params,
+    'Envoi du code SMS...'
+  );
 }
 
 /**
  * Renvoie le code OTP par SMS pour un challengeId actif (après expiration du délai).
  */
 export async function resendInfobipOtp(params: ResendInfobipOtpParams): Promise<ResendInfobipOtpResponse> {
-  const fn = httpsCallable<ResendInfobipOtpParams, ResendInfobipOtpResponse>(functions, 'resendInfobipOtp');
-  const res = await withGlobalLoading(fn(params), 'Renvoi du code SMS...');
-  return res.data;
+  return callWithAppCheck<ResendInfobipOtpParams, ResendInfobipOtpResponse>(
+    'resendInfobipOtp',
+    params,
+    'Renvoi du code SMS...'
+  );
 }
 
 /**
  * Valide le code OTP SMS via Infobip 2FA et récupère le Firebase Custom Token.
  */
 export async function verifyInfobipOtp(params: VerifyInfobipOtpParams): Promise<VerifyInfobipOtpResponse> {
-  const fn = httpsCallable<VerifyInfobipOtpParams, VerifyInfobipOtpResponse>(functions, 'verifyInfobipOtp');
-  const res = await withGlobalLoading(fn(params), 'Vérification du code SMS...');
-  return res.data;
+  return callWithAppCheck<VerifyInfobipOtpParams, VerifyInfobipOtpResponse>(
+    'verifyInfobipOtp',
+    params,
+    'Vérification du code SMS...'
+  );
 }
 
 /**

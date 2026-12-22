@@ -30,12 +30,14 @@ import {
   TestInfobipOtpResponse,
   SecurityAdminConfig,
 } from '../services/infobipAuth';
-import { syncAppCheckRuntime } from '../utils/appCheck';
+import { syncAppCheckRuntime, verifyAppCheckKey } from '../utils/appCheck';
 import {
   COUNTRIES,
   DEFAULT_ALLOWED_AUTH_COUNTRIES,
   SupportedCountry,
+  detectCountryFromPhone,
   sanitizeAllowedAuthCountries,
+  toSyntheticEmail,
 } from '../utils/phone';
 import { showToast } from './ui/Toast';
 
@@ -92,8 +94,14 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
   const [allowedAuthCountries, setAllowedAuthCountries] = useState<SupportedCountry[]>([
     ...DEFAULT_ALLOWED_AUTH_COUNTRIES,
   ]);
+  const [secConfigLoadFailed, setSecConfigLoadFailed] = useState(false);
   const [isSavingAppCheck, setIsSavingAppCheck] = useState(false);
   const [appCheckSuccess, setAppCheckSuccess] = useState<string | null>(null);
+  const [isTestingAppCheck, setIsTestingAppCheck] = useState(false);
+  const [appCheckTestResult, setAppCheckTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   const [reauthModal, setReauthModal] = useState<{
     isOpen: boolean;
@@ -103,6 +111,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
     pendingAction:
       | { type: 'infobip'; payload: SaveInfobipAdminConfigParams }
       | { type: 'appcheck'; payload: SecurityAdminConfig }
+      | { type: 'setup2fa' }
       | null;
   }>({
     isOpen: false,
@@ -115,15 +124,16 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
   const loadConfig = useCallback(async () => {
     if (!isSuper) return;
     setIsLoading(true);
+    setSecConfigLoadFailed(false);
     try {
-      const [data, secData] = await Promise.all([
+      const [data, secRes] = await Promise.all([
         getInfobipAdminConfig(),
-        getSecurityAdminConfig().catch(() => ({
-          appCheckEnabled: false,
-          appCheckSiteKey: '',
-          fcmVapidKey: '',
-          allowedAuthCountries: [...DEFAULT_ALLOWED_AUTH_COUNTRIES],
-        })),
+        getSecurityAdminConfig()
+          .then((sec) => ({ ok: true as const, sec }))
+          .catch((err) => {
+            console.error('Erreur chargement configuration sécurité App Check:', err);
+            return { ok: false as const, sec: null };
+          }),
       ]);
       setConfig(data);
       setInputBaseUrl(data.baseUrl || '');
@@ -131,15 +141,24 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       setInputMessageId(data.messageId || '');
       setInputSenderId(data.senderId || '');
       setNcNeeded(Boolean(data.ncNeeded));
-      setPinLength(data.pinLength === 4 ? 4 : 6);
+      const normalizedPinLen =
+        Number.isInteger(data.pinLength) && data.pinLength >= 4 && data.pinLength <= 8
+          ? data.pinLength
+          : 6;
+      setPinLength(normalizedPinLen);
       setIsLive(data.isLive ?? true);
       setInputApiKey('');
-      setAppCheckEnabled(secData.appCheckEnabled === true);
-      setAppCheckSiteKey(secData.appCheckSiteKey || '');
-      setFcmVapidKey(secData.fcmVapidKey || '');
-      setAllowedAuthCountries(sanitizeAllowedAuthCountries(secData.allowedAuthCountries));
+      if (secRes.ok && secRes.sec) {
+        setAppCheckEnabled(secRes.sec.appCheckEnabled === true);
+        setAppCheckSiteKey(secRes.sec.appCheckSiteKey || '');
+        setFcmVapidKey(secRes.sec.fcmVapidKey || '');
+        setAllowedAuthCountries(sanitizeAllowedAuthCountries(secRes.sec.allowedAuthCountries));
+      } else {
+        setSecConfigLoadFailed(true);
+      }
     } catch (err: any) {
       console.warn('Erreur chargement configuration Infobip:', err);
+      setSecConfigLoadFailed(true);
     } finally {
       setIsLoading(false);
     }
@@ -160,7 +179,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       await loadConfig();
     } catch (err: any) {
       const msg = err?.message || "Erreur inconnue lors de l'enregistrement.";
-      if (msg.includes('reauth-required') || err?.code === 'failed-precondition') {
+      if (msg.includes('reauth-required')) {
         setReauthModal({
           isOpen: true,
           password: '',
@@ -235,9 +254,21 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
     });
   };
 
+  const handleTestAppCheckKey = async () => {
+    if (isTestingAppCheck) return;
+    setIsTestingAppCheck(true);
+    setAppCheckTestResult(null);
+    try {
+      const res = await verifyAppCheckKey(auth.app, appCheckSiteKey.trim());
+      setAppCheckTestResult({ ok: res.ok, message: res.message });
+    } finally {
+      setIsTestingAppCheck(false);
+    }
+  };
+
   const handleSaveAppCheck = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isSuper) return;
+    if (!isSuper || secConfigLoadFailed) return;
     await executeSaveAppCheck({
       appCheckEnabled,
       appCheckSiteKey: appCheckSiteKey.trim(),
@@ -279,7 +310,10 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       }));
       return;
     }
-    const email = auth.currentUser.email;
+    const rawPhone = auth.currentUser.phoneNumber || '';
+    const email =
+      auth.currentUser.email ||
+      (rawPhone ? toSyntheticEmail(rawPhone, detectCountryFromPhone(rawPhone) || 'GA') : '');
     if (!email) {
       setReauthModal((prev) => ({
         ...prev,
@@ -304,6 +338,8 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
         await executeSaveConfig(pending.payload);
       } else if (pending?.type === 'appcheck') {
         await executeSaveAppCheck(pending.payload);
+      } else if (pending?.type === 'setup2fa') {
+        await handleAutoSetup2fa();
       }
     } catch (err: any) {
       setReauthModal((prev) => ({
@@ -329,6 +365,16 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
       await loadConfig();
     } catch (err: any) {
       const msg = err?.message || "Impossible d'initialiser l'application 2FA Infobip.";
+      if (msg.includes('reauth-required')) {
+        setReauthModal({
+          isOpen: true,
+          password: '',
+          error: null,
+          loading: false,
+          pendingAction: { type: 'setup2fa' },
+        });
+        return;
+      }
       if (onShowAlert) {
         onShowAlert(msg, 'error', 'Initialisation Infobip 2FA');
       } else {
@@ -381,10 +427,14 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
                 Vérification OTP SMS ({allowedAuthCountries.length}{' '}
                 {allowedAuthCountries.length > 1 ? 'pays actifs' : 'pays actif'})
               </span>
-              {isConfigured ? (
+              {isConfigured && isLive ? (
                 <span className="bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-emerald-300 flex items-center gap-1">
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping inline-block" />
                   Infobip 2FA Actif (SMS uniquement)
+                </span>
+              ) : isConfigured && !isLive ? (
+                <span className="bg-slate-200 text-slate-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-slate-300 flex items-center gap-1">
+                  En pause (Maintenance OFF)
                 </span>
               ) : (
                 <span className="bg-amber-100 text-amber-800 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full border border-amber-300 flex items-center gap-1">
@@ -567,12 +617,21 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
               </label>
               <select
                 value={pinLength}
-                onChange={(e) => setPinLength(Number(e.target.value) === 4 ? 4 : 6)}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  setPinLength(Number.isInteger(n) && n >= 4 && n <= 8 ? n : 6);
+                }}
                 className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-bold text-slate-900 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
               >
-                <option value={6}>6 chiffres (Recommandé)</option>
                 <option value={4}>4 chiffres</option>
+                <option value={5}>5 chiffres</option>
+                <option value={6}>6 chiffres (Recommandé)</option>
+                <option value={7}>7 chiffres</option>
+                <option value={8}>8 chiffres</option>
               </select>
+              <span className="text-[10px] text-slate-400">
+                Doit correspondre au modèle Infobip. La longueur réelle du modèle est aussi détectée automatiquement à l'envoi.
+              </span>
             </div>
 
             <div className="flex items-center justify-between p-3.5 bg-slate-50 rounded-xl border border-slate-200">
@@ -757,6 +816,13 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
           </span>
         </div>
 
+        {secConfigLoadFailed && (
+          <div className="bg-red-50 border border-red-300 text-red-900 text-xs p-3.5 rounded-xl flex items-center gap-2 font-semibold">
+            <XCircle className="w-4 h-4 text-red-600 shrink-0" />
+            <span>Impossible de charger la configuration sécurité actuelle. Par sécurité, la sauvegarde est désactivée : cliquez sur « Actualiser » avant toute modification.</span>
+          </div>
+        )}
+
         {appCheckSuccess && (
           <div className="bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs p-3.5 rounded-xl flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
@@ -773,13 +839,31 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
               <input
                 type="text"
                 value={appCheckSiteKey}
-                onChange={(e) => setAppCheckSiteKey(e.target.value)}
+                onChange={(e) => {
+                  setAppCheckSiteKey(e.target.value);
+                  setAppCheckTestResult(null);
+                }}
                 placeholder="Ex: 6LcXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
                 className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs font-mono font-semibold text-slate-900 focus:bg-white focus:ring-2 focus:ring-emerald-500 focus:outline-hidden"
               />
-              <span className="text-[10px] text-slate-400">
-                Clé publique fournie par Google Cloud reCAPTCHA Enterprise / Firebase App Check.
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[10px] text-slate-400">
+                  Clé publique fournie par Google Cloud reCAPTCHA Enterprise / Firebase App Check.
+                </span>
+                <button
+                  type="button"
+                  onClick={handleTestAppCheckKey}
+                  disabled={isTestingAppCheck || !appCheckSiteKey.trim()}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 border border-slate-300 rounded-lg text-[11px] font-bold cursor-pointer flex items-center gap-1.5"
+                >
+                  {isTestingAppCheck ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FlaskConical className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isTestingAppCheck ? 'Test...' : 'Tester la clé App Check'}</span>
+                </button>
+              </div>
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex items-center justify-between gap-4">
@@ -807,6 +891,38 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
                 />
               </button>
             </div>
+          </div>
+
+          {appCheckTestResult && (
+            <div
+              className={`text-xs p-3.5 rounded-xl flex items-start gap-2 border ${
+                appCheckTestResult.ok
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-red-50 border-red-300 text-red-900'
+              }`}
+            >
+              {appCheckTestResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              ) : (
+                <XCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              )}
+              <span className="leading-relaxed">{appCheckTestResult.message}</span>
+            </div>
+          )}
+
+          <div className="bg-amber-50/80 border border-amber-200 rounded-2xl p-3.5 text-[11px] text-amber-950 space-y-1 leading-relaxed">
+            <p className="font-extrabold">Prérequis obligatoires avant d'activer App Check (ON) :</p>
+            <ol className="list-decimal list-inside space-y-0.5 text-amber-900">
+              <li>
+                <strong>Google Cloud → reCAPTCHA Enterprise</strong> : créer/utiliser une clé de type <strong>Enterprise (site web)</strong> (pas v2/v3) et autoriser les domaines <code>bizboosterstore.com</code>, <code>www.bizboosterstore.com</code> et <code>admin.bizboosterstore.com</code>.
+              </li>
+              <li>
+                <strong>Firebase Console → App Check → Apps</strong> : enregistrer l'application Web avec le fournisseur <strong>reCAPTCHA Enterprise</strong> et la <strong>même Site Key</strong>.
+              </li>
+              <li>
+                <strong>API Google Cloud</strong> : activer <code>reCAPTCHA Enterprise API</code> et <code>Firebase App Check API</code> sur le projet.
+              </li>
+            </ol>
           </div>
 
           <div className="space-y-1.5 pt-2 border-t border-slate-100">
@@ -887,7 +1003,7 @@ export const InfobipAdminPanel: React.FC<InfobipAdminPanelProps> = ({ isSuper, o
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={isSavingAppCheck}
+              disabled={isSavingAppCheck || secConfigLoadFailed}
               className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-xl text-xs font-extrabold shadow-sm cursor-pointer flex items-center gap-2"
             >
               {isSavingAppCheck ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}

@@ -291,7 +291,12 @@ export interface Ad {
   paymentVerified?: boolean;
   lastExtendedAt?: string;
   viewsCount?: number;
+  impressionsCount?: number;
   reportsCount?: number;
+  fraudRiskLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
+  fraudScore?: number;
+  changesRequested?: boolean;
+  hiddenByAdmin?: boolean;
   reviewPausedAt?: string;
   maxPhotos?: number;
   paidVideo?: boolean;
@@ -344,6 +349,7 @@ export interface UserProfile {
   subscriptionStartedAt?: string;
   scheduledDowngradeTier?: SubscriptionTier;
   freeBoostsRemaining?: number; // max 20 per user
+  freeBoosts?: number; // legacy mirror kept in sync server-side
   consumedFreeAdsCount?: number; // Count of free ads consumed under subscription/plan
   activePack?: AdPackType;
   activeBoosterPack?: BoosterPackType;
@@ -353,6 +359,10 @@ export interface UserProfile {
   isExempt?: boolean;
 
   // KYC Identity verification (compulsory for standard users)
+  isBanned?: boolean;
+  bannedAt?: string;
+  banReason?: string;
+  unbannedAt?: string;
   idDocumentUrl?: string;
   idDocumentType?: 'CNI' | 'CARTE_SEJOUR' | 'PASSPORT';
   idVerificationStatus?: 'NOT_SUBMITTED' | 'PENDING' | 'VERIFIED' | 'REJECTED';
@@ -410,6 +420,14 @@ export interface UserProfile {
   companySlug?: string;
   notificationPreferences?: {
     browserPushEnabled: boolean;
+    categories?: {
+      payments?: boolean;
+      ads?: boolean;
+      subscriptions?: boolean;
+      alerts?: boolean;
+      applications?: boolean;
+      account?: boolean;
+    };
     updatedAt?: string;
   };
 }
@@ -557,8 +575,8 @@ export const isUserAdmin = (user?: { role?: string } | null): boolean => {
 };
 
 export const getTierPriority = (ad: { isOwnerVip?: boolean; ownerTier?: SubscriptionTier }): number => {
-  if (ad.isOwnerVip) return 5;
-  if (ad.ownerTier === 'BUSINESS') return 4;
+  // Décision métier #1 : VIP et BUSINESS sont à égalité parfaite
+  if (ad.isOwnerVip || ad.ownerTier === 'BUSINESS') return 4;
   if (ad.ownerTier === 'ELITE') return 3;
   if (ad.ownerTier === 'PRO') return 2;
   return 1;
@@ -576,9 +594,17 @@ export interface AdReport {
   details: string;
   reporterPhone?: string;
   createdAt: string;
-  status: 'PENDING' | 'RESOLVED' | 'DISMISSED';
+  status: 'PENDING' | 'ESCALATED' | 'RESOLVED' | 'DISMISSED';
+  priority?: 'LOW' | 'MEDIUM' | 'HIGH';
+  fraudScore?: number;
+  fraudLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
+  fraudFlags?: string[];
+  assignedToUid?: string;
+  assignedToName?: string;
+  escalationNote?: string;
   resolvedAt?: string;
   resolutionNotes?: string;
+  resolutionNote?: string;
 }
 
 export type ModerationAction =
@@ -591,6 +617,7 @@ export type ModerationAction =
   | 'KYC_REJECTED'
   | 'KYC_VIEWED'
   | 'EMPLOYER_APPROVED'
+  | 'EMPLOYER_VERIFIED'
   | 'EMPLOYER_REJECTED'
   | 'SUSPENDED'
   | 'RESUBMITTED'

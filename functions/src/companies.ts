@@ -9,6 +9,7 @@ import {
 } from "./securityHelpers";
 import {extractOwnedStoragePath} from "./storageHelpers";
 import {cleanText, safeWriteUserNotification} from "./notifications";
+import {assertNotBanned} from "./adminAuth";
 
 const CALLABLE_OPTIONS = {
   cors: ALLOWED_CORS_ORIGINS,
@@ -123,8 +124,7 @@ export async function syncCompanyOnEmployerApproval(
  * Met à jour le profil vitrine public d'une entreprise vérifiée (et ses modèles de contacts).
  */
 export const upsertCompanyProfile = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
-  const uid = request.auth.uid;
+  const uid = await assertNotBanned(request.auth);
   const db = getFirestore();
   const userSnap = await db.collection("users").doc(uid).get();
   if (!userSnap.exists) throw new HttpsError("not-found", "Profil introuvable.");
@@ -250,8 +250,7 @@ export const upsertCompanyProfile = onCall(CALLABLE_OPTIONS, async (request) => 
  * Invite un sous-compte recruteur par numéro de téléphone vérifié (KYC obligatoire).
  */
 export const inviteCompanyRecruiter = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
-  const ownerUid = request.auth.uid;
+  const ownerUid = await assertNotBanned(request.auth);
   const rawPhone = typeof request.data?.phone === "string" ? request.data.phone.trim() : "";
   const phoneDigits = normalizePhoneKey(rawPhone);
   if (phoneDigits.length < 8 || phoneDigits.length > 15) {
@@ -269,24 +268,65 @@ export const inviteCompanyRecruiter = onCall(CALLABLE_OPTIONS, async (request) =
     );
   }
 
-  // Rechercher le compte cible par contactPhone ou phoneNumber
-  const candidates = new Set<string>([rawPhone, `+${phoneDigits}`]);
+  // Anti-énumération : max 10 recherches/invitations par tranche de 24h par entreprise
+  const inviteLimitRef = db.collection("sms_rate_limits").doc(`comp_inv_${ownerUid}`);
+  const nowMs = Date.now();
+  const windowMs = 24 * 60 * 60 * 1000;
+  await db.runTransaction(async (tx) => {
+    const limSnap = await tx.get(inviteLimitRef);
+    const limData = limSnap.data() || {};
+    const ws = Number(limData.windowStart || 0);
+    const inWin = nowMs - ws < windowMs;
+    const count = inWin ? Number(limData.count || 0) : 0;
+    if (count >= 10) {
+      throw new HttpsError(
+        "resource-exhausted",
+        "Limite quotidienne d'invitations recruteur atteinte (10 max / 24h)."
+      );
+    }
+    tx.set(
+      inviteLimitRef,
+      {
+        windowStart: inWin ? ws : nowMs,
+        count: count + 1,
+        expireAt: new Date(nowMs + 2 * windowMs),
+      },
+      {merge: true}
+    );
+  });
+
+  // Rechercher le compte cible prioritairement par phoneNumber canonique (anti-empoisonnement contactPhone)
+  const canonicalDigits =
+    phoneDigits.startsWith("241") && phoneDigits.length === 12 && phoneDigits[3] === "0"
+      ? `241${phoneDigits.slice(4)}`
+      : phoneDigits.length === 9 && phoneDigits.startsWith("0")
+        ? `241${phoneDigits.slice(1)}`
+        : phoneDigits.length === 8
+          ? `241${phoneDigits}`
+          : phoneDigits;
+  const candidates = new Set<string>([`+${canonicalDigits}`, rawPhone, `+${phoneDigits}`]);
   let targetDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
   for (const candidate of candidates) {
-    const q1 = await db.collection("users").where("contactPhone", "==", candidate).limit(1).get();
+    const q1 = await db.collection("users").where("phoneNumber", "==", candidate).limit(1).get();
     if (!q1.empty) {
       targetDoc = q1.docs[0];
       break;
     }
-    const q2 = await db.collection("users").where("phoneNumber", "==", candidate).limit(1).get();
-    if (!q2.empty) {
-      targetDoc = q2.docs[0];
-      break;
+  }
+  if (!targetDoc) {
+    for (const candidate of candidates) {
+      const q2 = await db.collection("users").where("contactPhone", "==", candidate).limit(1).get();
+      if (!q2.empty) {
+        targetDoc = q2.docs[0];
+        break;
+      }
     }
   }
 
+  const genericUnavailableMsg =
+    "Impossible d'inviter ce numéro (compte introuvable, suspendu, non vérifié KYC ou déjà rattaché à une équipe).";
   if (!targetDoc) {
-    throw new HttpsError("not-found", "Aucun compte BizBooster trouvé avec ce numéro vérifié.");
+    throw new HttpsError("failed-precondition", genericUnavailableMsg);
   }
   const targetUid = targetDoc.id;
   const targetData = targetDoc.data() || {};
@@ -294,17 +334,8 @@ export const inviteCompanyRecruiter = onCall(CALLABLE_OPTIONS, async (request) =
   if (targetUid === ownerUid) {
     throw new HttpsError("invalid-argument", "Vous êtes déjà le propriétaire de ce compte entreprise.");
   }
-  if (targetData.isBanned) {
-    throw new HttpsError("failed-precondition", "Ce compte est suspendu et ne peut pas rejoindre votre équipe.");
-  }
-  if (!isKycVerifiedUser(targetData)) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Ce compte doit d'abord avoir une identité KYC vérifiée avant de rejoindre une entreprise."
-    );
-  }
-  if (targetData.companyId && targetData.companyId !== ownerUid) {
-    throw new HttpsError("already-exists", "Ce compte appartient déjà à une autre équipe entreprise.");
+  if (targetData.isBanned || !isKycVerifiedUser(targetData) || (targetData.companyId && targetData.companyId !== ownerUid)) {
+    throw new HttpsError("failed-precondition", genericUnavailableMsg);
   }
 
   const compSnap = await db.collection("companies").doc(ownerUid).get();
@@ -356,8 +387,7 @@ export const inviteCompanyRecruiter = onCall(CALLABLE_OPTIONS, async (request) =
  * Accepte ou refuse une invitation de sous-compte recruteur (vérification KYC requise).
  */
 export const respondCompanyInvite = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
-  const uid = request.auth.uid;
+  const uid = await assertNotBanned(request.auth);
   const inviteId = typeof request.data?.inviteId === "string" ? request.data.inviteId.trim() : "";
   const accept = request.data?.accept === true;
   if (!inviteId) throw new HttpsError("invalid-argument", "Identifiant d'invitation requis.");
@@ -440,8 +470,7 @@ export const respondCompanyInvite = onCall(CALLABLE_OPTIONS, async (request) => 
  * Retire un recruteur de l'équipe (par le propriétaire) ou permet de quitter l'équipe.
  */
 export const removeCompanyMember = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
-  const callerUid = request.auth.uid;
+  const callerUid = await assertNotBanned(request.auth);
   const memberUid = typeof request.data?.memberUid === "string" ? request.data.memberUid.trim() : callerUid;
   const db = getFirestore();
   const callerSnap = await db.collection("users").doc(callerUid).get();
@@ -594,8 +623,7 @@ export const submitJobApplication = onCall(CALLABLE_OPTIONS, async (request) => 
  * Met à jour le statut d'une candidature dans le pipeline recruteur.
  */
 export const updateApplicationStatus = onCall(CALLABLE_OPTIONS, async (request) => {
-  if (!request.auth) throw new HttpsError("unauthenticated", "Authentification requise.");
-  const uid = request.auth.uid;
+  const uid = await assertNotBanned(request.auth);
   const applicationId = typeof request.data?.applicationId === "string" ? request.data.applicationId.trim() : "";
   const status = String(request.data?.status || "").toUpperCase();
   const employerNote = cleanText(request.data?.employerNote, 500);

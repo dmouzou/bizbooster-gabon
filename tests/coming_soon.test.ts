@@ -56,7 +56,12 @@ describe('Page Bientôt en ligne & contrôle Super Admin', () => {
     expect(appSource).toContain('shouldShowComingSoonPage(comingSoonMode, currentHostname)');
     expect(adminSource).toContain('resolveComingSoonFlag(data)');
     expect(adminSource).toContain('comingSoon: nextVal');
+    expect(adminSource).toContain('comingSoonPasswordModal');
+    expect(adminSource).toContain('reauthenticateWithCredential');
     expect(adminSource).toContain('isSuper && (');
-    expect(rulesSource).toContain("settingId == 'public_config' && isSuperAdmin()");
+    expect(rulesSource).toContain('function hasRecentAuth()');
+    expect(rulesSource).toContain("settingId != 'public_config'");
+    expect(rulesSource).toContain("affectedKeys().hasAny(['comingSoon'])");
+    expect(rulesSource).toContain('hasRecentAuth()');
   });
 });

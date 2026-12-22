@@ -2,6 +2,36 @@ import { FirebaseApp } from 'firebase/app';
 import { httpsCallable } from 'firebase/functions';
 import { functions } from '../services/firebase';
 
+const FCM_TOKEN_STORAGE_KEY = 'bizbooster_fcm_token_v1';
+
+export function getStoredFcmToken(): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    const val = window.localStorage.getItem(FCM_TOKEN_STORAGE_KEY);
+    return val && val.length >= 20 ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function setStoredFcmToken(token: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (token) {
+      window.localStorage.setItem(FCM_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.localStorage.removeItem(FCM_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getBrowserNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (!isBrowserPushSupported()) return 'unsupported';
+  return Notification.permission;
+}
+
 export function isBrowserPushSupported(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -168,6 +198,7 @@ export async function enableFcmWebPush(
       'registerFcmToken'
     );
     await registerFn({ token });
+    setStoredFcmToken(token);
     return { enabled: true, token };
   } catch (err: any) {
     console.warn('[WebPush] Activation impossible:', err);
@@ -179,13 +210,26 @@ export async function enableFcmWebPush(
   }
 }
 
-export async function disableFcmWebPush(token?: string): Promise<void> {
+export async function disableFcmWebPush(
+  token?: string,
+  options?: { disablePreference?: boolean; allDevices?: boolean }
+): Promise<void> {
+  // ANOM-06 : Utiliser par défaut le token de l'appareil courant pour ne jamais
+  // désinscrire les autres appareils de l'utilisateur lors d'une déconnexion.
+  const deviceToken = token || getStoredFcmToken();
   try {
-    const fn = httpsCallable<{ token?: string; disablePreference?: boolean }, { success: boolean }>(
-      functions,
-      'unregisterFcmToken'
-    );
-    await fn({ token, disablePreference: true });
+    const fn = httpsCallable<
+      { token?: string; disablePreference?: boolean; allDevices?: boolean },
+      { success: boolean }
+    >(functions, 'unregisterFcmToken');
+    await fn({
+      token: deviceToken,
+      disablePreference: options?.disablePreference ?? true,
+      allDevices: options?.allDevices === true,
+    });
+    if (deviceToken && !options?.allDevices) {
+      setStoredFcmToken(null);
+    }
   } catch (err) {
     console.warn('[WebPush] Désactivation:', err);
   }
@@ -197,7 +241,12 @@ export async function disableFcmWebPush(token?: string): Promise<void> {
  */
 export async function subscribeForegroundPush(
   app: FirebaseApp,
-  onPayload: (payload: { title: string; body: string; data?: Record<string, string> }) => void
+  onPayload: (payload: {
+    title: string;
+    body: string;
+    notifId?: string;
+    data?: Record<string, string>;
+  }) => void
 ): Promise<() => void> {
   if (!isBrowserPushSupported() || Notification.permission !== 'granted') {
     return () => {};
@@ -208,9 +257,10 @@ export async function subscribeForegroundPush(
     if (!supported) return () => {};
     const messaging = getMessaging(app);
     return onMessage(messaging, (payload) => {
-      const title = payload?.notification?.title || 'BIZBOOSTER Gabon';
-      const body = payload?.notification?.body || 'Vous avez une nouvelle notification.';
-      onPayload({ title, body, data: payload?.data });
+      const data = payload?.data || {};
+      const title = data.title || payload?.notification?.title || 'BIZBOOSTER Gabon';
+      const body = data.body || payload?.notification?.body || 'Vous avez une nouvelle notification.';
+      onPayload({ title, body, notifId: data.notifId, data });
     });
   } catch (err) {
     console.warn('[WebPush] Écoute premier plan indisponible:', err);

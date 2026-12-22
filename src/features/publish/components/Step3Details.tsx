@@ -524,7 +524,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
                 maxLength={40}
                 value={necroFamilyContact}
                 onChange={(e) => onNecroFamilyContactChange(e.target.value)}
-                placeholder="Ex: 077 12 34 56"
+                placeholder="Ex: 77 12 34 56"
                 className="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-xs font-semibold text-white focus:ring-2 focus:ring-rose-500 min-h-[44px]"
               />
             </div>
@@ -845,7 +845,7 @@ export const Step3Details: React.FC<Step3DetailsProps> = ({
               value={contactPhone}
               maxLength={24}
               onChange={(e) => onContactPhoneChange(e.target.value)}
-              placeholder={isEmployerVerified ? 'Laisser vide si non requis' : 'Ex: 077 00 11 22 ou +241...'}
+              placeholder={isEmployerVerified ? 'Laisser vide si non requis' : 'Ex: 77 00 11 22 ou +241...'}
               className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold focus:ring-2 focus:ring-emerald-500 min-h-[44px]"
             />
           </div>

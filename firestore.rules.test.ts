@@ -230,8 +230,8 @@ describe('Firestore Security Rules (Phase 1)', () => {
     await assertSucceeds(getDoc(doc(normalUserDb, 'settings', 'public_config')));
   });
 
-  // 7. Étape 1.1 : Fermer l'élévation de privilèges (S-01)
-  it('un ADMIN ne peut pas sécrire isSuperAdmin, isAdmin, role ou subscription, mais peut approuver le KYC', async () => {
+  // 7. Étape 1.1 & SEC-02 : Fermer l'élévation de privilèges et l'écriture directe KYC par ADMIN
+  it('un ADMIN ne peut ni s écrire des privilèges ni modifier directement le KYC (passage par Cloud Functions requis)', async () => {
     // Pré-créer un utilisateur et un admin dans Firestore
     await testEnv.withSecurityRulesDisabled(async (context) => {
       await setDoc(doc(context.firestore(), 'users', 'admin_1'), {
@@ -258,8 +258,15 @@ describe('Firestore Security Rules (Phase 1)', () => {
     // Tentative de l'ADMIN de s'attribuer un forfait VIP -> doit échouer
     await assertFails(updateDoc(adminSelfRef, { subscriptionTier: 'VIP' }));
 
-    // Par contre, l'ADMIN peut approuver le KYC d'un utilisateur (champs de adminAllowedUserKeys) -> doit réussir
-    await assertSucceeds(
+    // SEC-02 : Un ADMIN ne peut plus s'auto-valider ni approuver directement le KYC sans Cloud Function -> doit échouer
+    await assertFails(
+      updateDoc(adminSelfRef, {
+        idVerificationStatus: 'VERIFIED',
+        isKycVerified: true,
+        isVerified: true,
+      })
+    );
+    await assertFails(
       updateDoc(targetRef, {
         idVerificationStatus: 'VERIFIED',
         isKycVerified: true,
@@ -297,6 +304,7 @@ describe('Firestore Security Rules (Phase 1)', () => {
       setDoc(profileRef, {
         role: 'USER',
         name: 'Honnête',
+        termsAccepted: true,
         idVerificationStatus: 'NOT_SUBMITTED',
       })
     );
@@ -312,21 +320,29 @@ describe('Firestore Security Rules (Phase 1)', () => {
     await testEnv.withSecurityRulesDisabled(async (context) => {
       await updateDoc(doc(context.firestore(), 'users', 'user_kyc_test'), {
         idVerificationStatus: 'VERIFIED',
-        idDocumentUrl: 'https://storage.googleapis.com/kyc/doc1.png',
+        idDocumentUrl: 'kyc/user_kyc_test/doc1.png',
       });
     });
 
     // Tentative de remplacer idDocumentUrl en restant VERIFIED -> doit échouer
     await assertFails(
       updateDoc(profileRef, {
-        idDocumentUrl: 'https://storage.googleapis.com/kyc/doc2.png',
+        idDocumentUrl: 'kyc/user_kyc_test/doc2.png',
       })
     );
 
-    // Remplacer idDocumentUrl en repassant le statut à PENDING -> doit réussir
+    // Tentative d'injecter un chemin appartenant à un autre utilisateur -> doit échouer
+    await assertFails(
+      updateDoc(profileRef, {
+        idDocumentUrl: 'kyc/autre_uid/doc2.png',
+        idVerificationStatus: 'PENDING',
+      })
+    );
+
+    // Remplacer idDocumentUrl par un chemin valide sous kyc/{uid}/ en repassant le statut à PENDING -> doit réussir
     await assertSucceeds(
       updateDoc(profileRef, {
-        idDocumentUrl: 'https://storage.googleapis.com/kyc/doc2.png',
+        idDocumentUrl: 'kyc/user_kyc_test/doc2.png',
         idVerificationStatus: 'PENDING',
       })
     );
@@ -493,6 +509,7 @@ describe('Firestore Security Rules (Phase 1)', () => {
       setDoc(userRef, {
         role: 'USER',
         name: 'Utilisateur Sans Mot De Passe',
+        termsAccepted: true,
       })
     );
 
@@ -794,13 +811,21 @@ describe('Firestore Security Rules (Phase 1)', () => {
       setDoc(userRef, {
         role: 'USER',
         name: 'Utilisateur Légitime',
+        termsAccepted: true,
       })
     );
 
-    // Soumission Employeur complète -> autorisée si preuve + téléphone pro + adresse présents
-    await assertSucceeds(
+    // Tentative de falsifier accountType/isEmployerAccount directement côté client -> refusée
+    await assertFails(
       updateDoc(userRef, {
         accountType: 'EMPLOYER',
+        isEmployerAccount: true,
+      })
+    );
+
+    // Soumission Employeur complète -> autorisée si preuve + téléphone pro + adresse présents (accountType posé par serveur)
+    await assertSucceeds(
+      updateDoc(userRef, {
         companyPhone: '+24107001122',
         businessAddress: 'Boulevard Triomphal, Libreville',
         businessProofType: 'RCCM',
